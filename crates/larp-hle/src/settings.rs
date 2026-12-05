@@ -201,6 +201,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::RenoDx => match text.trim() {
+            t if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::RenoDxPeak => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| *v >= 0.0 && *v <= 10000.0),
+        },
+        Target::RenoDxPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (50.0..=1000.0).contains(v)),
+        Target::RenoDxExposure => text.trim().parse::<f64>().ok().filter(|v| (-4.0..=4.0).contains(v)),
+        Target::RenoDxContrast | Target::RenoDxShadows | Target::RenoDxHighlights | Target::RenoDxSaturation => {
+            text.trim().parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v))
+        }
+        Target::RenoDxBlowout | Target::RenoDxFlare => text.trim().parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -258,6 +272,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::RenoDx => larp_gpu::renodx::ask_mode(value.map(|v| v as u32)),
+        Target::RenoDxPeak => larp_gpu::renodx::ask_peak(value.unwrap_or(0.0)),
+        Target::RenoDxPaperWhite => larp_gpu::renodx::ask_paper_white(value.unwrap_or(203.0)),
+        Target::RenoDxExposure => larp_gpu::renodx::ask_exposure(value.unwrap_or(0.0)),
+        Target::RenoDxContrast => larp_gpu::renodx::ask_contrast(value.unwrap_or(1.0)),
+        Target::RenoDxShadows => larp_gpu::renodx::ask_shadows(value.unwrap_or(1.0)),
+        Target::RenoDxHighlights => larp_gpu::renodx::ask_highlights(value.unwrap_or(1.0)),
+        Target::RenoDxSaturation => larp_gpu::renodx::ask_saturation(value.unwrap_or(1.0)),
+        Target::RenoDxBlowout => larp_gpu::renodx::ask_blowout(value.unwrap_or(0.25)),
+        Target::RenoDxFlare => larp_gpu::renodx::ask_flare(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Language => {
@@ -306,6 +330,16 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::RenoDx => larp_gpu::renodx::status(),
+        Target::RenoDxPeak
+        | Target::RenoDxPaperWhite
+        | Target::RenoDxExposure
+        | Target::RenoDxContrast
+        | Target::RenoDxShadows
+        | Target::RenoDxHighlights
+        | Target::RenoDxSaturation
+        | Target::RenoDxBlowout
+        | Target::RenoDxFlare => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
@@ -614,6 +648,16 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
+            | Target::RenoDxExposure
+            | Target::RenoDxContrast
+            | Target::RenoDxShadows
+            | Target::RenoDxHighlights
+            | Target::RenoDxSaturation
+            | Target::RenoDxBlowout
+            | Target::RenoDxFlare
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -650,6 +694,16 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
+            | Target::RenoDxExposure
+            | Target::RenoDxContrast
+            | Target::RenoDxShadows
+            | Target::RenoDxHighlights
+            | Target::RenoDxSaturation
+            | Target::RenoDxBlowout
+            | Target::RenoDxFlare
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

@@ -144,7 +144,11 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // With `LARP_KEEP_PIPELINES` on (the default) nothing is made only
+        // for its blob: every pipeline is made, from its blob when there is
+        // one, and kept below.
+        let warming =
+            !keeps_all() && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -165,7 +169,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || keeps_all() || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -345,6 +349,30 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+fn parse_keep_all(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some("0" | "false" | "off" | "no"))
+}
+
+/// Whether every graphics pipeline is kept from its making on
+/// (`LARP_KEEP_PIPELINES`, on unless `0`), instead of being released when
+/// nothing has drawn with it yet and made again from its blob at its first
+/// draw. Kept, no first draw waits for a pipeline being made again, which
+/// is felt as a hitch when driving into a new area. The cost is memory:
+/// each kept pipeline holds the driver's code (and its SPIR-V under
+/// vkd3d-proton) for the whole run, about the size of the blobs on disk
+/// (11.7 GB resident in one run with all 95,000 kept).
+fn keeps_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_keep_all(std::env::var("LARP_KEEP_PIPELINES").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: every graphics pipeline is kept in memory once made (LARP_KEEP_PIPELINES)"
+        );
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1409,5 +1437,15 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_keep_all_defaults_on() {
+        assert!(parse_keep_all(None));
+        assert!(parse_keep_all(Some("")));
+        assert!(parse_keep_all(Some("1")));
+        assert!(!parse_keep_all(Some("0")));
+        assert!(!parse_keep_all(Some(" off ")));
+        assert!(!parse_keep_all(Some("false")));
     }
 }

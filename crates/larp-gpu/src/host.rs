@@ -1446,6 +1446,9 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        // DLSS frame generation through Streamline (`LARP_DLSSG_STREAMLINE=1`):
+        // loaded and initialized before the device.
+        crate::slfg::init();
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1471,10 +1474,15 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        // With Streamline: the native queue behind its proxy, which the swap
+        // chain is made with (`crate::slfg`).
+        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+            Some(queue) => queue,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -12378,7 +12386,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(crate::slfg::buffers(BUFFERS), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12516,6 +12524,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::slfg::present_ends();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12562,14 +12571,33 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: crate::slfg::buffers(BUFFERS),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // DLSS frame generation through Streamline: made through its
+            // proxies of the factory and the direct queue (`crate::slfg`).
+            let swap_chain = match crate::slfg::swap_chain_factory(&factory) {
+                Some((proxy, queue)) => {
+                    let made = proxy
+                        .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                        .and_then(|s| s.cast::<IDXGISwapChain3>());
+                    crate::slfg::swap_chain_made(made.is_ok());
+                    match made {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "swap chain: not made through Streamline's proxy; made as before");
+                            factory
+                                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                                .cast::<IDXGISwapChain3>()?
+                        }
+                    }
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

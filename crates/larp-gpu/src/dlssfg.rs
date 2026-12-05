@@ -381,6 +381,14 @@ pub fn prepare() -> Vec<String> {
 /// The most frames NGX's feature generates to one of the title's, or why
 /// it is not there.
 fn available_dlss() -> Result<u32, String> {
+    // Through Streamline (`LARP_DLSSG_STREAMLINE=1`), NGX's answer is not
+    // the one to go by: MFG Unlocker makes DLSS-G run where it says no.
+    if crate::slfg::ready() {
+        if CAMERA_SOURCE.get().is_none() {
+            return Err(NO_CAMERA_HOOK.to_owned());
+        }
+        return Ok(MOST_GENERATED);
+    }
     let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
@@ -576,7 +584,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    if generated_each() == 0 && !(crate::slfg::on() && wanted().1 != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1407,6 +1415,10 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::slfg::on() {
+        streamline_present(size, window, over.is_empty(), plain, hudless);
+        return false;
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -1689,6 +1701,100 @@ pub(crate) fn present(
     true
 }
 
+/// The camera of the frame Streamline last generated to.
+static STREAMLINE_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+
+/// What the last present tagged, kept alive until the next.
+static STREAMLINE_HELD: Mutex<Option<(Arc<InputCopies>, Option<ID3D12Resource>)>> = Mutex::new(None);
+
+/// [`present`] while frame generation goes through Streamline
+/// (`crate::slfg`): nothing is generated or shown by us; the frame's
+/// inputs and camera are handed to Streamline before the host presents the
+/// title's picture plainly on Streamline's proxy swap chain, whose present
+/// inserts the generated frames. `window`: the back buffer's size.
+fn streamline_present(size: [u32; 2], window: [u32; 2], alone: bool, plain: bool, hudless: Option<ID3D12Resource>) {
+    use crate::slfg::abi;
+    let (generator, asked) = wanted();
+    let count = if generator == Generator::Dlss { asked } else { 0 };
+    // The menu's status and the colour without the interface follow it.
+    if GENERATED_EACH.swap(count, Relaxed) != count {
+        RUNNING.store(if count != 0 { Generator::Dlss.index() as u32 + 1 } else { 0 }, Relaxed);
+        if count == 0 {
+            forget_inputs();
+        }
+        tracing::info!(generated_each = count, "DLSS frame generation through Streamline: {}x asked", count + 1);
+    }
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    let inputs = held(&SUBMITTED).take();
+    let mut earlier = held(&STREAMLINE_EARLIER);
+    let found = (count != 0 && !plain).then_some(inputs).flatten().and_then(|inputs| {
+        let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs))?;
+        Some((inputs, view))
+    });
+    let Some((inputs, view)) = found else {
+        if count != 0 {
+            NO_INPUTS.fetch_add(1, Relaxed);
+        }
+        *earlier = None;
+        drop(earlier);
+        crate::slfg::present_begins(count, window, None);
+        return;
+    };
+    let reset = inputs.reset || earlier.is_none();
+    let before = earlier.replace(view).unwrap_or(view);
+    drop(earlier);
+    let [right, up, forward, at] = view.axes();
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let constants = abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: single(&view.to_clip),
+        clip_to_camera_view: single(&view.from_clip),
+        clip_to_lens_clip: identity,
+        clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),
+        prev_clip_to_clip: single(&before.clip_to_clip_of(&view)),
+        // In render pixels, as Streamline takes it.
+        jitter_offset: inputs.jitter,
+        mvec_scale: [scale(inputs.vectors_scale[0]), scale(inputs.vectors_scale[1])],
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: at,
+        camera_up: up,
+        camera_right: right,
+        camera_fwd: forward,
+        camera_near: view.near,
+        camera_far: view.far,
+        camera_fov: view.fov,
+        camera_aspect_ratio: view.aspect,
+        motion_vectors_invalid_value: 0.0,
+        depth_inverted: abi::boolean(inputs.depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(inputs.vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
+    };
+    // The colour without the interface, where the interface is drawn into
+    // the picture and the picture fills the back buffer.
+    let hudless = hudless.filter(|_| alone && size == window);
+    crate::slfg::present_begins(
+        count,
+        window,
+        Some(crate::slfg::Frame {
+            depth: &inputs.copies.depth,
+            vectors: &inputs.copies.vectors,
+            inputs_state: INPUT_REST.0 as u32,
+            render: inputs.render,
+            vectors_size: inputs.vectors_size,
+            hudless: hudless.as_ref(),
+            constants,
+        }),
+    );
+    // Streamline reads them at the present: held until the next one.
+    *held(&STREAMLINE_HELD) = Some((inputs.copies.clone(), hudless));
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
@@ -1734,6 +1840,14 @@ fn pacer() {
 pub(crate) fn report(frames: f64) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let seconds = held(&LAST).replace(Instant::now()).map_or(0.0, |last| last.elapsed().as_secs_f64());
+    if crate::slfg::on() {
+        let (tagged, untagged) = crate::slfg::counts();
+        tracing::debug!(
+            "  frame generation through Streamline: {}x asked; {tagged} presents with depth and motion \
+             vectors tagged, {untagged} without",
+            generated_each() + 1
+        );
+    }
     if generated_each() == 0 && TITLE_FRAMES.load(Relaxed) == 0 {
         return;
     }

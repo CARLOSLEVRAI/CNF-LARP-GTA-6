@@ -241,6 +241,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .map(|c| c.value)
             }
         }
+        // The mouse and keyboard controls take no environment variable
+        // (`env` is None for them), so this is never reached.
+        Target::Control(_) | Target::Bind { .. } => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -282,7 +285,70 @@ fn ours(target: Target, value: Option<f64>) {
             larp_core::i18n::set_language(tag);
         }
         Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Control(name) => control(name, value),
+        Target::Bind { name, keys } => {
+            let idx = value.unwrap_or(0.0).max(0.0) as usize;
+            let key = keys.get(idx).copied().or_else(|| keys.first().copied()).unwrap_or("SPACE");
+            write_control(name, key);
+        }
     }
+}
+
+/// Applies one of the menu's mouse and keyboard controls (`Page::Controls`)
+/// at once, and writes it into `controls.ini` so the mouse and keyboard layer
+/// has it at the next start as well.
+fn control(name: &str, value: Option<f64>) {
+    use crate::modules::gameinput::mouse;
+    let on = value.is_some_and(|v| v >= 0.5);
+    match name {
+        "sensitivity" => {
+            let v = value.unwrap_or(1.0) as f32;
+            mouse::set_look_sensitivity(v);
+            write_control("sensitivity", &format!("{v:.2}"));
+        }
+        "aim_factor" => {
+            let v = value.unwrap_or(1.0) as f32;
+            #[cfg(windows)]
+            crate::mousehook::set_aim_factor(v);
+            write_control("aim_sensitivity", &format!("{v:.2}"));
+        }
+        "invert_y" => {
+            mouse::set_invert_y(on);
+            write_control("invert_y", if on { "1" } else { "0" });
+        }
+        "wheel_invert" => {
+            mouse::set_wheel_invert(on);
+            write_control("wheel_invert", if on { "1" } else { "0" });
+        }
+        _ => {}
+    }
+}
+
+/// `key = value` in `controls.ini`, in the folder above `larp.exe`: the key's
+/// line replaced where it is, else the line added at the end; the file made
+/// with a comment first if it is not there.
+fn write_control(key: &str, value: &str) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(root) = exe.parent().and_then(|p| p.parent()) else { return };
+    let path = root.join("controls.ini");
+    let line = format!("{key} = {value}");
+    let mut lines: Vec<String> = match std::fs::read_to_string(&path) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(_) => vec!["; Written by the F10 menu's mouse and keyboard page.".to_owned()],
+    };
+    let mut replaced = false;
+    for l in lines.iter_mut() {
+        let plain = !matches!(l.trim_start().chars().next(), Some(';') | Some('#') | Some('['));
+        let k = l.split('=').next().unwrap_or("").trim();
+        if plain && k.eq_ignore_ascii_case(key) {
+            *l = line.clone();
+            replaced = true;
+        }
+    }
+    if !replaced {
+        lines.push(line);
+    }
+    let _ = std::fs::write(&path, lines.join("\r\n") + "\r\n");
 }
 
 fn display_choice(target: Target, text: &str) -> String {
@@ -326,6 +392,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Control(_) | Target::Bind { .. } => String::new(),
     }
 }
 
@@ -640,7 +707,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => None,
+            | Target::Language
+            | Target::Control(_)
+            | Target::Bind { .. } => None,
         }
     }
 }
@@ -678,7 +747,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => {}
+            | Target::Language
+            | Target::Control(_)
+            | Target::Bind { .. } => {}
         }
     }
 }

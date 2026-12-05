@@ -76,6 +76,26 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
+/// The factor the look speed is taken by while the right button is held
+/// (aiming), from the menu's `aim_sensitivity` (1.0 unless set).
+static AIM_FACTOR_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// Sets that factor (1.0: no change while aiming).
+pub fn set_aim_factor(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.05, 2.0) } else { 1.0 };
+    AIM_FACTOR_BITS.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The look speed's factor right now: the aim one while the right button is
+/// held, else 1.0.
+fn aim_factor() -> f32 {
+    if mouse::right_button_held() {
+        f32::from_bits(AIM_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        1.0
+    }
+}
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -184,7 +204,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        // The menu's `aim_sensitivity` takes the look speed by its factor
+        // while the right button is held (aiming).
+        let sens = *CAMERA_SENS * mouse::look_sensitivity() * aim_factor();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.

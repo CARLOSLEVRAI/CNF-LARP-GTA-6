@@ -442,6 +442,29 @@ pub fn look_invert_y() -> bool {
     INVERT_Y.load(Ordering::Relaxed)
 }
 
+/// Sets the look speed from the menu's `mouse_sensitivity`, as a factor on
+/// the default (also the direct camera's multiplier). Takes effect at once.
+pub fn set_look_sensitivity(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.05, 4.0) } else { 1.0 };
+    SENS_BITS.store(v.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets the vertical look's inversion from the menu's `mouse_invert_y`.
+pub fn set_invert_y(on: bool) {
+    INVERT_Y.store(on, Ordering::Relaxed);
+}
+
+/// Sets the wheel's inversion from the menu's `mouse_wheel_invert`.
+pub fn set_wheel_invert(on: bool) {
+    WHEEL_INVERT.store(on, Ordering::Relaxed);
+}
+
+/// Whether the mouse's right button is held now (aiming): the menu's
+/// `aim_sensitivity` takes the look speed by its factor while it is.
+pub fn right_button_held() -> bool {
+    MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_RIGHT != 0
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};

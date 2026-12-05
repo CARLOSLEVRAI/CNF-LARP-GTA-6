@@ -62,6 +62,17 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// A control of the layer's mouse and keyboard (`controls.ini`), by the
+    /// name the layer knows it by: `"sensitivity"` (the mouse camera's look
+    /// speed as a factor on the default), `"aim_factor"` (the factor on it
+    /// while the right button is held) and `"bind:<name>"` (a key, whose
+    /// choices are indices into the layer's key table). Applied at once by
+    /// the layer, and written to `controls.ini` for the next start.
+    Control(&'static str),
+    /// One of the layer's keys (`controls.ini`'s `name`), whose choices are
+    /// the key names in `keys`, their values their index there. Read by the
+    /// mouse and keyboard layer at start.
+    Bind { name: &'static str, keys: &'static [&'static str] },
 }
 
 impl Target {
@@ -70,7 +81,9 @@ impl Target {
     /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::Control(_) | Target::Bind { .. } => {
+                None
+            }
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
@@ -100,7 +113,9 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::Control(_)
+            | Target::Bind { .. } => false,
         }
     }
 }
@@ -150,6 +165,10 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// Mouse sensitivity and the keys of [`larp_hle::modules::gameinput`]'s
+    /// mouse and keyboard layer (`controls.ini`), which this build offers in
+    /// the menu as well as in the file.
+    Controls,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -576,4 +595,323 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // The layer's own mouse and keyboard page: what `controls.ini` holds,
+    // offered in the menu too. The values are the layer's, not the title's.
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Controls,
+        label: "Mouse sensitivity",
+        about: "The mouse camera's look speed on foot and in a vehicle, as a factor on the default of 1.0 (0.6 = 60% as fast). Takes effect at once.",
+        target: Target::Control("sensitivity"),
+        choices: &[
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.7", 0.7),
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1.0", 1.0),
+            c("1.2", 1.2),
+            c("1.4", 1.4),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "aim_sensitivity",
+        page: Page::Controls,
+        label: "Aim sensitivity",
+        about: "The look speed while the mouse's right button is held (aiming), as a factor on the look speed (0.6 = 60% as fast while aiming). Takes effect at once.",
+        target: Target::Control("aim_factor"),
+        choices: &[
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.7", 0.7),
+            c("0.8", 0.8),
+            c("1.0", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "mouse_invert_y",
+        page: Page::Controls,
+        label: "Invert the mouse's Y",
+        about: "The mouse camera looks up when the mouse goes down. Takes effect at once.",
+        target: Target::Control("invert_y"),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "mouse_wheel_invert",
+        page: Page::Controls,
+        label: "Invert the mouse wheel",
+        about: "The mouse wheel cycles the weapon and radio wheels the other way. Takes effect at once.",
+        target: Target::Control("wheel_invert"),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "bind_jump",
+        page: Page::Controls,
+        label: "Jump key",
+        about: "The key that jumps (and confirms in menus). Read at the next start.",
+        target: Target::Bind {
+            name: "jump",
+            keys: &["SPACE", "SHIFT", "CTRL", "E", "F", "Q", "R", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("SPACE", 0.0),
+            c("SHIFT", 1.0),
+            c("CTRL", 2.0),
+            c("E", 3.0),
+            c("F", 4.0),
+            c("Q", 5.0),
+            c("R", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_sprint",
+        page: Page::Controls,
+        label: "Sprint key",
+        about: "The key held to sprint. Read at the next start.",
+        target: Target::Bind {
+            name: "sprint",
+            keys: &["SHIFT", "CTRL", "SPACE", "E", "F", "Q", "R", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("SHIFT", 0.0),
+            c("CTRL", 1.0),
+            c("SPACE", 2.0),
+            c("E", 3.0),
+            c("F", 4.0),
+            c("Q", 5.0),
+            c("R", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_reload",
+        page: Page::Controls,
+        label: "Reload key",
+        about: "The key that reloads the weapon. Read at the next start.",
+        target: Target::Bind {
+            name: "reload",
+            keys: &["R", "E", "F", "Q", "SPACE", "SHIFT", "CTRL", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("R", 0.0),
+            c("E", 1.0),
+            c("F", 2.0),
+            c("Q", 3.0),
+            c("SPACE", 4.0),
+            c("SHIFT", 5.0),
+            c("CTRL", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_cover",
+        page: Page::Controls,
+        label: "Cover key",
+        about: "The key that takes cover. Read at the next start.",
+        target: Target::Bind {
+            name: "cover",
+            keys: &["Q", "E", "F", "R", "SPACE", "SHIFT", "CTRL", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("Q", 0.0),
+            c("E", 1.0),
+            c("F", 2.0),
+            c("R", 3.0),
+            c("SPACE", 4.0),
+            c("SHIFT", 5.0),
+            c("CTRL", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_enter_vehicle",
+        page: Page::Controls,
+        label: "Enter-vehicle key",
+        about: "The key that gets in and out of a vehicle. Read at the next start.",
+        target: Target::Bind {
+            name: "enter_vehicle",
+            keys: &["F", "E", "Q", "R", "SPACE", "SHIFT", "CTRL", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("F", 0.0),
+            c("E", 1.0),
+            c("Q", 2.0),
+            c("R", 3.0),
+            c("SPACE", 4.0),
+            c("SHIFT", 5.0),
+            c("CTRL", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_interact",
+        page: Page::Controls,
+        label: "Interact key",
+        about: "The key that interacts with the world. Read at the next start.",
+        target: Target::Bind {
+            name: "interact",
+            keys: &["E", "F", "Q", "R", "SPACE", "SHIFT", "CTRL", "T", "C", "V", "B", "G"],
+        },
+        choices: &[
+            c("E", 0.0),
+            c("F", 1.0),
+            c("Q", 2.0),
+            c("R", 3.0),
+            c("SPACE", 4.0),
+            c("SHIFT", 5.0),
+            c("CTRL", 6.0),
+            c("T", 7.0),
+            c("C", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_weapon_wheel",
+        page: Page::Controls,
+        label: "Weapon-wheel key",
+        about: "The key that opens the weapon and radio wheel. Read at the next start.",
+        target: Target::Bind {
+            name: "weapon_wheel",
+            keys: &["TAB", "T", "E", "F", "Q", "R", "SPACE", "SHIFT", "CTRL", "C", "V", "B"],
+        },
+        choices: &[
+            c("TAB", 0.0),
+            c("T", 1.0),
+            c("E", 2.0),
+            c("F", 3.0),
+            c("Q", 4.0),
+            c("R", 5.0),
+            c("SPACE", 6.0),
+            c("SHIFT", 7.0),
+            c("CTRL", 8.0),
+            c("C", 9.0),
+            c("V", 10.0),
+            c("B", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_crouch",
+        page: Page::Controls,
+        label: "Crouch key",
+        about: "The key that crouches. Read at the next start.",
+        target: Target::Bind {
+            name: "crouch",
+            keys: &["CTRL", "C", "SHIFT", "SPACE", "E", "F", "Q", "R", "T", "V", "B", "G"],
+        },
+        choices: &[
+            c("CTRL", 0.0),
+            c("C", 1.0),
+            c("SHIFT", 2.0),
+            c("SPACE", 3.0),
+            c("E", 4.0),
+            c("F", 5.0),
+            c("Q", 6.0),
+            c("R", 7.0),
+            c("T", 8.0),
+            c("V", 9.0),
+            c("B", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
+    Setting {
+        key: "bind_look_behind",
+        page: Page::Controls,
+        label: "Look-behind key",
+        about: "The key held to look behind. Read at the next start.",
+        target: Target::Bind {
+            name: "look_behind",
+            keys: &["V", "B", "C", "T", "E", "F", "Q", "R", "SPACE", "SHIFT", "CTRL", "G"],
+        },
+        choices: &[
+            c("V", 0.0),
+            c("B", 1.0),
+            c("C", 2.0),
+            c("T", 3.0),
+            c("E", 4.0),
+            c("F", 5.0),
+            c("Q", 6.0),
+            c("R", 7.0),
+            c("SPACE", 8.0),
+            c("SHIFT", 9.0),
+            c("CTRL", 10.0),
+            c("G", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },    Setting {
+        key: "bind_map",
+        page: Page::Controls,
+        label: "Map key",
+        about: "The key that opens the map. Read at the next start.",
+        target: Target::Bind {
+            name: "map",
+            keys: &["M", "N", "B", "V", "C", "T", "G", "H", "J", "K", "L", "TAB"],
+        },
+        choices: &[
+            c("M", 0.0),
+            c("N", 1.0),
+            c("B", 2.0),
+            c("V", 3.0),
+            c("C", 4.0),
+            c("T", 5.0),
+            c("G", 6.0),
+            c("H", 7.0),
+            c("J", 8.0),
+            c("K", 9.0),
+            c("L", 10.0),
+            c("TAB", 11.0),
+        ],
+        when: When::Start("the mouse and keyboard layer reads controls.ini once, at start"),
+        env: None,
+    },
 ];

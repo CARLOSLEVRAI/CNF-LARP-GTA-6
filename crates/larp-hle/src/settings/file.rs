@@ -32,6 +32,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controls => "controls",
     }
 }
 
@@ -181,6 +182,9 @@ pub(super) fn default_text() -> String {
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
+            ),
+            Page::Controls => out.push_str(
+                "; The layer's mouse and keyboard: the same values `controls.ini` holds.\n",
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));

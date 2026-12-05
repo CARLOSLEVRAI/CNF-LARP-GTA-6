@@ -119,6 +119,47 @@ pub(super) fn enabled() -> bool {
     *ENABLED
 }
 
+/// `LARP_DS_TRIGGER_LOG=1`: log, on each change, the effect objects the
+/// title builds, the trigger levels `SetRumble` carries and the effects that
+/// go out to the pad. A diagnostic for mapping the title's effects.
+pub(super) fn trigger_log() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_DS_TRIGGER_LOG").as_deref() == Ok("1"));
+    *ON
+}
+
+/// Lines [`trigger_log`] may still write, so a long session cannot flood the log.
+static TRIGGER_LOG_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(20_000);
+
+/// Logs `line` under `what` when it differs from the last line logged under
+/// the same `what` (and the budget allows).
+pub(super) fn trigger_log_change(what: &'static str, line: String) {
+    use std::sync::atomic::Ordering;
+    static LAST: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match last.iter_mut().find(|(w, _)| *w == what) {
+        Some((_, prev)) if *prev == line => return,
+        Some((_, prev)) => *prev = line.clone(),
+        None => last.push((what, line.clone())),
+    }
+    drop(last);
+    if TRIGGER_LOG_BUDGET
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        tracing::info!("trigger-log {what}: {line}");
+    }
+}
+
+/// An effect as `mode:b1 b2 ...` in hex.
+pub(super) fn trigger_hex(t: &Trigger) -> String {
+    let mut s = format!("{:02x}:", t[0]);
+    for b in &t[1..] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 fn trigger_mode_override() -> Option<&'static str> {
     static MODE: std::sync::LazyLock<Option<&'static str>> = std::sync::LazyLock::new(|| {
         match std::env::var("LARP_DS_TRIGGERS").as_deref() {
@@ -229,53 +270,6 @@ fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect
 }
 
-fn param_to_zone(pos: f32) -> usize {
-    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
-}
-
-fn param_to_strength(val: f32) -> u8 {
-    if val <= 0.0 {
-        0
-    } else {
-        (val.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
-    }
-}
-
-/// Encodes a range-based feedback/weapon/vibration effect using `start..=end`.
-fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let force = param_to_strength(strength);
-    if force == 0 {
-        // Sending mode 0x26 with all 10 zone bits set and packed force=0 leaves
-        // DualSense R2 latched at resistance level 1 (#875); always release cleanly.
-        return effect_off();
-    }
-    let mut strengths = [0u8; 10];
-    for s in &mut strengths[start..=end] {
-        *s = force;
-    }
-    encode_multi_position(mode, strengths, frequency)
-}
-
-/// Encodes a linear slope across `start_pos..=end_pos` into 10-zone `0x21`.
-fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let peak = param_to_strength(strength);
-    if peak == 0 {
-        return effect_off();
-    }
-    let span = (end - start).max(1) as f32;
-    let mut strengths = [0u8; 10];
-    for (idx, z) in (start..=end).enumerate() {
-        let t = idx as f32 / span;
-        let val = (1.0 + t * f32::from(peak - 1)).round() as u8;
-        strengths[z] = val.clamp(1, 8);
-    }
-    encode_multi_position(0x21, strengths, 0)
-}
-
 static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
     left: [0; 11],
     right: [0; 11],
@@ -335,6 +329,9 @@ pub(super) fn set_levels(left: f32, right: f32) {
         left: vibration(left),
         right: vibration(right),
     };
+    if trigger_log() {
+        trigger_log_change("levels", format!("left={left:.3} right={right:.3}"));
+    }
 }
 
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
@@ -351,49 +348,6 @@ fn vibration(level: f32) -> Trigger {
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
         zone_effect(0x26, force, freq)
-    }
-}
-
-// The title's effect type is the DualSense mode for the low values (3 slope,
-// 4 vibration, 6 weapon); the high ones are its own enum and go to the modes
-// the PS5 dispatcher uses for them. 10 is a vibration strength the original
-// method still applies, so it is left alone here.
-fn trigger_mode(ty: i32) -> u8 {
-    match ty {
-        1 => 0x01,
-        3 => 0x03,
-        4 => 0x04,
-        5 => 0x05,
-        6 => 0x06,
-        7 => 0x21,  // feedback
-        8 => 0x08,
-        9 => 0x09,
-        11 => 0x0b,
-        59 => 0x25, // bow
-        68 => 0x26, // galloping
-        79 => 0x21, // feedback
-        _ => 0,
-    }
-}
-
-fn effect(ty: i32, params: [f32; 3]) -> Trigger {
-    let start = params[0];
-    let end = if params[1] > 0.0 { params[1] } else { 1.0 };
-    let strength = params[2];
-    match trigger_mode(ty) {
-        0 | 0x12 => [0u8; 11],
-        0x05 => effect_off(),
-        0x03 => slope_effect(start, end, strength),
-        0x04 | 0x26 => {
-            let freq = if params[1] > 1.0 {
-                params[1].clamp(1.0, 250.0).round() as u8
-            } else {
-                0x40
-            };
-            range_effect(0x26, start, 1.0, strength, freq)
-        }
-        0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
-        _ => range_effect(0x21, start, end, strength, 0),
     }
 }
 
@@ -459,6 +413,16 @@ pub(super) fn install_hook() {
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
+    // Ported from Darner (lobomfz's project #273): the PS5 build's R2
+    // throttle notch in vehicles and its rumble motor curve. Each checks the
+    // code it patches and leaves another build alone.
+    let size = crate::runtime::image_size(base);
+    // SAFETY: `base` is the mapped title image (`size` bytes) and title code
+    // is not running yet.
+    unsafe {
+        larp_loader::vehicle_notch::install(base, size, trigger_log());
+        larp_loader::ps5_rumble::install(base, size);
+    }
 }
 
 #[cfg(windows)]
@@ -470,6 +434,7 @@ unsafe extern "system" fn apply_hook(
     list: *const std::ffi::c_void,
 ) -> u8 {
     use std::sync::atomic::Ordering;
+    larp_loader::vehicle_notch::set_pad(pad as usize);
     let original = ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return 0;
@@ -486,15 +451,35 @@ unsafe extern "system" fn apply_hook(
     result
 }
 
+/// The light bar colour the title asks for (target 4 of its effect objects:
+/// type 1 sets the colour from the bytes at +0x10, type 2 puts the default
+/// back), as the PS5 build shows it. From Darner / lobomfz's project #273.
+/// `None`: the pad's own colour, or `LARP_DS_LIGHTBAR`'s.
+static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
+
+/// The colour the PS5 build puts back with a type 2 effect on the light bar.
+const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
+
+/// The light bar to show: `LARP_DS_LIGHTBAR` when set, else the title's.
+pub(super) fn lightbar() -> Option<[u8; 3]> {
+    configured_lightbar().or_else(|| {
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let empty = Triggers::default();
+    let log = trigger_log();
     if list.is_null() {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        if log {
+            trigger_log_change("title", "list=null".into());
+        }
+        // No list: the held effects stay (the title turns them off itself).
         return;
     }
     // SAFETY: the title passes this layout.
@@ -502,31 +487,44 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
     let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
     if objects.is_null() || count == 0 || count > 64 {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        if log {
+            trigger_log_change(
+                "title",
+                format!("list objects_null={} count={count}", objects.is_null()),
+            );
+        }
         return;
     }
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let mut found = empty;
+    let mut described: Vec<String> = Vec::new();
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
         // The objects are heap allocations; only their vtable and getter
         // have to be in the title image.
         if object.is_null() {
+            if log {
+                described.push(format!("[{index}] null"));
+            }
             continue;
         }
         // SAFETY: the object starts with its vtable.
         let vtable = unsafe { std::ptr::read_unaligned(object.cast::<usize>()) };
         if !in_image(vtable, 16) {
+            if log {
+                described.push(format!("[{index}] vtable {vtable:#x} outside image"));
+            }
             continue;
         }
         // SAFETY: the type getter is the object's second vtable method.
         let getter = unsafe { std::ptr::read_unaligned((vtable as *const usize).add(1)) };
         if !in_image(getter, 1) {
+            if log {
+                described.push(format!("[{index}] getter {getter:#x} outside image"));
+            }
             continue;
         }
         let getter: unsafe extern "system" fn(*const std::ffi::c_void) -> i32 =
@@ -543,27 +541,82 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
                 f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
             ]
         };
-        // The title's own effect types 0 and 10 are the two trigger
-        // strengths (0x10 is the same level as a byte); type 2 resets one.
-        // The other types are the adaptive effects the PS5 dispatcher names.
-        let built = match ty {
-            0 => vibration(params[0]),
-            10 => vibration(unsafe { *(object as *const u8).add(0x10) } as f32 / 255.0),
-            2 => effect_off(),
-            _ => effect(ty, params),
-        };
-        if built[0] == 0 {
+        // Targets (subtype): 0 and 1 the rumble motors (they reach the pad as
+        // rumble already), 2 L2, 3 R2, 4 the light bar. The kinds and their
+        // values (bytes from +0x10) are the PS5 handler's: see
+        // `ps5_trigger`, ported from Darner (lobomfz's project #273), which
+        // matches what `LARP_DS_TRIGGER_LOG` showed (2 off, 4 weapon, 7
+        // per-zone resistance). An effect holds until replaced or turned off.
+        // SAFETY: the object's values run from +0x10 (Darner reads 16 bytes).
+        let values =
+            unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
+        if subtype == 4 {
+            let colour = match ty {
+                1 => Some([values[0], values[1], values[2]]),
+                2 => Some(LIGHTBAR_DEFAULT),
+                _ => None,
+            };
+            if let Some(colour) = colour {
+                *TITLE_LIGHTBAR
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(colour);
+            }
+            if log {
+                described.push(format!("[{index}] ty={ty} light bar {colour:?}"));
+            }
             continue;
         }
-        if subtype == 0 {
-            found.left = built;
-        } else {
-            found.right = built;
+        let side = match subtype {
+            2 => Some(false),
+            3 => Some(true),
+            _ => None,
+        };
+        let built: Option<Trigger> = side
+            .and(super::ps5_trigger::decode(ty, &values))
+            .map(super::ps5_trigger::encode);
+        let shown = built.unwrap_or([0u8; 11]);
+        if log {
+            // SAFETY: the bytes up to the parameters' end (0x1c) were read above.
+            let raw: Vec<u8> = (0..0x1c)
+                .map(|i| unsafe { *(object as *const u8).add(i) })
+                .collect();
+            let raw_hex: String = raw[8..].iter().map(|b| format!("{b:02x}")).collect();
+            described.push(format!(
+                "[{index}] vt=+{:#x} ty={ty} sub={subtype} p=[{:.3},{:.3},{:.3}] raw8..1c={raw_hex} -> {}",
+                vtable - base,
+                params[0],
+                params[1],
+                params[2],
+                trigger_hex(&shown),
+            ));
+        }
+        match (side, built) {
+            (Some(false), Some(effect)) => found.left = effect,
+            (Some(true), Some(effect)) => found.right = effect,
+            _ => {}
         }
     }
-    *HOOKED
+    if log {
+        trigger_log_change(
+            "title",
+            format!(
+                "count={count} {} => L {} R {}",
+                described.join(" | "),
+                trigger_hex(&found.left),
+                trigger_hex(&found.right)
+            ),
+        );
+    }
+    // A trigger the list names takes its new effect; the other keeps its own.
+    let mut held = HOOKED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if found.left[0] != 0 {
+        held.left = found.left;
+    }
+    if found.right[0] != 0 {
+        held.right = found.right;
+    }
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
@@ -899,8 +952,9 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
+        DONGLE, PadState, SONY, Sony, Triggers, lightbar, dongle_empty, mac, parse,
+        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, trigger_hex,
+        trigger_log, trigger_log_change, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1232,24 +1286,42 @@ mod host {
         // The speeds and effects the pad was sent last (a new connection's
         // motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        let mut sent_triggers = Triggers::default();
-        let lightbar = configured_lightbar();
-        let mut sent_lightbar = false;
+        // A DualSense keeps the last trigger effect it was sent, even one
+        // from an earlier run. Starting from "something was set" makes the
+        // first report turn both triggers off.
+        let mut sent_triggers = Triggers {
+            left: [0x21; 11],
+            right: [0x21; 11],
+        };
+        let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
             let wanted_triggers = triggers();
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            let lightbar = lightbar();
+            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                if trigger_log() && wanted_triggers != sent_triggers {
+                    trigger_log_change(
+                        "pad",
+                        format!(
+                            "L {} R {} (motors {} {})",
+                            trigger_hex(&outgoing_triggers.left),
+                            trigger_hex(&outgoing_triggers.right),
+                            wanted.0,
+                            wanted.1
+                        ),
+                    );
+                }
                 sent = wanted;
                 sent_triggers = wanted_triggers;
-                sent_lightbar = true;
+                sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1768,21 +1840,6 @@ mod tests {
     }
 
     #[test]
-    fn trigger_modes_map_the_title_effect_types() {
-        assert_eq!(effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
-        assert_eq!(effect(4, [0.5, 40.0, 0.5])[0], 0x26); // vibration (non-zero strength)
-        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x05); // vibration (zero strength -> off, #875)
-        assert_eq!(effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
-        assert_eq!(effect(7, [0.2, 0.8, 1.0])[0], 0x21);
-        assert_eq!(effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off
-        assert_eq!(effect(10, [0.0; 3])[0], 0);
-        // Range-aware weapon (0.5..=1.0 -> zones 5..=9): mask 0b11_1110_0000 = 0x03E0.
-        let weapon = effect(6, [0.5, 1.0, 1.0]);
-        assert_eq!(weapon[0], 0x25);
-        assert_eq!(&weapon[1..3], &[0xE0, 0x03]);
-    }
-
-    #[test]
     fn trigger_levels_use_the_vibration_form_and_release_cleanly() {
         let eff = vibration(1.0);
         assert_eq!(eff[0], 0x26);
@@ -1874,8 +1931,14 @@ mod tests {
     fn zero_strength_vibration_range_releases_trigger_off() {
         // #875: mode 0x26 with strength 0 must emit effect_off (0x05), not an
         // all-zones-enabled payload with force=0 (which DualSense latches stiff).
-        assert_eq!(range_effect(0x26, 0.0, 1.0, 0.0, 40), effect_off());
-        assert_eq!(range_effect(0x21, 0.0, 1.0, 0.0, 0), effect_off());
+        use super::super::ps5_trigger::{Trigger, encode};
+        let off = encode(Trigger::Vibration { position: 0, amplitude: 0, frequency: 40 });
+        assert_eq!(off, effect_off());
+        assert_eq!(encode(Trigger::MultiFeedback([0; 10])), effect_off());
+        assert_eq!(
+            encode(Trigger::MultiVibration { frequency: 40, amplitudes: [0; 10] }),
+            effect_off()
+        );
         let active = Triggers {
             left: [0; 11],
             right: vibration(0.5),

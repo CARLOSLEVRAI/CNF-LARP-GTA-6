@@ -161,6 +161,8 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     super::theme::apply(hwnd);
+    // The native mouse's raw input and capture go to the title's window.
+    crate::mousehook::window_created(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -193,7 +195,13 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+    // The native mouse: raw motion, the cursor, the click that captures.
+    if let Some(answer) = crate::mousehook::window_message(hwnd, message, wparam, lparam) {
+        return answer;
+    }
+    // Upstream's Mouse & Keyboard (raw input to the right stick, its own
+    // capture) only without the native mouse: one capture, one camera.
+    if !crate::mousehook::active() && super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.

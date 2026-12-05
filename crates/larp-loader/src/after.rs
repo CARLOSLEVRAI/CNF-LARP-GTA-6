@@ -133,3 +133,56 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         call_site(target, old, stub)
     }
 }
+
+/// What [`function_after`] jumps to for the function as it was, per site
+/// (the detour's `original`); leaked, one per hooked function.
+fn leaked_original() -> &'static std::sync::atomic::AtomicUsize {
+    Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)))
+}
+
+/// Makes the function at `target`, whose first bytes are `entry` (whole
+/// instructions, five bytes or more, no relative branch and no
+/// RIP-relative operand, as [`crate::detour`] requires), run `after` each
+/// time it returns, with the rcx it was called with and `cookie`; every
+/// caller of it, not one call site as [`call_after`]. The function runs
+/// with the registers and stack its caller set (the same thunk as
+/// [`call_after`]'s, reached through a detour). `entry` is compared with
+/// the image before anything is written: another build is refused.
+///
+/// # Safety
+/// `target` is the start of a function of mapped title code whose first
+/// bytes are `entry`, as [`crate::detour`] requires; the function returns
+/// to its caller (no jump out past it, no exception through it); no title
+/// code runs yet.
+pub unsafe fn function_after(target: usize, entry: &[u8], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
+    const STUB: usize = 24;
+    let original = leaked_original();
+    let site = {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        // The callee is known once the detour is placed (below).
+        sites.push(Site { callee: 0, after, cookie });
+        sites.len() - 1
+    };
+    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
+    let mut code = [0xCCu8; STUB];
+    code[..2].copy_from_slice(&[0x49, 0xBB]);
+    code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
+    code[10..12].copy_from_slice(&[0x48, 0xB8]);
+    code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
+    code[20..22].copy_from_slice(&[0xFF, 0xE0]);
+    // SAFETY: a fresh allocation of ours, written and then made executable;
+    // the function's entry is replaced as `detour` requires, by contract,
+    // and no title code runs before the site's callee is set.
+    unsafe {
+        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if stub == 0 {
+            return Err(DetourError::NoRoom(target));
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
+        let mut was = 0u32;
+        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        crate::detour::detour(target, entry, &[], stub, original)?;
+    }
+    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee = original.load(std::sync::atomic::Ordering::Acquire);
+    Ok(())
+}

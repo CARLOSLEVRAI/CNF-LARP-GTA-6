@@ -80,24 +80,74 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// The keyboard's stand-in gamepad (key, button): Darner's, its default
+/// `bindings.ini` with the table's keys it leaves free (README lists it).
+/// Letters count by where they are on the keyboard ([`pad_key`]), so
+/// W/A/S/D are Z/Q/S/D on AZERTY. Sticks: W/A/S/D left, I/J/K/L right;
+/// triggers Z and C, and the mouse's buttons (`fallback`). At the wheel
+/// (`crate::mousehook::vehicle_seat`) W and S are the triggers too.
+const FALLBACK_BUTTONS: [(u8, u32); 22] = [
     (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
+    (b'V', VIEW),
+    (0xA0, A), // left Shift
+    (0xA1, A), // right Shift
+    (0x0D, A), // Enter
+    (b'R', B),
+    (0x08, B), // Backspace
+    (0x20, X), // Space
     (b'X', X),
+    (b'F', Y),
     (b'Y', Y),
     (0x26, UP), // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
+    (0x09, LEFT_SHOULDER), // Tab
+    (b'Q', RIGHT_SHOULDER),
     (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
+    (0xA2, LEFT_STICK), // left Ctrl
+    (0xA3, LEFT_STICK), // right Ctrl
     (b'H', RIGHT_STICK),
+    (0x04, RIGHT_STICK), // middle mouse button
 ];
+
+/// The letters read by their place on the keyboard (scan code, the letter
+/// a US layout has there), Darner's.
+const LETTER_POSITIONS: [(u32, u8); 17] = [
+    (0x10, b'Q'),
+    (0x11, b'W'),
+    (0x12, b'E'),
+    (0x13, b'R'),
+    (0x15, b'Y'),
+    (0x17, b'I'),
+    (0x1E, b'A'),
+    (0x1F, b'S'),
+    (0x20, b'D'),
+    (0x21, b'F'),
+    (0x23, b'H'),
+    (0x24, b'J'),
+    (0x25, b'K'),
+    (0x26, b'L'),
+    (0x2C, b'Z'),
+    (0x2D, b'X'),
+    (0x2E, b'C'),
+];
+
+/// Which of the stand-in pad's keys `key` is: a letter by its place (see
+/// [`LETTER_POSITIONS`]), any other key by its virtual key; 0 for a letter
+/// key of a place the pad does not read (so the layout's letter there is
+/// not taken for another place's).
+fn pad_key(key: &KeyState) -> u8 {
+    if key.scan_code == 0 {
+        // No scan code from the host: the virtual key it is.
+        return key.virtual_key;
+    }
+    match LETTER_POSITIONS.iter().find(|&&(scan, _)| scan == key.scan_code) {
+        Some(&(_, letter)) => letter,
+        None if LETTER_POSITIONS.iter().any(|&(_, l)| l == key.virtual_key) => 0,
+        None => key.virtual_key,
+    }
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -160,7 +210,7 @@ impl Packets {
         // the kernel's time for the same event (`evtest` on the pad) it
         // gives the delay below this read.
         if down != self.down[slot] {
-            tracing::debug!(
+            tracing::info!(
                 "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
                  packet number up {steps}",
                 self.down[slot] & 0xffff,
@@ -172,7 +222,7 @@ impl Packets {
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            tracing::info!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
     }
 
@@ -208,30 +258,161 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
+/// Pad controls by `bindings.ini` name (Darner's).
+const BINDING_NAMES: &[(&str, u32)] = &[
+    ("A", A),
+    ("B", B),
+    ("X", X),
+    ("Y", Y),
+    ("LB", LEFT_SHOULDER),
+    ("RB", RIGHT_SHOULDER),
+    ("LS", LEFT_STICK),
+    ("RS", RIGHT_STICK),
+    ("Menu", MENU),
+    ("View", VIEW),
+    ("DpadUp", UP),
+    ("DpadDown", DOWN),
+    ("DpadLeft", LEFT),
+    ("DpadRight", RIGHT),
+];
+
+/// The keyboard's (and mouse's) stand-in pad. With the native mouse
+/// (`crate::mousehook`, which turns the camera itself) ours: `bindings.ini`
+/// or the built-in Darner layout, with WASD driving at the wheel. Without
+/// it, upstream's Mouse & Keyboard (`mouse`, `controls.ini`, the mouse on
+/// the right stick) unless `LARP_CONTROLS=pad`. One mapping at a time.
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
+    if !crate::mousehook::active() && mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+    match crate::bindings::get(BINDING_NAMES) {
+        Some(b) => fallback_bound(keys, b),
+        None => fallback_builtin(keys),
     }
 }
+
+/// The stand-in pad from `bindings.ini` (`crate::bindings`). Mouse keys
+/// count only while the native mouse has the mouse captured (or without
+/// the native mouse); at the wheel the built-in driving layout (W/S gas
+/// and brake, mouse buttons the shoulders) stays on top, as Darner's.
+fn fallback_bound(keys: &[KeyState], b: &crate::bindings::Bindings) -> PadState {
+    use crate::bindings::{self as bd, matches};
+    use crate::mousehook::{self, VehicleSeat};
+    let native = mousehook::active();
+    let captured = !native || mousehook::captured();
+    let driving = mousehook::vehicle_seat() == VehicleSeat::Driver;
+    let held = |vk: u8| -> bool {
+        match vk {
+            bd::WHEEL_UP | bd::WHEEL_DOWN => captured && bd::wheel_held(vk),
+            1..=6 if vk != 3 => {
+                captured
+                    && !(native && driving && (vk == 1 || vk == 2))
+                    && !(vk == 1 && native && mousehook::lmb_swallowed())
+                    && keys.iter().any(|k| k.virtual_key == vk)
+            }
+            _ => keys.iter().any(|k| matches(vk, pad_key(k))),
+        }
+    };
+    let axis = |i: usize| -> f32 { if b.axes[i].iter().any(|&k| held(k)) { 1.0 } else { 0.0 } };
+    let raw = |vk: u8| -> f32 { if keys.iter().any(|k| pad_key(k) == vk) { 1.0 } else { 0.0 } };
+    let mut buttons = b.buttons.iter().filter(|&&(k, _)| held(k)).fold(0, |all, (_, bit)| all | bit);
+    let mut left_trigger = axis(bd::LT);
+    let mut right_trigger = axis(bd::RT);
+    let mut left_y = axis(bd::MOVE_UP) - axis(bd::MOVE_DOWN);
+    if driving {
+        left_trigger = left_trigger.max(axis(bd::MOVE_DOWN));
+        right_trigger = right_trigger.max(axis(bd::MOVE_UP));
+        left_y = raw(0xA0) - raw(0xA2);
+        if native && mousehook::captured() && !mousehook::is_radial_wheel_active() {
+            if raw(0x02) != 0.0 {
+                buttons |= LEFT_SHOULDER;
+            }
+            if raw(0x01) != 0.0 && !mousehook::lmb_swallowed() {
+                buttons |= RIGHT_SHOULDER;
+            }
+        }
+    }
+    let keys_x = axis(bd::LOOK_RIGHT) - axis(bd::LOOK_LEFT);
+    let keys_y = axis(bd::LOOK_UP) - axis(bd::LOOK_DOWN);
+    // Without the native mouse this is `LARP_CONTROLS=pad`: no mouse look.
+    let (mouse_x, mouse_y) = if native { mousehook::wheel_stick() } else { (0.0, 0.0) };
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x: axis(bd::MOVE_RIGHT) - axis(bd::MOVE_LEFT),
+        left_y,
+        right_x: if keys_x != 0.0 { keys_x } else { mouse_x },
+        right_y: if keys_y != 0.0 { keys_y } else { mouse_y },
+    }
+}
+
+fn fallback_builtin(keys: &[KeyState]) -> PadState {
+    use crate::mousehook::{self, VehicleSeat};
+    let on = |vk: u8| -> f32 { if keys.iter().any(|k| pad_key(k) == vk) { 1.0 } else { 0.0 } };
+    let native = mousehook::active();
+    let seat = mousehook::vehicle_seat();
+    let driving = seat == VehicleSeat::Driver;
+    let mut buttons = FALLBACK_BUTTONS
+        .iter()
+        // The middle button below, when the native mouse has the mouse.
+        // At the wheel Shift / Ctrl lean (below), not A / the left stick's
+        // click (Darner's `stand_in_pad`: Shift would press A, Ctrl L3).
+        .filter(|&&(vk, _)| !(native && vk == 0x04) && !(driving && matches!(vk, 0xA0..=0xA3)) && on(vk) != 0.0)
+        .fold(0, |all, (_, bit)| all | bit);
+    // Darner's: at the wheel W and S are the gas and the brake, the left
+    // Shift and Ctrl lean (the left stick up and down).
+    let (mut left_trigger, mut right_trigger, left_y) = if driving {
+        (on(b'Z').max(on(b'S')), on(b'C').max(on(b'W')), on(0xA0) - on(0xA2))
+    } else {
+        (on(b'Z'), on(b'C'), on(b'W') - on(b'S'))
+    };
+    let keys_x = on(b'L') - on(b'J');
+    let keys_y = on(b'I') - on(b'K');
+    let (mouse_x, mouse_y) = if native {
+        // The mouse's buttons while it is captured (in play), Darner's:
+        // at the wheel right and left are the left and right shoulders
+        // (nothing while the weapon wheel is open), else the left and right
+        // triggers; the middle one the right stick's click.
+        if mousehook::captured() {
+            let lmb = on(0x01) != 0.0 && !mousehook::lmb_swallowed();
+            let rmb = on(0x02) != 0.0;
+            if on(0x04) != 0.0 {
+                buttons |= RIGHT_STICK;
+            }
+            if driving {
+                if !mousehook::is_radial_wheel_active() {
+                    if rmb {
+                        buttons |= LEFT_SHOULDER;
+                    }
+                    if lmb {
+                        buttons |= RIGHT_SHOULDER;
+                    }
+                }
+            } else {
+                left_trigger = left_trigger.max(if rmb { 1.0 } else { 0.0 });
+                right_trigger = right_trigger.max(if lmb { 1.0 } else { 0.0 });
+            }
+        }
+        // The mouse looks through the title's camera (`mousehook`); it
+        // points the stick only on the weapon wheel.
+        mousehook::wheel_stick()
+    } else {
+        // No native mouse and `LARP_CONTROLS=pad` (else `mouse::mnk_pad`
+        // serves): the keyboard only, the mouse is left alone.
+        (0.0, 0.0)
+    };
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x: on(b'D') - on(b'A'),
+        left_y,
+        right_x: if keys_x != 0.0 { keys_x } else { mouse_x },
+        right_y: if keys_y != 0.0 { keys_y } else { mouse_y },
+    }
+}
+
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
@@ -338,7 +519,9 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let taken = menu::input(held, anything);
+    crate::mousehook::set_layer_menu(taken);
+    if taken {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -677,6 +860,8 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        // The native mouse's capture, as the title's state wants it.
+        crate::mousehook::poll(host::focused());
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -778,7 +963,7 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::debug!(device = index, connected = !was, "input device: connection changed");
+            tracing::info!(device = index, connected = !was, "input device: connection changed");
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -813,7 +998,7 @@ type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::debug!("GameInputCreate: called");
+    tracing::info!("GameInputCreate: called");
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1067,7 +1252,7 @@ extern "system" fn register_device(
                 .map(|i| registration.event(i, now, STATUS_CONNECTED, 0))
                 .collect();
         }
-        tracing::debug!(
+        tracing::info!(
             kind = format_args!("{kind:#x}"),
             enumeration,
             devices = found.len(),
@@ -1557,7 +1742,8 @@ mod host {
         if focused() {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
+            let held: Vec<u8> = (0x01..=0xFE_u8)
+                .filter(|vk| *vk != 0x03 && !(0x06..0x08).contains(vk))
                 .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
@@ -1577,13 +1763,39 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            process == GetCurrentProcessId() || our_window_under_cursor().is_some()
         }
+    }
+
+    /// Under Wine the foreground window is not always ours while the game has
+    /// the keyboard: the window under the cursor (kept on it by the mouse
+    /// capture) says the game is the one being played.
+    fn our_window_under_cursor() -> Option<(isize, isize, isize, isize)> {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, GetWindowRect, WindowFromPoint, GA_ROOT};
+        let mut at = POINT { x: 0, y: 0 };
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut process = 0;
+        // SAFETY: plain queries on out-parameters of ours.
+        unsafe {
+            if GetCursorPos(&mut at) == 0 {
+                return None;
+            }
+            let window = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if window.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(window, &mut process);
+            if process != GetCurrentProcessId() || GetWindowRect(window, &mut rect) == 0 {
+                return None;
+            }
+        }
+        Some((rect.left as isize, rect.top as isize, rect.right as isize, rect.bottom as isize))
     }
 
 }

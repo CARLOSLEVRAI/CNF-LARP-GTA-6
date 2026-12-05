@@ -243,6 +243,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if let Some(said) = crate::slfg::status() {
+        return said;
+    }
     let (generator, most) = match offered() {
         Ok(found) => found,
         Err(why) => return larp_core::i18n::format("status.not_there", &[&why]),
@@ -491,6 +494,20 @@ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Always-on presentation counters for [`live_report`], apart from the
+/// diagnostics report's (which it zeroes): pictures of ours actually handed
+/// to the swap chain, by kind; shows that silently did nothing; presents that
+/// did not return S_OK; and the time spent inside the swap chain's Present.
+static LIVE_SHOWN_GENERATED: AtomicU64 = AtomicU64::new(0);
+static LIVE_SHOWN_KEPT: AtomicU64 = AtomicU64::new(0);
+static LIVE_SHOW_NOTHING: AtomicU64 = AtomicU64::new(0);
+static LIVE_PRESENT_FAILED: AtomicU64 = AtomicU64::new(0);
+static LIVE_PRESENT_MICROS: AtomicU64 = AtomicU64::new(0);
+static LIVE_PRESENT_MAX_MICROS: AtomicU64 = AtomicU64::new(0);
+static LIVE_TITLE: AtomicU64 = AtomicU64::new(0);
+static LIVE_GENERATED: AtomicU64 = AtomicU64::new(0);
+static LIVE_DROPPED: AtomicU64 = AtomicU64::new(0);
+static LIVE_ASIDE: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
@@ -562,7 +579,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    // Streamline's frame generation (`crate::slfg`) tags the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -949,7 +967,11 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        let Some(pictures) = self.pictures.clone() else {
+            LIVE_SHOW_NOTHING.fetch_add(1, Relaxed);
+            return;
+        };
+        let generated = matches!(shown, Shown::Generated(_));
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -959,7 +981,10 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else {
+            LIVE_SHOW_NOTHING.fetch_add(1, Relaxed);
+            return;
+        };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1006,13 +1031,28 @@ impl Presenting {
         }
         if ran {
             self.present();
+            if generated { &LIVE_SHOWN_GENERATED } else { &LIVE_SHOWN_KEPT }.fetch_add(1, Relaxed);
+        } else {
+            LIVE_SHOW_NOTHING.fetch_add(1, Relaxed);
         }
     }
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let started = Instant::now();
+        let hr = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        let micros = started.elapsed().as_micros() as u64;
+        LIVE_PRESENT_MICROS.fetch_add(micros, Relaxed);
+        LIVE_PRESENT_MAX_MICROS.fetch_max(micros, Relaxed);
+        if hr.is_err() || hr.0 != 0 {
+            LIVE_PRESENT_FAILED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(hr = format_args!("{:#x}", hr.0), "frame generation: a present of ours did not return S_OK (said once; counted)");
+            }
+        }
+        crate::host::presented(hr);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1024,6 +1064,7 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    LIVE_DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
@@ -1382,6 +1423,8 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    LIVE_TITLE.fetch_add(1, Relaxed);
+    live_report();
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -1394,6 +1437,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        LIVE_ASIDE.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
         false
@@ -1594,6 +1638,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    LIVE_GENERATED.fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1605,6 +1650,56 @@ pub(crate) fn present(
     drop(presenting);
     WAITING.notify_one();
     true
+}
+
+/// Every 5 s while frame generation is on (all builds, INFO): what was
+/// really presented. `generated_shown/s` near `title/s * N` means generated
+/// frames reach the swap chain; `dropped` means they were made but the
+/// title's next frame came first; `aside` means frames went the plain way
+/// (no inputs, no camera, failure); a large `present_ms` means Present
+/// blocks (FIFO/vsync or a frame-latency limit in vkd3d-proton), which caps
+/// what can be shown no matter how many frames are generated.
+fn live_report() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = held(&LAST);
+    let now = Instant::now();
+    let Some(then) = *last else {
+        *last = Some(now);
+        return;
+    };
+    let seconds = now.duration_since(then).as_secs_f64();
+    if seconds < 5.0 {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    let (title, generated, shown_g, shown_k) =
+        (take(&LIVE_TITLE), take(&LIVE_GENERATED), take(&LIVE_SHOWN_GENERATED), take(&LIVE_SHOWN_KEPT));
+    let (dropped, aside, nothing, failed) =
+        (take(&LIVE_DROPPED), take(&LIVE_ASIDE), take(&LIVE_SHOW_NOTHING), take(&LIVE_PRESENT_FAILED));
+    let (micros, max) = (take(&LIVE_PRESENT_MICROS), take(&LIVE_PRESENT_MAX_MICROS));
+    let presents = shown_g + shown_k;
+    let ps = |v: u64| v as f64 / seconds;
+    tracing::info!(
+        mode = %match (running(), generated_each()) {
+            (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
+            _ => "off".to_owned(),
+        },
+        title_per_s = format_args!("{:.1}", ps(title)),
+        generated_per_s = format_args!("{:.1}", ps(generated)),
+        generated_shown_per_s = format_args!("{:.1}", ps(shown_g)),
+        own_shown_per_s = format_args!("{:.1}", ps(shown_k)),
+        presents_ours_per_s = format_args!("{:.1}", ps(presents)),
+        dropped_per_s = format_args!("{:.1}", ps(dropped)),
+        title_plain_per_s = format_args!("{:.1}", ps(aside)),
+        show_did_nothing = nothing,
+        present_not_ok = failed,
+        present_ms_avg = format_args!("{:.2}", if presents > 0 { micros as f64 / presents as f64 / 1000.0 } else { 0.0 }),
+        present_ms_max = format_args!("{:.2}", max as f64 / 1000.0),
+        tearing = crate::host::present_flags() != windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
+        "frame generation: presented in the last {seconds:.1} s"
+    );
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -1688,4 +1783,148 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+
+/// The frames asked to be generated to each of the title's (0 off, up to
+/// three), for Streamline's frame generation (`crate::slfg`), which says
+/// itself what the card gives.
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
+/// A frame's inputs for Streamline's frame generation: the copies of its
+/// depth and motion vectors and what its constants are made of.
+pub(crate) struct ForStreamline {
+    pub depth: ID3D12Resource,
+    pub vectors: ID3D12Resource,
+    pub render: [u32; 2],
+    pub vectors_size: [u32; 2],
+    /// Whether the camera came from the title's viewport record (else a
+    /// projection of the dispatch's planes and field of view, the camera's
+    /// motion left to the motion vectors, as Darner does).
+    pub camera: bool,
+    view: View,
+    earlier: View,
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+    reset: bool,
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    /// Held until a later present (the copies the tags name).
+    pub keep: Box<dyn std::any::Any + Send>,
+}
+
+/// The view of the last frame given to Streamline, and whether it was the
+/// title's camera.
+static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+
+impl View {
+    /// No camera record: the camera at the origin looking down its negative
+    /// third axis, with the dispatch's planes, field of view and the render
+    /// size's aspect.
+    fn projection_only(inputs: &Inputs) -> Option<View> {
+        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let fov = f64::from(inputs.fov);
+        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
+        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
+            return None;
+        }
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
+        let (a, b) = if inputs.depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
+        Some(View {
+            to_world: identity,
+            from_world: identity,
+            to_clip,
+            from_clip,
+            near: near as f32,
+            far: far as f32,
+            fov: fov as f32,
+            aspect: aspect as f32,
+        })
+    }
+}
+
+/// The inputs of the frame last submitted, taken (each frame's once), for
+/// Streamline's frame generation; `None` without one or without a usable
+/// camera.
+pub(crate) fn for_streamline() -> Option<ForStreamline> {
+    let inputs = held(&SUBMITTED).take()?;
+    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let camera = recorded.is_some();
+    let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
+        NO_CAMERA.fetch_add(1, Relaxed);
+        *held(&SL_EARLIER) = None;
+        return None;
+    };
+    let mut earlier_slot = held(&SL_EARLIER);
+    // A change between the title's camera and none starts anew.
+    let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
+    *earlier_slot = Some((view, camera));
+    drop(earlier_slot);
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    Some(ForStreamline {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        camera,
+        view,
+        earlier: earlier.unwrap_or(view),
+        jitter: inputs.jitter,
+        vectors_scale: inputs.vectors_scale,
+        reset: inputs.reset || earlier.is_none(),
+        depth_inverted: inputs.depth_inverted,
+        vectors_jittered: inputs.vectors_jittered,
+        keep: Box::new(inputs.copies.clone()),
+    })
+}
+
+impl ForStreamline {
+    /// Streamline's common constants of the frame. As Darner gives them
+    /// (which shows generated frames under Proton): the jitter in render
+    /// pixels as the title's upscaler takes it, and the motion vector scale
+    /// to normalised screen space (FidelityFX's scale over the vectors'
+    /// size).
+    pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
+        use crate::slfg::abi;
+        let [right, up, forward, at] = self.view.axes();
+        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        abi::Constants {
+            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+            camera_view_to_clip: single(&self.view.to_clip),
+            clip_to_camera_view: single(&self.view.from_clip),
+            clip_to_lens_clip: identity,
+            clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
+            prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
+            jitter_offset: self.jitter,
+            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
+            camera_pinhole_offset: [0.0, 0.0],
+            camera_pos: at,
+            camera_up: up,
+            camera_right: right,
+            camera_fwd: forward,
+            camera_near: self.view.near,
+            camera_far: self.view.far,
+            camera_fov: self.view.fov,
+            camera_aspect_ratio: self.view.aspect,
+            motion_vectors_invalid_value: 0.0,
+            depth_inverted: abi::boolean(self.depth_inverted),
+            camera_motion_included: abi::TRUE,
+            motion_vectors_3d: abi::FALSE,
+            reset: abi::boolean(self.reset),
+            orthographic_projection: abi::FALSE,
+            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
+            min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
 }

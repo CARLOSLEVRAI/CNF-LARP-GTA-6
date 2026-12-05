@@ -382,7 +382,7 @@ pub(super) fn report() {
         super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let steps: Vec<u64> =
         super::HOST_PACKET_STEPS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-    tracing::debug!(
+    tracing::info!(
         "host pads since the last line: packet number changes per slot {packets:?}, its rise per slot {steps:?} \
          (a rise above the changes: several changes of the host's state between two polls); a host pad used since \
          the start: {}",
@@ -447,7 +447,7 @@ pub(super) fn report() {
         }
     }
     let empty_calls = s.get_state_empty.count;
-    tracing::debug!(
+    tracing::info!(
         "input over {frames} frames: reading calls{devices}{}; GetCurrentTimestamp {}; gamepad readings \
          handed out: age {} ms, readings behind the newest {}, since the poll thread last read the host {} ms \
          (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \

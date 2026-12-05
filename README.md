@@ -124,3 +124,7 @@ cargo build --release -p larp
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+
+## Linux (Proton)
+
+Full step-by-step guide: [linux/README.md](linux/README.md).

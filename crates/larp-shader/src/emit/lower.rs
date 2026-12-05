@@ -4582,6 +4582,11 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            // `src_scc`: SCC as 0 or 1.
+            Operand::Const(253) => {
+                let bit = self.scc_in(inst)?;
+                Ok(self.s.m.cast(self.cur, Cast::ZExt, bit, self.s.t.i32))
+            }
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),
@@ -11526,7 +11531,7 @@ impl<'a> Lower<'a> {
         };
         let float = op.ends_with("_f16");
         let n = match op {
-            "fma_f16" | "mad_u16" | "mad_i16" => 3,
+            "fma_f16" | "mad_u16" | "mad_i16" | "fmac_f16" => 3,
             "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "add_u16" | "sub_u16" | "add_i16"
             | "sub_i16" | "mul_lo_u16" | "lshlrev_b16" | "lshrrev_b16" | "ashrrev_i16"
             | "max_u16" | "min_u16" | "max_i16" | "min_i16" => 2,
@@ -11541,7 +11546,30 @@ impl<'a> Lower<'a> {
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
+                let h = if op == "fmac_f16" {
+                    // VOP2: no op_sel, each half of the result reads the same
+                    // half of each source; the accumulator is the destination.
+                    let x = if k == 2 {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                        self.i32_of(acc)?
+                    } else {
+                        let o = *v.src.get(k).ok_or("a missing operand")?;
+                        self.f16_operand(inst, &o)?
+                    };
+                    let x = if high {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    let m = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, x, m)
+                } else {
+                    self.packed_src(inst, k, high, float)?
+                };
                 if float {
                     let mut f = self
                         .s
@@ -11773,6 +11801,39 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 self.s
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a])
+            }
+            "v_dot4c_i32_i8" | "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
+                // acc + the sum of the four byte products; acc is src2, or
+                // for the VOP2 form the destination as it was. Modifiers are
+                // the defaults the decoder leaves (no clamp).
+                let Fields::Valu(v) = &inst.fields else {
+                    return Err("an accumulator");
+                };
+                if v.clamp {
+                    return Err("a clamped dot product");
+                }
+                let mut sum = if name == "v_dot4c_i32_i8" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                    self.i32_of(acc)?
+                } else {
+                    s(self, 2)?
+                };
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let ext = if name == "v_dot4_u32_u8" { Bin::LShr } else { Bin::AShr };
+                let k24 = k(self, 24);
+                for i in 0..4 {
+                    let left = k(self, 24 - 8 * i);
+                    let x = self.s.m.bin(c, Bin::Shl, a, left);
+                    let x = self.s.m.bin(c, ext, x, k24);
+                    let y = self.s.m.bin(c, Bin::Shl, b, left);
+                    let y = self.s.m.bin(c, ext, y, k24);
+                    let p = self.s.m.bin(c, Bin::Mul, x, y);
+                    sum = self.s.m.bin(c, Bin::Add, sum, p);
+                }
+                sum
             }
             "v_bcnt_u32_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);

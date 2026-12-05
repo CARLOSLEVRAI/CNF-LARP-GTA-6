@@ -287,7 +287,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = if crate::cardmem::tight_vram() {
+        (4 << 20, 256 << 20)
+    } else {
+        (CARD_LEAST, CARD_MOST)
+    };
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -396,8 +400,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let cap = if crate::cardmem::tight_vram() { 192 << 20 } else { WINDOW_MAPPED_MOST };
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > cap {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }

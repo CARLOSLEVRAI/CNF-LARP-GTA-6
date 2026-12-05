@@ -937,6 +937,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// The containers of the shaders earlier runs created, as the pipeline cache
+/// folder `dir` keeps them (`created-shaders.bin`): the title's own bytes,
+/// which a run's shader cache is keyed by (`larp translate --fill-cache`).
+pub fn created_containers(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    created::containers_in(dir).into_values().collect()
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

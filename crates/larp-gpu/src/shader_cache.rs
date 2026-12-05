@@ -37,7 +37,7 @@ pub fn use_shader_cache(dir: PathBuf) {
 }
 
 /// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
+pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
@@ -104,6 +104,40 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Before [`fill`]: the cache open ([`use_shader_cache`]) and the host device
+/// made, so that the key holds what a run's holds of the host: the view
+/// heap's limits (`descriptor::host::probe_view_limit`, which a run calls
+/// before its first translation, `pipeline::translate`) and whether it runs
+/// waves of 32 (set when the device is made). What they are, as text.
+pub fn fill_ready() -> Result<String, String> {
+    if CACHE.get().is_none() {
+        return Err("the shader cache is not open".into());
+    }
+    if crate::host::host().is_none() {
+        return Err("no host D3D12 device: the key holds its view heap and wave width".into());
+    }
+    crate::descriptor::host::probe_view_limit();
+    Ok(format!(
+        "view heap null slot {}, the title's slots end at {}, waves of 32: {}",
+        larp_shader::emit::view_heap_limit(),
+        larp_shader::emit::view_title_limit(),
+        larp_shader::emit::host_uses_wave32()
+    ))
+}
+
+/// Ahead of a run (`larp translate --fill-cache`, after [`fill_ready`]):
+/// `container`'s translation, or with `quad_mask` its quad mask variant, from
+/// the cache or translated into it, under the key a run looks it up by
+/// ([`host_shader`], [`host_shader_quad_masked`]). [`counts`] tells which.
+pub fn fill(container: &[u8], quad_mask: bool) -> Result<(), String> {
+    let made = if quad_mask {
+        host_shader_quad_masked(container)
+    } else {
+        host_shader(container)
+    };
+    made.map(drop)
 }
 
 fn translation(

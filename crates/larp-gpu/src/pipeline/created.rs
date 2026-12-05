@@ -349,6 +349,17 @@ impl<'a> ListedShaders<'a> {
     }
 }
 
+/// The container of every shader listed in the pipeline cache folder `dir`, by its hash as logged
+/// (`larp translate --fill-cache`, from 890uhjwg/CNF-Larp 9b91a12).
+pub(crate) fn containers_in(dir: &Path) -> HashMap<String, Vec<u8>> {
+    let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default();
+    let mut out = HashMap::new();
+    visit_shaders(&bytes, |full, container| {
+        out.insert(full.to_hex()[..16].to_owned(), container.to_vec());
+    });
+    out
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {

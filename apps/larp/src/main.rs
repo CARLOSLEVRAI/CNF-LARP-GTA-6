@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fill_cache;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -99,6 +100,13 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate into the run's shader cache instead (`LARP_CACHE_DIR`):
+        /// every shader found, and every one earlier runs created, with the
+        /// quad mask variant of each pixel program, so that no run has to.
+        /// Nothing is reported but counts. Run it with the environment the
+        /// game runs with (`fill-cache.ps1` beside `launch.ps1`).
+        #[arg(long, conflicts_with_all = ["validate", "pipelines", "list"])]
+        fill_cache: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -194,7 +202,11 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            fill_cache,
         } => {
+            if fill_cache {
+                return fill_cache::run(paths, jobs);
+            }
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {

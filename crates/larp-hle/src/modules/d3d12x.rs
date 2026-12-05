@@ -42,6 +42,18 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 }
 
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+
+/// Ahead of a run (`larp translate --fill-cache`): the shader cache in `dir`
+/// opened as a run opens it ([`use_shader_cache`]), without the pipeline
+/// cache beside it, whose files only a run writes.
+pub fn open_shader_cache(dir: std::path::PathBuf) {
+    larp_gpu::shader_cache::use_shader_cache(dir);
+}
+
+pub use larp_gpu::pipeline::created_containers;
+pub use larp_gpu::shader_cache::{
+    counts as shader_cache_counts, fill as fill_shader_cache, fill_ready as shader_cache_fill_ready,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

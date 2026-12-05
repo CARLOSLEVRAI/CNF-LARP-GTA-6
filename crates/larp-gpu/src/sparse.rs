@@ -221,7 +221,10 @@ fn tier(device: &ID3D12Device) -> i32 {
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
+        // Also on by default on AMD: with reserved buffers an RDNA3 card (and the RDNA2
+        // cards of #63/#193/#234) took a GPU page fault at no allocation on the first world
+        // frame (0x887A0006); with them whole it plays.
+        Err(_) => crate::host::on_wine() || larp_shader::emit::host_is_amd(),
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(

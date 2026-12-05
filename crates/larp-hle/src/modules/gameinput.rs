@@ -24,11 +24,31 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-pub mod mouse;
+pub(crate) mod mnk;
+mod native_mouse;
 mod playstation;
 mod script;
 mod sdl;
 mod stats;
+
+pub use mnk::{preferred_prompt_style, printed_letters, prompt_keys};
+pub use native_mouse::{
+    MapDragStep, adjust_mouse_sensitivity, apply_effective_capture, cached_radial_wheel_active,
+    has_pending_menu_hover, is_map_dragging, is_ui_map_button_held, map_drag_invert,
+    map_drag_sensitivity, map_mouse_cursor_active, menu_mouse_enabled, mouse_captured,
+    mouse_invert_y, mouse_sensitivity, native_mouse_enabled, native_mouse_hooks_wanted,
+    on_client_lbutton_down, on_lbutton_up, on_mbutton_up, on_mouse_wheel, on_raw_input,
+    on_rbutton_up, on_ui_mbutton_down, on_ui_mouse_move, on_ui_mouse_wheel, on_ui_rbutton_down,
+    on_ui_xbutton_down, on_ui_xbutton_up, on_window_unfocused, refresh_cursor_clip,
+    refresh_ui_cursor, register_raw_mouse, right_stick_mouse_active, set_map_mouse_cursor_active,
+    take_map_cursor_if_moved, take_map_drag_step, take_map_zoom_wheel_delta,
+    take_menu_hover_cursor_if_moved, take_mouse_delta_for_block, toggle_user_mouse_capture,
+    ui_cursor_norm,
+};
+
+pub fn monotonic_us() -> u64 {
+    now()
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -209,9 +229,6 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
-    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -338,8 +355,9 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    if menu::input_with_keys(held, anything, &raw_vks) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -678,7 +696,13 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let mut overlay = native_mouse::sample_overlay(&pads, &keys);
+        if larp_gpu::pipeline::holding_input() {
+            overlay.pad = PadState::default();
+            overlay.lt_override = None;
+            overlay.rt_override = None;
+        }
+        let events = self.state().poll(&self.devices, pads, keys, overlay);
         stats::polled();
         self.deliver(events);
     }
@@ -724,23 +748,52 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        overlay: native_mouse::PadOverlay,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let mnk_active = mnk::enabled() || native_mouse::native_mouse_enabled();
+        let typed = if crate::settings::menu_open() || larp_gpu::pipeline::holding_input() {
+            PadState::default()
+        } else if mnk_active {
+            native_mouse::fallback_for_seat(&keys, overlay.seat)
+        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
+        let mut first_merged = false;
         for (slot, pad) in pads.into_iter().enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
+            let pad = pad.map(|p| {
+                if mnk_active {
+                    if !first_merged {
+                        first_merged = true;
+                        native_mouse::apply_trigger_overrides(
+                            native_mouse::merged(native_mouse::merged(p, typed), overlay.pad),
+                            overlay.lt_override,
+                            overlay.rt_override,
+                        )
+                    } else {
+                        p
+                    }
+                } else {
+                    with_keys(p, &typed)
+                }
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
+        let fallback = (!any_pad).then(|| {
+            Value::Pad(if mnk_active {
+                native_mouse::apply_trigger_overrides(
+                    native_mouse::merged(typed, overlay.pad),
+                    overlay.lt_override,
+                    overlay.rt_override,
+                )
+            } else {
+                typed
+            })
+        });
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1329,8 +1382,10 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
-    match &reading(this).value {
+    let r = reading(this);
+    match &r.value {
         Value::Pad(state) if !out.is_null() => {
+            native_mouse::note_pad_delivered(r.timestamp);
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true

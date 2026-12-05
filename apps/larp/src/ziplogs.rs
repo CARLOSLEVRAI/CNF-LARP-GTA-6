@@ -128,8 +128,8 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // 2. options.ini & controls.ini
-    for name in ["options.ini", "controls.ini"] {
+    // 2. options.ini, bindings.ini & controls.ini
+    for name in ["options.ini", "bindings.ini", "controls.ini"] {
         let p = root.join(name);
         if p.is_file() {
             add_file(name.to_owned(), &p);

@@ -49,6 +49,7 @@ pub fn run(
     drop(prepared);
     drop(original);
     larp_hle::runtime::set_main_image(image.base());
+    larp_hle::runtime::set_image_size(image.base(), image.info().size_of_image as usize);
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
     println!(
@@ -121,27 +122,24 @@ pub fn run(
         return Ok(());
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    // and PC Keyboard & Mouse key-cap prompts matching `bindings.ini`:
+    //   Prompts = auto (default): PlayStation if a DualSense/DS4 pad is connected,
+    //                             else Keyboard & Mouse keycaps when MnK is on, else Xbox
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard & mouse key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if larp_hle::modules::gameinput::playstation_pad_present() => {
-                Some(larp_game::prompts::Style::PlayStation)
-            }
-            _ => None,
-        };
-        if let Some(style) = style {
+        let ps_present = larp_hle::modules::gameinput::playstation_pad_present();
+        if let Some(style) = larp_hle::modules::gameinput::preferred_prompt_style(ps_present) {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                larp_game::prompts::Style::KeyCaps => {
+                    larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::prompt_keys());
+                    larp_game::prompts::use_printed_letters(
+                        larp_hle::modules::gameinput::printed_letters(),
+                    );
+                    "Keyboard & mouse keycaps"
+                }
             };
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
@@ -193,9 +191,6 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -203,7 +198,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
+    // Native 1:1 mouse camera aiming, map drag/zoom, and pause/shop menu cursor
+    // hooks (active unless `LARP_MNK=0`, `LARP_NATIVE_MOUSE=0`, `LARP_MOUSE_CAMERA=stick`,
+    // or `LARP_CONTROLS=pad`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
     let late = LateDlls {

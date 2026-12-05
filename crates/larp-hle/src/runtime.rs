@@ -21,6 +21,40 @@ pub fn main_image() -> Option<usize> {
 
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+/// Mapped virtual size (`SizeOfImage`) of each title image we mapped.
+static IMAGE_SIZES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Records the virtual image size for a mapped title image.
+pub fn set_image_size(base: usize, size: usize) {
+    let mut sizes = IMAGE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    sizes.retain(|(b, _)| *b != base);
+    sizes.push((base, size));
+}
+
+/// Returns the mapped virtual size (`SizeOfImage`) of the title image at `base`,
+/// falling back to reading `e_lfanew + 0x50` from the mapped PE headers.
+pub fn image_size(base: usize) -> usize {
+    if base == 0 {
+        return 0;
+    }
+    if let Some((_, size)) = IMAGE_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(b, _)| *b == base)
+    {
+        return *size;
+    }
+    // SAFETY: `base` is a mapped PE image header (`e_lfanew` at +0x3C, `SizeOfImage` at +0x50).
+    unsafe {
+        let p = base as *const u8;
+        let pe_off = p.add(0x3C).cast::<u32>().read_unaligned() as usize;
+        if pe_off == 0 || pe_off > 0x1000 {
+            return 0;
+        }
+        p.add(pe_off + 0x50).cast::<u32>().read_unaligned() as usize
+    }
+}
 
 /// Records the file a title image was mapped from: the title asks for its
 /// own path (`GetModuleFileName`) to find its data, and must not get our
@@ -36,6 +70,8 @@ pub fn set_image_path(base: usize, path: &Path) {
 pub fn forget_image(base: usize) {
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
+    let mut sizes = IMAGE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    sizes.retain(|(b, _)| *b != base);
 }
 
 pub fn image_path(base: usize) -> Option<PathBuf> {

@@ -29,7 +29,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    input_with_keys, is_open,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -144,6 +145,17 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether the F10 settings menu overlay is currently open (lock-free fast read).
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the F10 settings menu overlay is open.
+pub fn menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_menu_open(open: bool) {
+    MENU_OPEN.store(open, Ordering::Relaxed);
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())

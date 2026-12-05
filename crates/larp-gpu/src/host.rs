@@ -12556,12 +12556,20 @@ impl Host {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
+            // The settings' display mode (`display_mode`, fullscreen by default) when it was
+            // given; else the variable as before.
+            let asked = DISPLAY_ASKED.load(Ordering::Acquire);
+            let display_mode = match asked {
+                ASKED_FULLSCREEN => "fullscreen".to_owned(),
+                ASKED_WINDOWED => "windowed".to_owned(),
+                _ => display_mode,
+            };
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::WPARAM(ASKED_FULLSCREEN as usize),
                         windows::Win32::Foundation::LPARAM(0),
                     );
                     tracing::info!(
@@ -13225,9 +13233,48 @@ extern "system" fn window_proc(
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
+/// The display mode the settings asked for: none yet, a window, or fullscreen (borderless).
+static DISPLAY_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const ASKED_WINDOWED: u8 = 1;
+const ASKED_FULLSCREEN: u8 = 2;
+
+/// The settings' display mode: `fullscreen` a borderless window over its monitor, else a
+/// window with its frame. Before the window is made it is taken when it is; after, the
+/// window's thread switches it.
+pub fn ask_display_mode(fullscreen: bool) {
+    let asked = if fullscreen { ASKED_FULLSCREEN } else { ASKED_WINDOWED };
+    DISPLAY_ASKED.store(asked, Ordering::Release);
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_APP_BORDERLESS,
+                windows::Win32::Foundation::WPARAM(asked as usize),
+                windows::Win32::Foundation::LPARAM(0),
+            )
+        };
+    }
+}
+
+/// How the window shows now, for the menu.
+pub fn display_mode_status() -> String {
+    if SHOWN_IN.load(Ordering::Acquire) == 0 {
+        return String::new();
+    }
+    if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        "now: fullscreen (borderless over the monitor)".to_owned()
+    } else {
+        "now: a window".to_owned()
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        let fullscreen = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        // 1: to a window; anything else: to fullscreen. Only a switch that changes it.
+        if fullscreen == (wparam == usize::from(ASKED_WINDOWED)) {
             switch_borderless(HWND(hwnd));
         }
         return true;

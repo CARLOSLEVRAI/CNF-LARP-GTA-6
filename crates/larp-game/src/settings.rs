@@ -56,6 +56,9 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// How the window shows (`larp_gpu::host::ask_display_mode`): 0 a
+    /// window, 1 borderless over its monitor (Alt+Enter switches).
+    DisplayMode,
 }
 
 impl Target {
@@ -74,6 +77,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("auto"),
+            Target::DisplayMode => Some("fullscreen"),
         }
     }
 
@@ -90,7 +94,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::Language => false,
+            | Target::Language
+            | Target::DisplayMode => false,
         }
     }
 }
@@ -460,6 +465,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "display_mode",
+        page: Page::Untested,
+        label: "Display mode",
+        about: "Fullscreen: a borderless window over the whole monitor (the picture keeps 16:9, with bars on a wider screen). Windowed: a window with a frame. Alt+Enter switches while playing.",
+        target: Target::DisplayMode,
+        choices: &[c("windowed", 0.0), c("fullscreen", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_MODE"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

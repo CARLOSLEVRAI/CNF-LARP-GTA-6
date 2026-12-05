@@ -291,7 +291,8 @@ fn load_config() -> &'static Bindings {
         push_bind(&["menu", "start"], 0x1B, MENU);
         push_bind(&["pause"], b'P', MENU);
         push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
+        // The map: the pad's view button opens it, not the pause menu.
+    push_bind(&["map"], b'M', VIEW);
         push_bind(&["a", "sprint"], 0x10, A);
         push_bind(&["confirm"], 0x0D, A);
         push_bind(&["x", "jump"], 0x20, X);
@@ -770,7 +771,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         0
     };
     if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
+        // The middle button presses both sticks at once: the title's bullet
+        // time (slow motion), which the pad gets from left stick + right
+        // stick together. The right stick alone stays on its key
+        // (`rs` / `look_behind`).
+        buttons |= LEFT_STICK | RIGHT_STICK;
     }
     if mb & MB_X1 != 0 {
         buttons |= LEFT_SHOULDER;

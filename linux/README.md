@@ -38,6 +38,14 @@ cd larp-common/linux
 If the Forgejo server asks you to sign in before downloading (you get a "Sign in" page), create an access token in Settings → Applications with read access to repositories, then run:
 `FORGEJO_TOKEN=<token> ./setup.sh ...`. For `git clone`, use your username with the token as the password.
 
+Options:
+
+- `--build`: build `larp.exe` from this source tree instead of downloading the release exe. Needs cargo with the `x86_64-pc-windows-gnullvm` target and llvm-mingw on `PATH`. The replacement shaders are compiled by the build only if `dxc` is installed; otherwise the release's `shader-replace.zip` is used.
+- `LARP_COMMON_EXE=/path/to/larp.exe ./setup.sh ...`: use an exe you built yourself. `libc++.dll` and `libunwind.dll` are taken from beside it when present.
+- `--no-d3dcompiler`: skip installing `d3dcompiler_47` (only host ray tracing needs it).
+
+Every file the script downloads from the release is checked against the SHA-256 sums pinned in `linux/assets-v0.2.sha256`; any mismatch stops the install.
+
 What the script does:
 
 1. It downloads from this repository's release:
@@ -47,6 +55,7 @@ What the script does:
 2. It downloads **NVIDIA Streamline v2.14.16** from NVIDIA's official GitHub (DLSS, frame generation, Reflex). NVIDIA's DLLs are not redistributed here.
 3. It writes the game's path to `game-dir.txt` and copies your save, if you gave one.
 4. It installs `run.sh` in the install folder.
+5. It installs `d3dcompiler_47` into the install's Wine prefix with winetricks (through umu). Without it, host ray tracing fails with `E5005: Method 'Load4' is not defined`.
 
 ⚠️ **No spaces in paths**, neither in the install folder nor in the game folder: `run.sh` hands the paths to `cmd /c`.
 

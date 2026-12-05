@@ -896,8 +896,18 @@ impl State {
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// keyboard either way. With `LARP_DS_TRIGGERS` on and a PlayStation pad
+/// connected, SDL is left out: the adaptive-trigger effects only reach the
+/// pad through our own HID reader (`playstation`), which the XInput source
+/// reads PlayStation pads with.
 fn host() -> Box<dyn Source> {
+    #[cfg(windows)]
+    if playstation::enabled() && playstation::present() {
+        tracing::info!(
+            "host pads: XInput and PlayStation pads read over HID, not SDL, for the adaptive triggers (LARP_DS_TRIGGERS)"
+        );
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {

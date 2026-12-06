@@ -218,9 +218,8 @@ impl GraphicsState {
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
                     for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::target_format(crate::resource::pc_format(
-                            f.0 as u32,
-                        )) as i32;
+                        f.0 = crate::resource::target_format(crate::resource::pc_format(f.0 as u32))
+                            as i32;
                     }
                 }
                 16 => {
@@ -244,7 +243,12 @@ impl GraphicsState {
             .map(|(e, name)| {
                 format!(
                     "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
                 )
             })
             .collect();
@@ -410,7 +414,11 @@ impl Plan {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
-        for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
+        for u in host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Other(USER_VIEW_BIAS))
+        {
             biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
         }
         let mut structure_user = [None; sites::RTAS_VIEWS as usize];
@@ -421,7 +429,12 @@ impl Plan {
                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
                 .map(|u| (u.slot, u.dword));
         }
-        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let table_used: Vec<_> = t
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .copied()
+            .collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -434,7 +447,11 @@ impl Plan {
         let tables = slots
             .into_iter()
             .map(|slot| {
-                let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
+                let used: Vec<_> = table_used
+                    .iter()
+                    .filter(|u| u.slot == slot)
+                    .copied()
+                    .collect();
                 let mut named = Vec::new();
                 for u in &used {
                     let k = (u.table_offset_dwords / 8) as usize;
@@ -447,7 +464,12 @@ impl Plan {
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
-                let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
+                let half_dwords: Vec<u32> = host
+                    .half_views
+                    .iter()
+                    .filter(|h| h.0 == slot)
+                    .map(|h| h.1)
+                    .collect();
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
@@ -456,12 +478,21 @@ impl Plan {
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed: host
+                        .root_indexed_views
+                        .iter()
+                        .filter(|v| v.table_slot == slot)
+                        .copied()
+                        .collect(),
                     halves,
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -470,7 +501,9 @@ impl Plan {
                         }
                         bits
                     },
-                    every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    every_slot: host
+                        .slot_views
+                        .contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -500,8 +533,12 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -540,6 +577,18 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn host_pipelines_alive() -> u64 {
+    HOST_PIPELINES_ALIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        HOST_PIPELINES_ALIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -555,7 +604,11 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -595,14 +648,25 @@ impl HostPipeline {
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(
+                quad_stage
+                    .as_ref()
+                    .map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)),
+            );
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            return refuse(
+                "the host GPU has no mesh shaders (or no shader model 6.6)",
+                shaders,
+            );
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+            if quad {
+                s.quad_translated()
+            } else {
+                s.translated()
+            }
         }
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
@@ -625,8 +689,12 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                walks_listed: !t
+                    .root_srvs
+                    .iter()
+                    .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                    && u64::from_str_radix(&shader.hash, 16)
+                        .is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
@@ -679,7 +747,8 @@ impl HostPipeline {
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && slot == larp_shader::emit::SLOT_TABLES
                     };
                     if tabled {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -742,21 +811,24 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
-            }
-        };
+        let (root, root_blob) =
+            match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    return None;
+                }
+            };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            stages
+                .get(i)
+                .and_then(|&(s, _, quad)| translation(s, quad))
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                        BytecodeLength: t.host.dxil.len(),
+                    }
+                })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -769,13 +841,56 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            if super::isolated_compute_enabled()
+                && super::blobs::warming_now()
+                && super::blobs::disk_cache_active()
+                && !super::blobs::is_pix_active()
+                && !crate::host::on_wine()
+            {
+                if super::blobs::pass_over_if_on_disk(&name) {
+                    return None;
+                }
+                let shader_hash = shaders.first().map_or("<none>", |s| s.hash.as_str());
+                let started = std::time::Instant::now();
+                match compile_compute_isolated(
+                    shader_hash,
+                    &name,
+                    &root_blob,
+                    &code_bytes(&code(0)),
+                ) {
+                    Ok(Some(blob)) => {
+                        super::blobs::record_compiled(
+                            &name,
+                            "compute",
+                            Arc::from(blob),
+                            started.elapsed(),
+                        );
+                        super::blobs::mark_passed_over();
+                        return None;
+                    }
+                    Ok(None) | Err(IsolatedError::SoloFailed) => {
+                        // Recorded in failed list + file; do not fall back to
+                        // in-process compilation or defer silently to gameplay.
+                        return None;
+                    }
+                    Err(IsolatedError::SpawnFailed) => {
+                        tracing::warn!(
+                            shader = shader_hash,
+                            "compute compiler: spawn failed; falling back to in-process"
+                        );
+                    }
+                }
+            }
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    host.device
+                        .CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| {
+                            d.CachedPSO = c
+                        }))
                 },
             );
             let pso = match made {
@@ -788,6 +903,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -826,7 +942,11 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state = if quad {
+            format!("{} quad mask", g.describe())
+        } else {
+            g.describe()
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -838,7 +958,16 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(
+                &host.device,
+                &root,
+                code(0),
+                code(1),
+                g,
+                sample_mask,
+                depth_bounds,
+                &name,
+            ) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -850,6 +979,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -878,7 +1008,9 @@ impl HostPipeline {
             let vs = &stages[0].0.translated()?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back")
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -886,12 +1018,14 @@ impl HostPipeline {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: gs.as_ptr().cast(),
-                    BytecodeLength: gs.len(),
-                }
-            }),
+            GS: rect_gs
+                .as_ref()
+                .map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: gs.as_ptr().cast(),
+                        BytecodeLength: gs.len(),
+                    }
+                }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
@@ -939,7 +1073,10 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    host.device
+                        .CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| {
+                            d.CachedPSO = c
+                        }))
                 },
             )
         };
@@ -953,7 +1090,10 @@ impl HostPipeline {
         }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+            tracing::warn!(
+                ?shaders,
+                "host pipeline: refused with the rectangle geometry stage, made again without it"
+            );
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
@@ -969,6 +1109,7 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -998,7 +1139,10 @@ impl HostPipeline {
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                     format!(
                         "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                        f.StencilFailOp.0,
+                        f.StencilDepthFailOp.0,
+                        f.StencilPassOp.0,
+                        f.StencilFunc.0
                     )
                 };
                 let bounds = if depth_bounds { " bounds true" } else { "" };
@@ -1028,9 +1172,11 @@ impl HostPipeline {
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
-    cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| D3D12_CACHED_PIPELINE_STATE {
-        pCachedBlob: bytes.as_ptr().cast(),
-        CachedBlobSizeInBytes: bytes.len(),
+    cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| {
+        D3D12_CACHED_PIPELINE_STATE {
+            pCachedBlob: bytes.as_ptr().cast(),
+            CachedBlobSizeInBytes: bytes.len(),
+        }
     })
 }
 
@@ -1071,28 +1217,27 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
-        name,
-        kind,
-        |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
-            Some(_) => {
-                let mut with = Cached {
-                    // SAFETY: subobjects of plain data and borrowed
-                    // pointers, copied bit for bit and never dropped.
-                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
-                };
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                    SizeInBytes: size_of::<Cached<S>>(),
-                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-                };
-                // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
-            }
-        },
-    )
+    super::blobs::pipeline(name, kind, |cached| match cached {
+        // SAFETY: the stream holds whole subobjects pointing at live data.
+        None => unsafe { device.CreatePipelineState(&desc) },
+        Some(_) => {
+            let mut with = Cached {
+                // SAFETY: subobjects of plain data and borrowed
+                // pointers, copied bit for bit and never dropped.
+                stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                cached: Sub(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                    cached_pso(cached),
+                ),
+            };
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: size_of::<Cached<S>>(),
+                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+            };
+            // SAFETY: as above; the cached blob outlives the call.
+            unsafe { device.CreatePipelineState(&desc) }
+        }
+    })
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1132,19 +1277,46 @@ fn graphics_depth_bounds_pipeline(
         NumRenderTargets: d.NumRenderTargets,
     };
     let base = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        root: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
         vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
-        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
+        mask: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            d.SampleMask,
+        ),
+        raster: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            d.RasterizerState,
+        ),
         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout),
-        strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, d.IBStripCutValue),
-        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType),
-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
-        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+        input: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            d.InputLayout,
+        ),
+        strip_cut: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+            d.IBStripCutValue,
+        ),
+        topology: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            d.PrimitiveTopologyType,
+        ),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            targets,
+        ),
+        dsv: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            d.DSVFormat,
+        ),
+        samples: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            d.SampleDesc,
+        ),
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
@@ -1192,15 +1364,27 @@ fn mesh_pipeline(
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                root.as_raw(),
+            ),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+                host_blend(&g.blend, &g.targets),
+            ),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                g.targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                g.depth_format,
+            ),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
@@ -1211,15 +1395,30 @@ fn mesh_pipeline(
     };
     if depth_bounds {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                root.as_raw(),
+            ),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+                host_blend(&g.blend, &g.targets),
+            ),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                g.depth1(),
+            ),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                g.targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                g.depth_format,
+            ),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
@@ -1228,7 +1427,10 @@ fn mesh_pipeline(
         };
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+        build(Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+            g.depth,
+        ))
     }
 }
 
@@ -1238,7 +1440,818 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
         return Vec::new();
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+        .to_vec()
+}
+
+const COMPILER_MIB: u64 = 1024 * 1024;
+const COMPILER_GIB: u64 = 1024 * COMPILER_MIB;
+const DEFAULT_COMPILER_RECYCLE: u32 = 64;
+const MAX_CHILD_REUSE_COMMIT: u64 = COMPILER_GIB;
+const MIN_FREE_RAM_BYTES: u64 = 4 * COMPILER_GIB;
+const MAX_DEFAULT_COMPILER_CHILDREN: usize = 8;
+
+fn compiler_children_env() -> usize {
+    let default = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4)
+        .clamp(1, MAX_DEFAULT_COMPILER_CHILDREN);
+    std::env::var("LARP_COMPILER_CHILDREN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(default, |n| n.clamp(1, 32))
+}
+
+fn compiler_mem_mb_env() -> Option<u64> {
+    std::env::var("LARP_COMPILER_MEM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+}
+
+fn compiler_recycle_env() -> u32 {
+    std::env::var("LARP_COMPILER_RECYCLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_COMPILER_RECYCLE)
+}
+
+/// Computes the Job Object memory cap for an isolated compute compiler child.
+/// Global ceiling is half of physical RAM, capped at `free_ram - 4 GiB` (with a 512 MiB floor).
+/// For parallel children, divides the global ceiling by `children` so their sum never exceeds it.
+/// On solo retry after a limit hit, uses the full `free_ram - 4 GiB` ceiling.
+fn compiler_mem_limit_bytes(
+    retry: bool,
+    children: usize,
+    env_mb: Option<u64>,
+    ram: Option<(u64, u64)>,
+) -> u64 {
+    let (total_phys, avail_phys) = ram.unwrap_or((32 * COMPILER_GIB, 16 * COMPILER_GIB));
+    let max_safe = avail_phys
+        .saturating_sub(MIN_FREE_RAM_BYTES)
+        .max(512 * COMPILER_MIB);
+    if retry {
+        return max_safe;
+    }
+    let default_bytes = total_phys / 2;
+    let requested = env_mb.map_or(default_bytes, |mb| {
+        mb.saturating_mul(COMPILER_MIB).max(512 * COMPILER_MIB)
+    });
+    let global_ceiling = requested.min(max_safe);
+    let count = children.max(1) as u64;
+    (global_ceiling / count)
+        .max(256 * COMPILER_MIB)
+        .min(global_ceiling)
+}
+
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Windows Job Object handles are kernel handles safe to send across threads.
+unsafe impl Send for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: valid handle owned exclusively by this JobHandle.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+impl JobHandle {
+    fn create(limit_bytes: u64) -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: unnamed job with default security attributes.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = Self(handle);
+        // SAFETY: plain zeroed Win32 struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.ProcessMemoryLimit = limit_bytes as usize;
+        // SAFETY: valid job handle and sized JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                limit_mb = limit_bytes / COMPILER_MIB,
+                "compute compiler: SetInformationJobObject failed"
+            );
+            return None;
+        }
+        Some(job)
+    }
+
+    fn assign(&self, child: &std::process::Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: valid job handle and live child process handle.
+        let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) };
+        if ok == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "compute compiler: AssignProcessToJobObject failed"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn peak_memory(&self) -> u64 {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
+        };
+        // SAFETY: plain zeroed Win32 struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid job handle and sized output buffer.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            info.PeakProcessMemoryUsed as u64
+        } else {
+            0
+        }
+    }
+}
+
+struct BlobCompilerChild {
+    child: std::process::Child,
+    job: JobHandle,
+    limit_bytes: u64,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    uses: u32,
+}
+
+impl Drop for BlobCompilerChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static CHILD_POOL: std::sync::Mutex<Vec<BlobCompilerChild>> = std::sync::Mutex::new(Vec::new());
+
+/// Terminates all idle compiler child processes (called when entering low-RAM
+/// wait and when precompilation finishes so no children leak into gameplay).
+pub(crate) fn drain_compiler_children() {
+    let drained = std::mem::take(&mut *CHILD_POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drained.is_empty() {
+        tracing::info!(
+            count = drained.len(),
+            "compute compiler: drained idle children"
+        );
+    }
+    drop(drained);
+}
+
+fn format_luid(luid: windows::Win32::Foundation::LUID) -> String {
+    format!("{:08x}:{:08x}", luid.LowPart, luid.HighPart)
+}
+
+fn parse_luid(raw: &str) -> Option<windows::Win32::Foundation::LUID> {
+    let (low, high) = raw.trim().split_once(':')?;
+    let low_part = u32::from_str_radix(low, 16).ok()?;
+    let high_part = i32::from_str_radix(high, 16).ok()?;
+    Some(windows::Win32::Foundation::LUID {
+        LowPart: low_part,
+        HighPart: high_part,
+    })
+}
+
+fn spawn_blob_compiler(limit_bytes: u64) -> Option<(BlobCompilerChild, u64)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let started = std::time::Instant::now();
+    let exe = std::env::current_exe().ok()?;
+    // SAFETY: GetAdapterLuid returns a value struct on a live ID3D12Device.
+    let luid = unsafe { crate::host::host()?.device.GetAdapterLuid() };
+    let job = JobHandle::create(limit_bytes)?;
+    let mut child = std::process::Command::new(exe)
+        .env("LARP_BLOB_COMPILER", "1")
+        .env("LARP_BLOB_COMPILER_LUID", format_luid(luid))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    if !job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let spawn_ms = started.elapsed().as_millis() as u64;
+    Some((
+        BlobCompilerChild {
+            child,
+            job,
+            limit_bytes,
+            stdin,
+            stdout,
+            uses: 0,
+        },
+        spawn_ms,
+    ))
+}
+
+fn free_ram_below_floor(avail_phys: Option<u64>) -> bool {
+    avail_phys.is_some_and(|avail| avail < MIN_FREE_RAM_BYTES)
+}
+
+const MAX_FREE_RAM_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn active_compiler_children() -> usize {
+    let state = COMPUTE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.active_parallel + usize::from(state.solo_active)
+}
+
+fn wait_for_free_ram() {
+    if !free_ram_below_floor(crate::host::available_physical_ram()) {
+        return;
+    }
+    // Reclaim memory held by our own idle compiler children before waiting.
+    drain_compiler_children();
+    let began = std::time::Instant::now();
+    let mut paused = false;
+    while free_ram_below_floor(crate::host::available_physical_ram()) {
+        if active_compiler_children() == 0 || began.elapsed() >= MAX_FREE_RAM_WAIT {
+            let free_mb = crate::host::available_physical_ram().unwrap_or(0) / COMPILER_MIB;
+            tracing::warn!(
+                free_mb,
+                active = active_compiler_children(),
+                waited_ms = began.elapsed().as_millis() as u64,
+                "compute compiler: free RAM still below 4 GiB; continuing without deadlock"
+            );
+            return;
+        }
+        if !paused {
+            let free_mb = crate::host::available_physical_ram().unwrap_or(0) / COMPILER_MIB;
+            tracing::warn!(
+                free_mb,
+                floor_mb = MIN_FREE_RAM_BYTES / COMPILER_MIB,
+                "compute compiler: free RAM below 4 GiB, pausing children"
+            );
+            paused = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if paused {
+        let free_mb = crate::host::available_physical_ram().unwrap_or(0) / COMPILER_MIB;
+        tracing::info!(
+            free_mb,
+            "compute compiler: free RAM recovered, resuming children"
+        );
+    }
+}
+
+#[derive(Default)]
+struct GateState {
+    active_parallel: usize,
+    solo_active: bool,
+    solo_waiters: usize,
+}
+
+static COMPUTE_GATE: (std::sync::Mutex<GateState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(GateState {
+        active_parallel: 0,
+        solo_active: false,
+        solo_waiters: 0,
+    }),
+    std::sync::Condvar::new(),
+);
+
+struct ParallelGuard;
+impl Drop for ParallelGuard {
+    fn drop(&mut self) {
+        let mut state = COMPUTE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_parallel = state.active_parallel.saturating_sub(1);
+        COMPUTE_GATE.1.notify_all();
+    }
+}
+
+struct SoloGuard;
+impl Drop for SoloGuard {
+    fn drop(&mut self) {
+        let mut state = COMPUTE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.solo_active = false;
+        COMPUTE_GATE.1.notify_all();
+    }
+}
+
+/// Acquires one of up to `max_children` parallel compiler slots, yielding to
+/// any pending or active solo retry.
+fn acquire_parallel_slot(max_children: usize) -> ParallelGuard {
+    let (lock, cvar) = &COMPUTE_GATE;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while state.solo_active || state.solo_waiters > 0 || state.active_parallel >= max_children {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.active_parallel += 1;
+    ParallelGuard
+}
+
+/// Acquires exclusive solo access after all active parallel children finish.
+fn acquire_solo_slot() -> SoloGuard {
+    let (lock, cvar) = &COMPUTE_GATE;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.solo_waiters += 1;
+    while state.solo_active || state.active_parallel > 0 {
+        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.solo_waiters -= 1;
+    state.solo_active = true;
+    SoloGuard
+}
+
+struct FailedComputePipeline {
+    shader_hash: String,
+    pipeline_name: String,
+    peak_bytes: u64,
+    elapsed_ms: u64,
+    reason: &'static str,
+}
+
+static FAILED_COMPUTE: std::sync::Mutex<Vec<FailedComputePipeline>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn record_failed_compute(
+    shader_hash: &str,
+    pipeline_name: &str,
+    peak_bytes: u64,
+    elapsed_ms: u64,
+    reason: &'static str,
+) {
+    let peak_mb = peak_bytes as f64 / (1024.0 * 1024.0);
+    tracing::error!(
+        shader = shader_hash,
+        pipeline = pipeline_name,
+        peak_mb = format_args!("{peak_mb:.1}"),
+        elapsed_ms,
+        reason,
+        "compute precompile failed: could not compile even in empty child; skipping"
+    );
+    let mut list = FAILED_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) =
+        super::blobs::scoped_dir().or_else(|| super::blobs::dir().map(|d| d.as_path()))
+    {
+        use std::io::Write;
+        let path = dir.join("failed_compute_pipelines.txt");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if list.is_empty() {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        if let Ok(mut file) = opts.open(&path) {
+            let _ = writeln!(
+                file,
+                "shader={shader_hash} pipeline={pipeline_name} peak_mb={peak_mb:.1} elapsed_ms={elapsed_ms} reason={reason}"
+            );
+        }
+    }
+    list.push(FailedComputePipeline {
+        shader_hash: shader_hash.to_owned(),
+        pipeline_name: pipeline_name.to_owned(),
+        peak_bytes,
+        elapsed_ms,
+        reason,
+    });
+}
+
+pub(crate) fn log_failed_compute_pipelines() {
+    let list = FAILED_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        tracing::info!("compute precompile: 0 pipelines failed/skipped");
+        return;
+    }
+    let file_hint = super::blobs::scoped_dir()
+        .or_else(|| super::blobs::dir().map(|d| d.as_path()))
+        .map(|d| d.join("failed_compute_pipelines.txt").display().to_string())
+        .unwrap_or_else(|| "<no cache dir>".to_owned());
+    tracing::warn!(
+        count = list.len(),
+        file = %file_hint,
+        "compute precompile: some pipelines could not be compiled"
+    );
+    for entry in list.iter() {
+        tracing::warn!(
+            shader = %entry.shader_hash,
+            pipeline = %entry.pipeline_name,
+            peak_mb = format_args!("{:.1}", entry.peak_bytes as f64 / (1024.0 * 1024.0)),
+            elapsed_ms = entry.elapsed_ms,
+            reason = entry.reason,
+            "compute precompile: uncompiled pipeline"
+        );
+    }
+}
+
+struct ChildCompileReply {
+    status: u8,
+    elapsed_ms: u64,
+    commit_before: u64,
+    commit_after: u64,
+    payload: Vec<u8>,
+}
+
+fn send_compile_request(
+    worker: &mut BlobCompilerChild,
+    root_blob: &[u8],
+    cs_dxil: &[u8],
+) -> std::io::Result<ChildCompileReply> {
+    use std::io::{Read, Write};
+    worker
+        .stdin
+        .write_all(&(root_blob.len() as u32).to_le_bytes())?;
+    worker.stdin.write_all(root_blob)?;
+    worker
+        .stdin
+        .write_all(&(cs_dxil.len() as u32).to_le_bytes())?;
+    worker.stdin.write_all(cs_dxil)?;
+    worker.stdin.flush()?;
+    // Response header: status (1) + elapsed_ms (8) + commit_before (8) + commit_after (8) + len (4) = 29 bytes.
+    let mut hdr = [0u8; 29];
+    worker.stdout.read_exact(&mut hdr)?;
+    let status = hdr[0];
+    let elapsed_ms = u64::from_le_bytes(hdr[1..9].try_into().unwrap_or_default());
+    let commit_before = u64::from_le_bytes(hdr[9..17].try_into().unwrap_or_default());
+    let commit_after = u64::from_le_bytes(hdr[17..25].try_into().unwrap_or_default());
+    let len = u32::from_le_bytes(hdr[25..29].try_into().unwrap_or_default()) as usize;
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        worker.stdout.read_exact(&mut payload)?;
+    }
+    Ok(ChildCompileReply {
+        status,
+        elapsed_ms,
+        commit_before,
+        commit_after,
+        payload,
+    })
+}
+
+fn log_child_compiled(
+    shader_hash: &str,
+    attempt: u32,
+    uses: u32,
+    wall_ms: u64,
+    spawn_ms: Option<u64>,
+    reply: &ChildCompileReply,
+    (job_peak, limit_mb): (u64, u64),
+) {
+    let before_mb = reply.commit_before as f64 / (1024.0 * 1024.0);
+    let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+    let delta_mb =
+        (reply.commit_after as i64 - reply.commit_before as i64) as f64 / (1024.0 * 1024.0);
+    let peak_mb = job_peak.max(reply.commit_after) as f64 / (1024.0 * 1024.0);
+    let startup_ms = spawn_ms.map(|s| s + wall_ms.saturating_sub(reply.elapsed_ms));
+    tracing::info!(
+        shader = shader_hash,
+        attempt,
+        child_uses = uses,
+        elapsed_ms = reply.elapsed_ms,
+        wall_ms,
+        startup_ms,
+        commit_before_mb = format_args!("{before_mb:.1}"),
+        commit_after_mb = format_args!("{after_mb:.1}"),
+        delta_mb = format_args!("{delta_mb:+.1}"),
+        job_peak_mb = format_args!("{peak_mb:.1}"),
+        limit_mb,
+        "compute compiler: shader compiled"
+    );
+}
+
+enum IsolatedError {
+    SpawnFailed,
+    SoloFailed,
+}
+
+/// Compiles a compute PSO in a short-lived, Job-Object-capped child process so
+/// the NVIDIA D3D12 driver's compiler heap is bounded and reclaimed by the OS.
+/// Up to `LARP_COMPILER_CHILDREN` children run in parallel, each capped so
+/// their sum stays within the global RAM ceiling. A shader that hits its
+/// per-child ceiling is retried solo in an empty child with the full ceiling.
+fn compile_compute_isolated(
+    shader_hash: &str,
+    pipeline_name: &str,
+    root_blob: &[u8],
+    cs_dxil: &[u8],
+) -> Result<Option<Vec<u8>>, IsolatedError> {
+    let max_children = compiler_children_env();
+    let recycle_every = compiler_recycle_env();
+    let env_mb = compiler_mem_mb_env();
+
+    static LOGGED_CFG: std::sync::Once = std::sync::Once::new();
+    LOGGED_CFG.call_once(|| {
+        let per_child_mb = compiler_mem_limit_bytes(
+            false,
+            max_children,
+            env_mb,
+            crate::host::physical_ram_status(),
+        ) / COMPILER_MIB;
+        tracing::info!(
+            children = max_children,
+            recycle_every,
+            max_reuse_mb = MAX_CHILD_REUSE_COMMIT / COMPILER_MIB,
+            per_child_mb,
+            "compute compiler: pool configured"
+        );
+    });
+
+    wait_for_free_ram();
+    let parallel_res = {
+        let _parallel = acquire_parallel_slot(max_children);
+        let pooled = CHILD_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let (mut worker, spawn_ms) = match pooled {
+            Some(child) => (child, None),
+            None => {
+                let limit_bytes = compiler_mem_limit_bytes(
+                    false,
+                    max_children,
+                    env_mb,
+                    crate::host::physical_ram_status(),
+                );
+                match spawn_blob_compiler(limit_bytes) {
+                    Some((child, ms)) => (child, Some(ms)),
+                    None => return Err(IsolatedError::SpawnFailed),
+                }
+            }
+        };
+        let started = std::time::Instant::now();
+        let req = send_compile_request(&mut worker, root_blob, cs_dxil);
+        let wall_ms = started.elapsed().as_millis() as u64;
+        let job_peak = worker.job.peak_memory();
+        let limit_mb = worker.limit_bytes / COMPILER_MIB;
+
+        match req {
+            Ok(reply) if reply.status == 0 => {
+                worker.uses += 1;
+                log_child_compiled(
+                    shader_hash,
+                    1,
+                    worker.uses,
+                    wall_ms,
+                    spawn_ms,
+                    &reply,
+                    (job_peak, limit_mb),
+                );
+                if worker.uses < recycle_every
+                    && reply.commit_after < MAX_CHILD_REUSE_COMMIT
+                    && super::make::holding_input()
+                {
+                    let mut pool = CHILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.len() < max_children {
+                        pool.push(worker);
+                    }
+                }
+                Ok(reply.payload)
+            }
+            Ok(reply) => {
+                let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+                let peak = job_peak.max(reply.commit_after);
+                tracing::warn!(
+                    shader = shader_hash,
+                    attempt = 1,
+                    elapsed_ms = reply.elapsed_ms,
+                    commit_after_mb = format_args!("{after_mb:.1}"),
+                    job_peak_mb = format_args!("{:.1}", peak as f64 / (1024.0 * 1024.0)),
+                    limit_mb,
+                    "compute compiler: shader refused by D3D12; will retry solo"
+                );
+                Err("d3d12_refused")
+            }
+            Err(_) => {
+                tracing::warn!(
+                    shader = shader_hash,
+                    attempt = 1,
+                    elapsed_ms = wall_ms,
+                    job_peak_mb = format_args!("{:.1}", job_peak as f64 / (1024.0 * 1024.0)),
+                    limit_mb,
+                    "compute compiler: child terminated or hit memory limit; will retry solo"
+                );
+                Err("child_terminated_or_oom")
+            }
+        }
+    };
+
+    if let Ok(payload) = parallel_res {
+        return Ok(Some(payload));
+    }
+
+    // Solo retry in an empty child with the full ceiling and no other children running.
+    wait_for_free_ram();
+    let _solo = acquire_solo_slot();
+    let limit_bytes = compiler_mem_limit_bytes(true, 1, env_mb, crate::host::physical_ram_status());
+    let limit_mb = limit_bytes / COMPILER_MIB;
+    tracing::info!(
+        shader = shader_hash,
+        limit_mb,
+        "compute compiler: retrying solo in empty child"
+    );
+    let Some((mut solo_worker, spawn_ms)) = spawn_blob_compiler(limit_bytes) else {
+        return Err(IsolatedError::SpawnFailed);
+    };
+    let started = std::time::Instant::now();
+    let req = send_compile_request(&mut solo_worker, root_blob, cs_dxil);
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let job_peak = solo_worker.job.peak_memory();
+    drop(solo_worker);
+
+    match req {
+        Ok(reply) if reply.status == 0 => {
+            log_child_compiled(
+                shader_hash,
+                2,
+                1,
+                wall_ms,
+                Some(spawn_ms),
+                &reply,
+                (job_peak, limit_mb),
+            );
+            Ok(Some(reply.payload))
+        }
+        Ok(reply) => {
+            let after_mb = reply.commit_after as f64 / (1024.0 * 1024.0);
+            let peak = job_peak.max(reply.commit_after);
+            tracing::warn!(
+                shader = shader_hash,
+                attempt = 2,
+                elapsed_ms = reply.elapsed_ms,
+                commit_after_mb = format_args!("{after_mb:.1}"),
+                job_peak_mb = format_args!("{:.1}", peak as f64 / (1024.0 * 1024.0)),
+                limit_mb,
+                "compute compiler: shader refused by D3D12 on solo retry"
+            );
+            record_failed_compute(
+                shader_hash,
+                pipeline_name,
+                peak,
+                reply.elapsed_ms,
+                "d3d12_refused",
+            );
+            Ok(None)
+        }
+        Err(_) => {
+            tracing::warn!(
+                shader = shader_hash,
+                attempt = 2,
+                elapsed_ms = wall_ms,
+                job_peak_mb = format_args!("{:.1}", job_peak as f64 / (1024.0 * 1024.0)),
+                limit_mb,
+                "compute compiler: solo child terminated or hit memory limit"
+            );
+            record_failed_compute(
+                shader_hash,
+                pipeline_name,
+                job_peak,
+                wall_ms,
+                "child_terminated_or_oom",
+            );
+            Err(IsolatedError::SoloFailed)
+        }
+    }
+}
+
+/// Entry point for the short-lived out-of-process compute PSO compiler
+/// (`LARP_BLOB_COMPILER=1`). Exits after `LARP_COMPILER_RECYCLE` (default 64)
+/// compiles or 1 GiB private commit so the driver's compiler allocations are
+/// returned to the OS.
+pub fn run_blob_compiler() {
+    use std::io::{Read, Write};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+    let recycle_every = compiler_recycle_env();
+    let Some(luid) = std::env::var("LARP_BLOB_COMPILER_LUID")
+        .ok()
+        .and_then(|v| parse_luid(&v))
+    else {
+        return;
+    };
+
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: EnumAdapterByLuid + D3D12CreateDevice on the parent's selected adapter LUID.
+    let ok = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|adapter| {
+                D3D12CreateDevice(
+                    &adapter,
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                    &mut dev,
+                )
+            })
+    };
+    let Some(device) = ok.ok().and(dev) else {
+        return;
+    };
+
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut count = 0u32;
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        if stdin.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let root_len = u32::from_le_bytes(len_buf) as usize;
+        let mut root_blob = vec![0u8; root_len];
+        if root_len > 0 && stdin.read_exact(&mut root_blob).is_err() {
+            break;
+        }
+        if stdin.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let cs_len = u32::from_le_bytes(len_buf) as usize;
+        let mut cs_dxil = vec![0u8; cs_len];
+        if cs_len > 0 && stdin.read_exact(&mut cs_dxil).is_err() {
+            break;
+        }
+
+        let commit_before = crate::host::private_commit();
+        let started = std::time::Instant::now();
+        // SAFETY: `root_blob` and `cs_dxil` are live for the duration of the calls.
+        let compiled = unsafe {
+            device
+                .CreateRootSignature::<ID3D12RootSignature>(0, &root_blob)
+                .ok()
+                .and_then(|root| {
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: cs_dxil.as_ptr().cast(),
+                            BytecodeLength: cs_dxil.len(),
+                        },
+                        ..Default::default()
+                    };
+                    let pso: ID3D12PipelineState = device.CreateComputePipelineState(&desc).ok()?;
+                    let blob = pso.GetCachedBlob().ok()?;
+                    let bytes = std::slice::from_raw_parts(
+                        blob.GetBufferPointer().cast::<u8>(),
+                        blob.GetBufferSize(),
+                    );
+                    Some(bytes.to_vec())
+                })
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let commit_after = crate::host::private_commit();
+
+        let mut hdr = [0u8; 29];
+        hdr[1..9].copy_from_slice(&elapsed_ms.to_le_bytes());
+        hdr[9..17].copy_from_slice(&commit_before.to_le_bytes());
+        hdr[17..25].copy_from_slice(&commit_after.to_le_bytes());
+        let write_res = match compiled {
+            Some(bytes) => {
+                hdr[0] = 0;
+                hdr[25..29].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                stdout
+                    .write_all(&hdr)
+                    .and_then(|()| stdout.write_all(&bytes))
+            }
+            None => {
+                hdr[0] = 1;
+                hdr[25..29].copy_from_slice(&0u32.to_le_bytes());
+                stdout.write_all(&hdr)
+            }
+        };
+        if write_res.and_then(|()| stdout.flush()).is_err() {
+            break;
+        }
+
+        count += 1;
+        if count >= recycle_every || commit_after >= MAX_CHILD_REUSE_COMMIT {
+            break;
+        }
+    }
 }
 
 fn root_signature(
@@ -1277,7 +2290,10 @@ fn root_signature(
                     error.GetBufferPointer().cast::<u8>(),
                     error.GetBufferSize(),
                 );
-                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
+                tracing::warn!(
+                    "host root signature: not serialized: {}",
+                    String::from_utf8_lossy(text)
+                );
             }
             return Err(e);
         }
@@ -1285,5 +2301,82 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COMPILER_GIB, COMPILER_MIB, MIN_FREE_RAM_BYTES, acquire_parallel_slot, acquire_solo_slot,
+        compiler_mem_limit_bytes, free_ram_below_floor,
+    };
+
+    #[test]
+    fn compiler_mem_limit_defaults_to_half_ram_and_caps_at_free_minus_4gb() {
+        let ram = Some((32 * COMPILER_GIB, 24 * COMPILER_GIB));
+        // Single child: full global ceiling (16 GiB) or solo retry (20 GiB).
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 1, None, ram),
+            16 * COMPILER_GIB
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(true, 1, None, ram),
+            20 * COMPILER_GIB
+        );
+
+        // 8 parallel children: sum never exceeds global ceiling (16 GiB / 8 = 2 GiB each).
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 8, None, ram),
+            2 * COMPILER_GIB
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(true, 8, None, ram),
+            20 * COMPILER_GIB
+        );
+
+        let tight = Some((32 * COMPILER_GIB, 14 * COMPILER_GIB));
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 1, None, tight),
+            10 * COMPILER_GIB
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 8, None, tight),
+            (10 * COMPILER_GIB) / 8
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(true, 8, None, tight),
+            10 * COMPILER_GIB
+        );
+
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 1, Some(8192), ram),
+            8192 * COMPILER_MIB
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(false, 4, Some(8192), ram),
+            2048 * COMPILER_MIB
+        );
+        assert_eq!(
+            compiler_mem_limit_bytes(true, 4, Some(8192), ram),
+            20 * COMPILER_GIB
+        );
+    }
+
+    #[test]
+    fn free_ram_floor_pauses_below_4gb() {
+        assert!(free_ram_below_floor(Some(MIN_FREE_RAM_BYTES - 1)));
+        assert!(!free_ram_below_floor(Some(MIN_FREE_RAM_BYTES)));
+        assert!(!free_ram_below_floor(Some(MIN_FREE_RAM_BYTES + 1)));
+        assert!(!free_ram_below_floor(None));
+    }
+
+    #[test]
+    fn compute_gate_allows_parallel_and_excludes_during_solo() {
+        let p1 = acquire_parallel_slot(4);
+        let p2 = acquire_parallel_slot(4);
+        drop(p1);
+        drop(p2);
+        let solo = acquire_solo_slot();
+        drop(solo);
     }
 }

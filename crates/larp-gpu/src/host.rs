@@ -1272,6 +1272,13 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For the memory line (`crate::shadow::memory_line`): the objects that
+/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
+pub(crate) fn retired_waiting() -> usize {
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline creations and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with
@@ -1857,6 +1864,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // A copy/upload/view thread can discover the removal before a
+            // submitting thread does. Collect DRED here too, or that first
+            // failure loses the fault address and command-list breadcrumbs.
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -1888,6 +1901,32 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// Whether the failure text already includes a DRED report from a submission path.
+fn has_dred_report(text: &str) -> bool {
+    [
+        "; page fault",
+        "; breadcrumbs",
+        "; no device-removed data",
+        "; no breadcrumbs",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+#[cfg(test)]
+#[test]
+fn failure_text_detects_existing_dred_report() {
+    for report in [
+        "; page fault at 0x1234",
+        "; breadcrumbs (done/count, list) []",
+        "; no device-removed data from this D3D12",
+        "; no breadcrumbs (0x887A0004)",
+    ] {
+        assert!(has_dred_report(report), "{report}");
+    }
+    assert!(!has_dred_report("host GPU device removed after a submission"));
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
@@ -2043,35 +2082,10 @@ fn create() -> windows::core::Result<Host> {
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
-        let preferred = match CreateDXGIFactory1::<IDXGIFactory6>() {
-            Ok(factory) => factory
-                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-                .ok(),
-            Err(_) => None,
-        };
-        let mut device: Option<ID3D12Device> = None;
-        if let Some(ref adapter) = preferred {
-            if let Ok(desc) = adapter.GetDesc1() {
-                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                tracing::info!(
-                    adapter = %String::from_utf16_lossy(&desc.Description[..len]),
-                    vendor = format_args!("{:#06x}", desc.VendorId),
-                    "host device: selected high-performance adapter"
-                );
-            }
-            if let Err(e) = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
-                tracing::warn!(error = %e, "host device: high-performance adapter failed D3D12CreateDevice; falling back to default");
-                device = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            }
-        } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        }
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let device = create_host_device()?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -2145,6 +2159,78 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// Selects the first high-performance hardware D3D12 adapter that supports
+/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
+/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
+/// default adapter if `IDXGIFactory6` enumeration yields none.
+unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    let mut last_err: Option<windows::core::Error> = None;
+    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            idx += 1;
+            let desc = unsafe { adapter.GetDesc1() }.ok();
+            if let Some(ref d) = desc
+                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+            {
+                continue;
+            }
+            let name = desc
+                .as_ref()
+                .map(|d| {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end])
+                })
+                .unwrap_or_else(|| format!("adapter #{idx}"));
+            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
+            let mut candidate: Option<ID3D12Device> = None;
+            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            match created {
+                Ok(dev) => match enhanced_barriers(&dev) {
+                    Ok(()) => {
+                        tracing::info!(
+                            adapter = %name,
+                            vendor = format_args!("{vendor:#06x}"),
+                            vram_mb,
+                            "host device: selected high-performance adapter"
+                        );
+                        return Ok(dev);
+                    }
+                    Err(e) => {
+                        tracing::info!(
+                            adapter = %name,
+                            vendor = format_args!("{vendor:#06x}"),
+                            vram_mb,
+                            error = %e,
+                            "host device: skipping adapter without enhanced barriers"
+                        );
+                        last_err = Some(e);
+                    }
+                },
+                Err(e) => {
+                    tracing::info!(
+                        adapter = %name,
+                        vendor = format_args!("{vendor:#06x}"),
+                        vram_mb,
+                        error = %e,
+                        "host device: skipping adapter (D3D12CreateDevice failed)"
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+    let mut device: Option<ID3D12Device> = None;
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
+    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    Ok(device)
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -9846,16 +9932,9 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
+            // Run sweep without draining the GPU pipeline: stage::sweep and
+            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
+            // refcounts, and deferred retirement (`retire_release`).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10128,6 +10207,9 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        // Each object goes up once a submission however many of its lists used it: every
+        // upload lands ahead of all of them and reads the same title memory.
+        let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10135,6 +10217,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -13558,6 +13643,7 @@ static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// Whether the swap chain was made with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
 /// (used when `TEARING` is off and Streamline is not proxying the swap chain).
 static WAITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -14074,6 +14160,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -14411,7 +14498,24 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let allow_tearing = asked.is_ok() && tearing.as_bool();
+            let no_tearing = std::env::var("LARP_NO_TEARING")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
+            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            let oversized = {
+                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    width > mw || height > mh
+                } else {
+                    false
+                }
+            };
+            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            let allow_tearing = !no_tearing && !oversized && asked.is_ok() && tearing.as_bool();
             TEARING.store(allow_tearing, Ordering::Relaxed);
             WAITABLE.store(false, Ordering::Relaxed);
             let mut desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -15361,6 +15465,30 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
+    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        let topmost = WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
+        if topmost {
+            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // SAFETY: the shown window on its own thread; Z-order update only.
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd),
+                    Some(z_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        return false;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -15388,6 +15516,7 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    topmost: bool,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -15407,16 +15536,13 @@ fn switch_borderless(hwnd: HWND) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
+            // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
+            let (after, flags) = if was.topmost {
+                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            } else {
+                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            };
+            let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
@@ -15435,17 +15561,34 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
+        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
+        // keeping full monitor height for normal native-resolution / G-SYNC setups
+        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
+        let env_on = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        };
+        let exact = env_on("LARP_BORDERLESS_EXACT");
+        let avoid_direct_flip =
+            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+        let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
+        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+        let z_after = if avoid_direct_flip { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            Some(z_after),
             m.left,
             m.top,
             m.right - m.left,
-            m.bottom - m.top,
+            borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
         tracing::debug!(
             left = m.left,
             top = m.top,

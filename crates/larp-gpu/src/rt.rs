@@ -3033,10 +3033,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + usize::from(!tables.is_empty()));
-        if !tables.is_empty() {
-            barriers.push(uav_barrier(Some(&ready.copies.pool)));
-        }
+        let mut barriers = Vec::with_capacity(written.len() + 2);
+        barriers.push(uav_barrier_for(&ready.counts));
+        barriers.push(uav_barrier_for(&ready.copies.pool));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -3645,6 +3644,19 @@ fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 // SAFETY: borrowed pointer (or null for a global UAV barrier); never released by the barrier.
                 pResource: std::mem::ManuallyDrop::new(resource.map(|r| unsafe { std::mem::transmute_copy(r) })),
+            }),
+        },
+    }
+}
+
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

@@ -253,6 +253,25 @@ impl Readers {
     }
 }
 
+/// Returns the wave size annotation to emit on DXIL for a compute shader.
+fn emitted_wave_size(
+    console_lanes: bool,
+    one_wave: bool,
+    lds_dwords: u32,
+    host_wave32: bool,
+    wave: u32,
+    group: u32,
+) -> Option<u32> {
+    if console_lanes
+        || (one_wave && lds_dwords > 0)
+        || (!host_wave32 && wave == 64 && lds_dwords > 0 && group > 32 && group.is_multiple_of(64))
+    {
+        Some(wave)
+    } else {
+        None
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -2613,8 +2632,8 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
+            if let Some(w) = emitted_wave_size(console_lanes, one_wave, s.lds_dwords, host_uses_wave32(), wave, group) {
+                s.wave_size = Some(w);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -14721,4 +14740,30 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emitted_wave_size_differs_between_wave32_and_wave64_hosts_for_multi_wave_groups() {
+        // Multi-wave Wave64 groups using LDS keep WaveSize(64) on Wave64 hosts, not on Wave32 hosts.
+        assert_eq!(emitted_wave_size(false, false, 16, false, 64, 128), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 16, false, 64, 256), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 16, true, 64, 128), None);
+        assert_eq!(emitted_wave_size(false, false, 16, true, 64, 256), None);
+
+        // Groups without LDS do not force WaveSize(64) on multi-wave hosts.
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 128), None);
+        assert_eq!(emitted_wave_size(false, false, 0, true, 64, 128), None);
+
+        // Groups not a multiple of 64 (or <= 32) or lowered as Wave32 do not keep Wave64 annotation.
+        assert_eq!(emitted_wave_size(false, false, 16, false, 64, 32), None);
+        assert_eq!(emitted_wave_size(false, false, 16, false, 32, 128), None);
+
+        // Single-wave LDS or console_lanes paths still annotate on both hosts.
+        assert_eq!(emitted_wave_size(false, true, 16, true, 32, 64), Some(32));
+        assert_eq!(emitted_wave_size(true, false, 0, false, 64, 64), Some(64));
+    }
 }

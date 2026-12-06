@@ -521,5 +521,7 @@ mod tests {
         assert_eq!(castable_query_alignment(0x1_0000, true), 0x1_0000);
         assert_eq!(castable_query_alignment(0, true), 0);
         assert_eq!(castable_query_alignment(0x1000, false), 0x1000);
+        assert_eq!(castable_query_alignment(0, false), 0);
+        assert_eq!(castable_query_alignment(0x1_0000, false), 0x1_0000);
     }
 }

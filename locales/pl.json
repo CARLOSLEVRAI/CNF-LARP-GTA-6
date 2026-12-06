@@ -249,8 +249,6 @@
     "panel.cost": "Panel {0} ms na rysowanie, poza klatką",
     "panel.cpu_time": "Czas CPU",
     "panel.draw_calls": "Wywołania rysowania",
-    "panel.draws": "Rysowania",
-    "panel.dropped": "Odrzucone",
     "panel.dropped_calls": "Odrzucone wywołania",
     "panel.est_latency": "Szac. opóźnienie",
     "panel.fg_off": "FG wył.",

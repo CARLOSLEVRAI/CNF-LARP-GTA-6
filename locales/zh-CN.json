@@ -249,8 +249,6 @@
     "panel.cost": "面板每次绘制 {0} ms（在帧外）",
     "panel.cpu_time": "CPU 耗时",
     "panel.draw_calls": "绘制调用",
-    "panel.draws": "绘制",
-    "panel.dropped": "丢弃",
     "panel.dropped_calls": "丢弃调用",
     "panel.est_latency": "估计延迟",
     "panel.fg_off": "帧生成关",

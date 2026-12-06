@@ -249,8 +249,6 @@
     "panel.cost": "Painel {0} ms por desenho, fora do quadro",
     "panel.cpu_time": "Tempo de CPU",
     "panel.draw_calls": "Chamadas de desenho",
-    "panel.draws": "Desenhos",
-    "panel.dropped": "Descartados",
     "panel.dropped_calls": "Chamadas descartadas",
     "panel.est_latency": "Latência est.",
     "panel.fg_off": "FG desl.",

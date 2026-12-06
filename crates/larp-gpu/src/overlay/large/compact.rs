@@ -336,8 +336,8 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 left_pair(&mut c, y, tr("panel.shared"), &format!("{} / {}", gib1(used), gib1(budget)), "GB");
                 y += row;
             }
-            left_pair(&mut c, y, tr("panel.draws"), &grouped(s.draws), "");
-            right_pair(&mut c, y, tr("panel.dropped"), &grouped(s.skipped), "", if s.skipped > 0 { O_AMBER } else { O_WHITE });
+            left_pair(&mut c, y, tr("panel.draw_calls"), &grouped(s.draws), "");
+            right_pair(&mut c, y, tr("panel.dropped_calls"), &grouped(s.skipped), "", if s.skipped > 0 { O_AMBER } else { O_WHITE });
             y += row;
         }
         if pools {

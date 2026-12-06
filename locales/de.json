@@ -249,8 +249,6 @@
     "panel.cost": "Anzeige {0} ms pro Zeichnung, außerhalb des Frames",
     "panel.cpu_time": "CPU-Zeit",
     "panel.draw_calls": "Zeichenaufrufe",
-    "panel.draws": "Aufrufe",
-    "panel.dropped": "Verworfen",
     "panel.dropped_calls": "Verworfene Aufrufe",
     "panel.est_latency": "Gesch. Latenz",
     "panel.fg_off": "FG aus",

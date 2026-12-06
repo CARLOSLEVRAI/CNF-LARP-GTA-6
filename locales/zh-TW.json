@@ -249,8 +249,6 @@
     "panel.cost": "面板每次繪製 {0} ms（在影格外）",
     "panel.cpu_time": "CPU 耗時",
     "panel.draw_calls": "繪製呼叫",
-    "panel.draws": "繪製",
-    "panel.dropped": "捨棄",
     "panel.dropped_calls": "捨棄呼叫",
     "panel.est_latency": "估計延遲",
     "panel.fg_off": "影格生成關",

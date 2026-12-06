@@ -249,8 +249,6 @@
     "panel.cost": "Panel {0} ms por pintado, fuera del fotograma",
     "panel.cpu_time": "Tiempo CPU",
     "panel.draw_calls": "Llamadas de dibujo",
-    "panel.draws": "Dibujos",
-    "panel.dropped": "Descartados",
     "panel.dropped_calls": "Llamadas descartadas",
     "panel.est_latency": "Latencia est.",
     "panel.fg_off": "FG no",

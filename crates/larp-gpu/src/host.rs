@@ -1839,6 +1839,8 @@ fn d3d12_debug_zero_leaves_the_layer_off() {
     assert!(!debug_switch(Some(OsStr::new("0"))));
     assert!(!debug_switch(Some(OsStr::new("OFF"))));
     assert!(debug_switch(Some(OsStr::new("1"))));
+    assert!(!debug_switch(Some(OsStr::new("0 "))), "cmd's `set X=0 && ...` keeps the space");
+    assert!(!debug_switch(Some(OsStr::new(" off"))));
 }
 
 #[cfg(test)]
@@ -1882,7 +1884,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if std::env::var_os("LARP_D3D12_GBV").is_some()
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -2695,11 +2697,23 @@ pub(crate) fn d3d12_debug_on() -> bool {
     *ON.get_or_init(|| debug_switch(std::env::var_os("LARP_D3D12_DEBUG").as_deref()))
 }
 
-/// The documented values of `LARP_D3D12_DEBUG` are `0` and `1`: `0`, `off`
-/// and an empty value leave the layer off, as unset does, and anything
-/// else turns it on.
+/// GPU-based validation (`LARP_D3D12_GBV`, read like `LARP_D3D12_DEBUG`),
+/// which only acts with the debug layer on.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && debug_switch(std::env::var_os("LARP_D3D12_GBV").as_deref()))
+}
+
+/// The documented values of `LARP_D3D12_DEBUG` and `LARP_D3D12_GBV` are `0`
+/// and `1`: `0`, `off` and an empty value leave them off, as unset does,
+/// and anything else turns them on. Spaces around the value are ignored
+/// (cmd's `set X=0 && ...` stores `0 `).
 fn debug_switch(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+    value.is_some_and(|v| {
+        let v = v.to_string_lossy();
+        let v = v.trim();
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off")
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

@@ -429,7 +429,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::host::d3d12_debug_on() && std::env::var_os("LARP_D3D12_GBV").is_some()
+        crate::host::d3d12_gbv_on()
     })
 }
 

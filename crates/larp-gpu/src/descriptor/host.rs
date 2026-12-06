@@ -275,6 +275,26 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Finds the largest shader-visible view heap the host can create between
+/// the portable limit and the uncapped target. A failed 2M probe does not
+/// imply that every intermediate size is unsupported.
+fn largest_fitting_view_heap(mut fits: impl FnMut(u32) -> bool) -> u32 {
+    let mut low = PORTABLE_VIEWS;
+    let mut high = UNCAPPED_VIEWS;
+    if fits(high) {
+        return high;
+    }
+    while low < high {
+        let middle = low + (high - low) / 2 + 1;
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -306,8 +326,8 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
+        let views = if missing_wide_variants == 0 {
+            largest_fitting_view_heap(fits)
         } else {
             PORTABLE_VIEWS
         };
@@ -3841,6 +3861,35 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_heap_probe_uses_the_largest_supported_intermediate_size() {
+        let supported = 1_700_000;
+        let mut probes = Vec::new();
+        let views = largest_fitting_view_heap(|count| {
+            probes.push(count);
+            count <= supported
+        });
+        assert_eq!(views, supported);
+        assert!(probes.contains(&UNCAPPED_VIEWS));
+        assert!(
+            probes
+                .iter()
+                .all(|count| *count > PORTABLE_VIEWS && *count <= UNCAPPED_VIEWS)
+        );
+    }
+
+    #[test]
+    fn view_heap_probe_keeps_the_portable_floor_and_uncapped_ceiling() {
+        assert_eq!(
+            largest_fitting_view_heap(|count| count <= PORTABLE_VIEWS),
+            PORTABLE_VIEWS
+        );
+        assert_eq!(
+            largest_fitting_view_heap(|count| count <= UNCAPPED_VIEWS),
+            UNCAPPED_VIEWS
+        );
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the

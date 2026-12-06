@@ -174,10 +174,6 @@ pub fn loop_report() -> bool {
     })
 }
 
-/// The clean-up passes that run over a translated program before it is
-/// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
 static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The host adapter's PCI vendor id (0 until the host device is made), for
@@ -186,13 +182,15 @@ pub fn set_host_vendor(id: u32) {
     HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `LARP_RAW_CLAMP`: whether a buffer access's offset or index is clamped
-/// below 2 GiB of bytes ([`shader::Shader::op`]). The clamp keeps NVIDIA's
-/// card under vkd3d-proton from faulting on offsets that wrap to near 2^32;
-/// an AMD card bounds every buffer access by its descriptor, so the clamp is
-/// only work there (an add and a min per load, and dword loads RADV cannot
+/// `LARP_RAW_CLAMP`: whether an access through a heap or table view clamps
+/// its offset or index below 2 GiB of bytes ([`shader::Shader::op`]). The
+/// clamp keeps NVIDIA's card under vkd3d-proton from faulting on offsets
+/// that wrap to near 2^32; an AMD card bounds every access through a view
+/// by its descriptor, so the clamp is only work there (an add and a min per load, and dword loads RADV cannot
 /// merge: about 5% of the instructions of the largest compute programs).
-/// On unless the host adapter is AMD's; `0` / `1` say otherwise. Part of the
+/// Root SRVs and UAVs have no bounds of their own on any vendor (an address,
+/// not a view): their accesses keep the clamp whatever this says. On unless
+/// the host adapter is AMD's; `0` / `1` say otherwise. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`], and its
 /// value as this host takes it).
 pub fn raw_clamp() -> bool {
@@ -205,6 +203,10 @@ pub fn raw_clamp() -> bool {
     set.unwrap_or_else(|| HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed) != 0x1002)
 }
 
+/// The clean-up passes that run over a translated program before it is
+/// written (`bitcode::opt`): a set of that module's pass bits. Every pass
+/// is exact, so the switch is for telling a translator fault from a
+/// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass.
 /// - `0`: none (the module as the lowering made it).
@@ -1196,4 +1198,22 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod raw_clamp_tests {
+    /// Unset, the clamp follows the host's vendor (the shader cache keys on this resolved value,
+    /// not on the variable alone).
+    #[test]
+    fn default_follows_vendor() {
+        if std::env::var_os("LARP_RAW_CLAMP").is_some() {
+            return;
+        }
+        super::set_host_vendor(0x1002);
+        assert!(!super::raw_clamp(), "AMD: no clamp");
+        super::set_host_vendor(0x10de);
+        assert!(super::raw_clamp(), "NVIDIA: clamp");
+        super::set_host_vendor(0);
+        assert!(super::raw_clamp(), "no host yet: clamp");
+    }
 }

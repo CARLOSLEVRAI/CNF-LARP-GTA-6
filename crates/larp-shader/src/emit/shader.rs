@@ -455,8 +455,10 @@ impl Shader {
         // (its breadcrumbs named a different program every run; the base
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
-        // is bounded as before. Not on AMD, which bounds every access
-        // ([`super::raw_clamp`]).
+        // is bounded as before. Not through a heap or table view on AMD,
+        // which bounds those by their descriptors ([`super::raw_clamp`]);
+        // a root SRV or UAV is an address with no bounds on any vendor and
+        // keeps it.
         let bounded: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
@@ -466,7 +468,8 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t && super::raw_clamp() {
+                let root = args.first().is_some_and(|h| self.root_srvs.iter().chain(&self.root_uavs).any(|r| r.1 == *h));
+                if args.len() > at && self.m.type_of(args[at]) == i32t && (root || super::raw_clamp()) {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();

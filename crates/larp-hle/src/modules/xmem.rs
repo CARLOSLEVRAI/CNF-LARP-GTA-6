@@ -1500,11 +1500,14 @@ pub mod low_room {
     /// The held reservation's base, if any.
     static HELD: Mutex<Option<usize>> = Mutex::new(None);
 
+    /// The room asked for, in bytes. Capped at 4096 MiB, the whole space
+    /// under 4 GiB, so a larger value cannot overflow the product.
     fn wanted() -> usize {
         std::env::var("LARP_LOW_ROOM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(1024)
+            .min(4096)
             * MIB
     }
 

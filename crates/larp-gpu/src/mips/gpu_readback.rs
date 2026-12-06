@@ -33,19 +33,21 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     uint width, height, slices, mips;
     texture_view.GetDimensions(mip, width, height, slices, mips);
+    uint offset = 8 * (2 * mip + slice);
+    [branch]
+    if (width == 0 || height == 0 || slice >= slices || mip >= mips) {
+        output.Store2(offset, uint2(0, 0xffffffff));
+        return;
+    }
     uint first = rgba8(texture_view.Load(int4(0, 0, slice, mip)));
     uint differing = 0;
-    if (width == 0 || height == 0 || slice >= slices || mip >= mips) {
-        differing = 0xffffffff;
-    } else {
-        for (uint y = 0; y < height; ++y) {
-            for (uint x = 0; x < width; ++x) {
-                uint texel = rgba8(texture_view.Load(int4(x, y, slice, mip)));
-                differing += (texel != first);
-            }
+    for (uint y = 0; y < height; ++y) {
+        for (uint x = 0; x < width; ++x) {
+            uint texel = rgba8(texture_view.Load(int4(x, y, slice, mip)));
+            differing += (texel != first);
         }
     }
-    output.Store2(8 * (2 * mip + slice), uint2(first, differing));
+    output.Store2(offset, uint2(first, differing));
 }
 "#;
 

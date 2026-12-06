@@ -316,6 +316,27 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn every_ultrawide_choice_gets_a_whole_pool_and_cave() {
+        use larp_game::settings::{SETTINGS, Target, native_ultrawide, size_of};
+        let res = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).unwrap();
+        let surface = |(w, h): (u32, u32)| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
+        let wide: Vec<_> = res.choices.iter().map(|c| size_of(c.value)).filter(|&s| native_ultrawide(s)).collect();
+        assert!(!wide.is_empty());
+        for output in wide {
+            // Stock legacy UI, and the largest virtual HUD (edge layout at
+            // HUD scale 0.5: 4320 high, as wide as the output's aspect).
+            let edge = ((4320 * u64::from(output.0)).div_ceil(u64::from(output.1)) as u32, 4320);
+            for legacy in [(3840, 2160), edge] {
+                let pool = ui_pool_bytes_for_layout(legacy, output);
+                let need = surface(legacy) * 2 + surface(output) * 2;
+                assert!(u64::from(pool) >= need, "{output:?} {legacy:?}: pool {pool} < {need}");
+                assert_eq!(pool % (2 << 20), 0, "{output:?} {legacy:?}");
+                assert!(settings_cave_bytes(0x1_4000_0000, output, legacy, None).is_ok(), "{output:?}");
+            }
+        }
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the

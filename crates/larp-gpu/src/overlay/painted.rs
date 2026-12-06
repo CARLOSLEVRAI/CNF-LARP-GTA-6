@@ -39,7 +39,29 @@ const GRAPH_MS: f64 = 30_000.0;
 /// What the percentiles cover.
 const MINUTE_MS: f64 = 60_000.0;
 /// The session's histogram: a bin each 0.1 ms, up to 250 ms.
-const SESS_BINS: usize = 2500;
+const SESS_BINS: usize = FINE_BINS + COARSE_BINS;
+/// Up to 250 ms a bin each 0.1 ms, then a bin each 10 ms up to 5 s (a longer frame is in the
+/// last): a pause of a second is not read as one of 250 ms.
+const FINE_BINS: usize = 2500;
+const COARSE_BINS: usize = 475;
+
+/// The histogram's bin of a frame time.
+fn bin_of(ms: f32) -> usize {
+    if ms < 250.0 {
+        (ms.max(0.0) * 10.0) as usize
+    } else {
+        (FINE_BINS + ((ms - 250.0) / 10.0) as usize).min(SESS_BINS - 1)
+    }
+}
+
+/// The frame time in the middle of a bin.
+fn bin_ms(bin: usize) -> f32 {
+    if bin < FINE_BINS {
+        (bin as f32 + 0.5) / 10.0
+    } else {
+        250.0 + ((bin - FINE_BINS) as f32 + 0.5) * 10.0
+    }
+}
 /// After the panel opens, frames are not counted for this long (the first
 /// frames after a load or a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
@@ -168,7 +190,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
                 r.minute.pop_front();
             }
-            r.session[((ms * 10.0) as usize).min(SESS_BINS - 1)] += 1;
+            r.session[bin_of(ms)] += 1;
             r.worst = r.worst.max(ms);
         }
     }
@@ -260,7 +282,7 @@ impl Recorder {
         let mut left = (all as f64 * share).ceil() as u64;
         for (i, &n) in self.session.iter().enumerate().rev() {
             if u64::from(n) >= left {
-                return (i as f32 + 0.5) / 10.0;
+                return bin_ms(i);
             }
             left -= u64::from(n);
         }
@@ -768,7 +790,7 @@ pub(crate) mod tests {
             }
             if counted {
                 r.minute.push_back((at, ms));
-                r.session[((ms * 10.0) as usize).min(SESS_BINS - 1)] += 1;
+                r.session[bin_of(ms)] += 1;
                 r.worst = r.worst.max(ms);
             }
             i += 1;
@@ -869,6 +891,19 @@ pub(crate) mod tests {
             last_paint: -1e9,
             last_frame: None,
             to_paint: None,
+        }
+    }
+
+    /// A long pause is told apart in the session's histogram (it was all "250 ms or more").
+    #[test]
+    fn long_frames_have_their_own_bins() {
+        assert_eq!(bin_of(0.0), 0);
+        assert_eq!(bin_of(16.7), 167);
+        assert_ne!(bin_of(250.0), bin_of(1000.0));
+        assert_ne!(bin_of(1000.0), bin_of(4000.0));
+        assert_eq!(bin_of(60_000.0), SESS_BINS - 1);
+        for ms in [3.0f32, 16.7, 249.0, 300.0, 1000.0, 4000.0] {
+            assert!((bin_ms(bin_of(ms)) - ms).abs() <= if ms < 250.0 { 0.1 } else { 10.0 }, "{ms}");
         }
     }
 

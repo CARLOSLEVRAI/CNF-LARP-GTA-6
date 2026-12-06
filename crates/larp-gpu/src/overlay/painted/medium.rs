@@ -67,8 +67,9 @@ pub(super) struct Extra {
     pub fps_history: Vec<f32>,
 }
 
-/// The most the box is made larger than the screen's own scale, to fill the room down.
-const LARGEST: f32 = 1.5;
+/// The box at 100 % in the menu, as large as the screen's own scale (less where every part does not
+/// fit); the menu's scale above 100 % makes it larger while it fits the room down.
+const LARGEST: f32 = 1.0;
 
 /// The box's width and the reference's height.
 const BOX_W: f32 = 440.0;
@@ -109,12 +110,16 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
     // The largest size that fits with every part shown (hiding parts leaves the rest as large),
     // kept: smaller when rows come that would not fit, never larger again until the options or
-    // the screen change; 100 % in the menu is that size, less is smaller.
+    // the screen change; 100 % in the menu is that size, less is smaller, more is larger as far as
+    // the room down allows (always for every part, so that the size does not depend on which show).
     let full = panels::with_all(|| paint_at(s, e, k * kept.2));
-    if (full.h as f32) > most {
+    let room = if (full.h as f32) > most {
         kept.2 *= most / full.h as f32 * 0.98;
-    }
-    paint_at(s, e, k * kept.2 * panels::scale().min(1.0))
+        1.0
+    } else {
+        (most / full.h.max(1) as f32).max(1.0)
+    };
+    paint_at(s, e, k * kept.2 * panels::scale().min(room))
 }
 
 #[allow(clippy::too_many_lines)]

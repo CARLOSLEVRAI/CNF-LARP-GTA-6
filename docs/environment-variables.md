@@ -19,6 +19,8 @@
 
 Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe run`):
 
+They can also go in a `.env` file, one `NAME=value` per line, in the directory `larp.exe` is started from (see `.env.example`). A variable already set in the shell or by `launch.ps1` takes precedence over the file. Write Windows paths in single quotes (`LARP_GAME_DIR='D:\Games\MyTitle'`) or with forward slashes: an unquoted backslash is an escape character, so the line is rejected or (`\n`) read as something else.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

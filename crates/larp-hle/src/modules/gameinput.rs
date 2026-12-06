@@ -334,11 +334,11 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows the next size (small, medium, large) or hides the panel.
+/// press shows the next size or hides the panel.
 /// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    // (The panel also reads the key itself at each frame, for when the title does not poll.)
+    // (The panel also reads the key itself now and then, for when the title does not poll.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
     keys.retain(|k| k.virtual_key != F9);
     keys

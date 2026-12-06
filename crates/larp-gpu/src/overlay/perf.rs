@@ -4,9 +4,10 @@
 //! processor and the memory, graphs of the last 30 s) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, `1` or `medium`). The settings menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's frames at the host's present
-//! is noted by [`super::painted`], which paints the panel on a thread of its own from counts kept
-//! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's queries.
+//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of
+//! the title's frames at the host's present is noted by [`super::painted`], which paints the panel on
+//! a thread of its own from counts kept elsewhere: atomics, the frame line's per-second figures
+//! ([`second`]) and the system's queries.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -63,9 +64,18 @@ pub fn key(held: bool) {
     }
 }
 
-/// F9 read at each frame while the game's window has the focus: the title does not poll its
-/// input at every moment (at the start, while it loads), and a press then was lost.
+/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
+/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
+/// press is held for longer than that, and the queries are system calls: not made at each present.)
 fn poll_key() {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now - last < POLL_EVERY_MS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut pid = 0u32;
@@ -79,6 +89,9 @@ fn poll_key() {
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
     }
 }
+
+/// The time between two readings of F9 by [`poll_key`].
+const POLL_EVERY_MS: u64 = 50;
 
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {

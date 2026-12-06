@@ -34,6 +34,9 @@ const SESS_BINS: usize = 2500;
 /// After the panel opens, frames are not counted for this long (the first
 /// frames after a load or a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
+/// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
+/// a low; the medium panel waits for as many).
+const LOWS_LEAST: usize = 100;
 
 /// The host's figures of its last second, as f32 bits (NaN before the
 /// first): the milliseconds a frame took preparing and on the card.
@@ -350,7 +353,7 @@ impl Recorder {
             graph_ms: now,
             hist30_counted: self.frames.iter().map(|f| f.3).collect(),
             rate30,
-            counted: !counted.is_empty(),
+            counted: minute.len() >= LOWS_LEAST,
             on_target: share_under(33.4),
             on_target60: share_under(16.7),
             pacing_ms: pacing,
@@ -615,6 +618,32 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
+    fn recorder_with(frames: usize) -> Recorder {
+        let (to_paint, _) = std::sync::mpsc::channel();
+        Recorder {
+            start: Instant::now(),
+            frames: VecDeque::new(),
+            minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
+            session: vec![0; SESS_BINS],
+            worst: 0.0,
+            counts: (0, 0, 0.0, 0),
+            draws_sum: (0, 0),
+            last_paint: -1e9,
+            last_frame: None,
+            to_paint,
+        }
+    }
+
+    /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
+    #[test]
+    fn low_needs_enough_frames() {
+        assert!(!recorder_with(0).snapshot(1000.0, 0, 0.0).counted);
+        assert!(!recorder_with(1).snapshot(1000.0, 0, 0.0).counted);
+        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, 0, 0.0).counted);
+        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, 0, 0.0).counted);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written

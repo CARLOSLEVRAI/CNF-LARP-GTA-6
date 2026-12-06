@@ -25,7 +25,6 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,8 +43,6 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
-/// How often [`Thread::plug`] enumerates SDL gamepads for hot-plugging.
-const PLUG_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -223,8 +220,6 @@ struct Shared {
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
-    /// Set when `rumble` has pending speeds so the tick loop skips locking on idle ticks.
-    rumble_dirty: AtomicBool,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -247,17 +242,10 @@ impl Source for Sdl {
         host::keys()
     }
 
-    fn keys_into(&mut self, out: &mut Vec<KeyState>) {
-        host::keys_into(out);
-    }
-
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| {
-            lock(&shared.rumble)[slot] = Some((low, high));
-            shared.rumble_dirty.store(true, Ordering::Release);
-        })
+        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
     }
 }
 
@@ -267,7 +255,6 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
-        rumble_dirty: AtomicBool::new(false),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -402,8 +389,6 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
-    /// When [`Self::plug`] last enumerated SDL gamepads.
-    last_plug: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -423,7 +408,6 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
-        last_plug: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -442,13 +426,7 @@ impl Thread<'_> {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        if self
-            .last_plug
-            .is_none_or(|last| last.elapsed() >= PLUG_INTERVAL)
-        {
-            self.plug();
-            self.last_plug = Some(Instant::now());
-        }
+        self.plug();
         self.read();
         self.rumble();
     }
@@ -542,13 +520,7 @@ impl Thread<'_> {
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
-        let asked = if self.shared.rumble_dirty.load(Ordering::Acquire)
-            && self.shared.rumble_dirty.swap(false, Ordering::AcqRel)
-        {
-            std::mem::take(&mut *lock(&self.shared.rumble))
-        } else {
-            [None; PADS]
-        };
+        let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;

@@ -55,11 +55,13 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// When (host ms) a budgeted wait first dropped a draw or dispatch with
+    /// this pipeline, 0 if never. It is budget-dropped again only within
+    /// [`drop_grace`] of that (`ready` waits in full after), so a one-time
+    /// draw unknown to [`Pending::lasting`] is lost for that long at most,
+    /// not forever (#335). With a single drop, a pipeline still being made
+    /// from nothing (0.3-1.2 s) at its next ask held that frame for the rest.
+    dropped_at_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -84,7 +86,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -103,7 +105,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -340,15 +342,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+            && may_drop(p)
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
+                // Lost a draw to the budget: within the grace the next asks
+                // may be dropped too, then they wait in full (below), so an
+                // unknown one-time draw is lost for the grace at most.
+                let _ = p.dropped_at_ms.compare_exchange(0, crate::host::now_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -360,6 +362,29 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// How long after its first budget drop a pipeline may still be dropped:
+/// `LARP_PIPELINE_DROP_GRACE_MS` (default 1500; 0 = a single drop).
+fn drop_grace() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| parse_drop_grace(std::env::var("LARP_PIPELINE_DROP_GRACE_MS").ok().as_deref()))
+}
+
+/// [`drop_grace`]'s value: whole ms, 1500 when unset or not a number.
+fn parse_drop_grace(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+}
+
+/// Whether a budgeted wait may drop a draw with `p` now ([`drop_grace`]).
+fn may_drop(p: &Pending) -> bool {
+    may_drop_at(p.dropped_at_ms.load(Ordering::Relaxed), crate::host::now_ms(), drop_grace())
+}
+
+/// [`may_drop`] at host ms `now`: never dropped (`dropped_at` 0), or first
+/// dropped less than `grace` ms ago. A grace of 0 allows the first drop only.
+fn may_drop_at(dropped_at: u64, now: u64, grace: u64) -> bool {
+    dropped_at == 0 || now.saturating_sub(dropped_at) < grace
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1554,6 +1579,34 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn drop_grace_parses_whole_ms_and_defaults_to_1500() {
+        assert_eq!(parse_drop_grace(None), 1500);
+        assert_eq!(parse_drop_grace(Some("")), 1500);
+        assert_eq!(parse_drop_grace(Some("invalid")), 1500);
+        assert_eq!(parse_drop_grace(Some("-5")), 1500);
+        assert_eq!(parse_drop_grace(Some("0")), 0);
+        assert_eq!(parse_drop_grace(Some(" 250 ")), 250);
+    }
+
+    #[test]
+    fn may_drop_allows_retries_only_within_the_grace() {
+        // Never dropped: always allowed, whatever the grace.
+        assert!(may_drop_at(0, 5_000, 0));
+        assert!(may_drop_at(0, 5_000, 1500));
+        // Grace 0: the first drop only (the single drop of #335).
+        assert!(!may_drop_at(5_000, 5_000, 0));
+        assert!(!may_drop_at(5_000, 5_001, 0));
+        // Within the grace: retried drops allowed.
+        assert!(may_drop_at(5_000, 5_000, 1500));
+        assert!(may_drop_at(5_000, 6_499, 1500));
+        // Past the grace: the draw waits in full.
+        assert!(!may_drop_at(5_000, 6_500, 1500));
+        assert!(!may_drop_at(5_000, 60_000, 1500));
+        // A clock behind the drop's stamp counts as within the grace.
+        assert!(may_drop_at(5_000, 4_000, 1500));
     }
 
     #[test]

@@ -509,15 +509,22 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
 
     // Controller close chord (View+Menu) with analog drift stays swallowed
-    // while either chord button is held, then releases despite ongoing drift.
+    // across a slow (~1 s) hold while either chord button is held, then
+    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
     let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
     let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
     assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
     let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
+    let at_1s = t0 + Duration::from_secs(1);
+    assert!(sw_chord.active(ch, cb, &cv, at_1s));
+    let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
+    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
+    assert!(sw_chord.active(vh, vb, &vv, at_1s));
     let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
     let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
-    assert!(sw_chord.active(mh, mb, &mv, t1));
-    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, t1));
+    assert!(sw_chord.active(mh, mb, &mv, at_1s));
+    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
+    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
 #[repr(C)]

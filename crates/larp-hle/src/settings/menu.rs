@@ -42,9 +42,11 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
-/// Upper bound on post-close / post-rebind input swallowing so a stuck key or
-/// button can never permanently lock out input devices (#1254).
-pub(crate) const SWALLOW_MAX: Duration = Duration::from_millis(500);
+/// Upper bound on post-close / post-rebind input swallowing: long enough for
+/// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
+/// not leak into the title and open the map), yet short enough that a genuinely
+/// stuck key or button cannot permanently lock out input devices (#1254).
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
 /// Tracks the specific digital inputs held when closing the F10 menu (or
 /// finishing a key rebind) so only the closing press is swallowed. Analog
@@ -67,13 +69,17 @@ impl Swallow {
         }
     }
 
+    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (held & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+
     pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
         if now >= self.deadline {
             return false;
         }
-        (held & self.actions) != 0
-            || (pad_buttons & self.pad_buttons) != 0
-            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+        self.any_held(held, pad_buttons, raw_vks)
     }
 }
 
@@ -426,6 +432,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if let Some(ref sw) = s.menu.swallow {
             if sw.active(held, pad_buttons, raw_vks, now) {
                 return true;
+            }
+            if sw.any_held(held, pad_buttons, raw_vks) {
+                tracing::warn!(
+                    actions = held & sw.actions,
+                    pad_buttons = pad_buttons & sw.pad_buttons,
+                    "settings menu: post-close input swallow expired after {} ms with closing input still held",
+                    SWALLOW_MAX.as_millis()
+                );
             }
             s.menu.swallow = None;
         }
@@ -1346,10 +1360,28 @@ mod swallow_tests {
     }
 
     #[test]
+    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        let at_1s = t0 + Duration::from_secs(1);
+        // Holding View+Menu for ~1 s (or releasing Menu first while View is
+        // still held) must remain swallowed so View does not leak and open the
+        // world map right after closing F10.
+        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
+        assert!(sw.active(0, VIEW, &[], at_1s));
+        // Releasing the chord resumes title input immediately.
+        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
+        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
+        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
     fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
         let t0 = Instant::now();
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
-        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_millis(100)));
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
     }
 }

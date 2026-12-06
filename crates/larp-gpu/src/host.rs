@@ -1254,6 +1254,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        invalidate_target_views();
         drop(object);
         return;
     }
@@ -1278,6 +1279,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        invalidate_target_views();
         drop(object);
         return;
     }
@@ -1304,11 +1306,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
-                    let had = !batch.is_empty();
-                    drop(batch);
-                    if had {
+                    if !batch.is_empty() {
                         invalidate_target_views();
                     }
+                    drop(batch);
                     if bytes != 0 {
                         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                     }
@@ -1338,11 +1339,10 @@ fn bury(finished: u64) {
             done
         }
     };
-    let had_done = !done.is_empty();
-    drop(done);
-    if had_done {
+    if !done.is_empty() {
         invalidate_target_views();
     }
+    drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1374,15 +1374,15 @@ fn bury(finished: u64) {
                 if bytes != 0 {
                     REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                 }
-                drop(batch);
                 invalidate_target_views();
+                drop(batch);
             }
             return;
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
-    drop(release_done);
     invalidate_target_views();
+    drop(release_done);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
@@ -1403,15 +1403,15 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
                 if b != 0 {
                     REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
                 }
-                drop(batch);
                 invalidate_target_views();
+                drop(batch);
             }
             return;
         }
         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
-    drop(object);
     invalidate_target_views();
+    drop(object);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -14178,13 +14178,16 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
+            // Advance the target-view epoch strictly before releasing the old
+            // swap chain / back buffers so a reused COM pointer can never hit
+            // a stale cached RTV (`self.presenter` is locked throughout).
+            invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
-            invalidate_target_views();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -14199,6 +14202,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Advance the target-view epoch strictly before `ResizeBuffers`
+            // releases the old back buffers (`self.presenter` is locked).
+            invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -14206,7 +14212,6 @@ impl Host {
                 p.swap_chain
                     .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
-            invalidate_target_views();
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);

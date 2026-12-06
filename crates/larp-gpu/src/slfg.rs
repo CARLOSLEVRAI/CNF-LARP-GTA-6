@@ -921,17 +921,8 @@ fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 
     extra_generated(value)
 }
 
-fn generated_each_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
-    if !is_live {
-        return 0;
-    }
-    extra_generated(fg_per.load(Relaxed))
-}
-
-/// Generated frames Streamline actually presented per title frame on the
-/// last present (`0` when Streamline DLSS-G is not live or inactive).
-pub(crate) fn generated_each() -> u32 {
-    generated_each_from(live(), &FG_PER)
+fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
 }
 
 /// After the present: what DLSS-G says it showed.
@@ -991,7 +982,7 @@ pub(crate) fn resizing() {
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    shown_per_frame_from(live(), &FG_PER)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
@@ -1067,21 +1058,21 @@ mod tests {
         assert_eq!(extra_generated(2), 1);
         assert_eq!(extra_generated(3), 2);
         assert_eq!(extra_generated(4), 3);
-        assert_eq!(generated_each(), 0);
+        assert_eq!(shown_per_frame(), 1);
     }
 
     #[test]
-    fn generated_each_resets_after_failed_after_present_query() {
+    fn shown_per_frame_resets_after_failed_after_present_query() {
         let fg_per = AtomicU32::new(1);
-        assert_eq!(generated_each_from(true, &fg_per), 0);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
 
         assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
         assert_eq!(fg_per.load(Relaxed), 3);
-        assert_eq!(generated_each_from(true, &fg_per), 2);
-        assert_eq!(generated_each_from(false, &fg_per), 0);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 3);
+        assert_eq!(shown_per_frame_from(false, &fg_per), 1);
 
         assert_eq!(apply_after_present_state(&fg_per, None), 0);
         assert_eq!(fg_per.load(Relaxed), 1);
-        assert_eq!(generated_each_from(true, &fg_per), 0);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
     }
 }

@@ -12041,11 +12041,10 @@ impl Batch {
             let n = self.refreshes.len() as u64;
             // (`LARP_WIDE_SMALL`: a few short refreshes run here, without
             // waking the kept threads.)
-            let bytes = self
-                .refreshes
-                .iter()
-                .map(|r| r.to.saturating_sub(r.from) + r.exact.iter().map(|e| e.1.saturating_sub(e.0)).sum::<usize>())
-                .sum();
+            let bytes = crate::shadow::work_bytes(self.refreshes.iter().map(|r| {
+                r.to.saturating_sub(r.from)
+                    .saturating_add(crate::shadow::work_bytes(r.exact.iter().map(|e| e.1.saturating_sub(e.0))))
+            }));
             let work = crate::shadow::Work::refreshes(self.refreshes.len(), bytes);
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes

@@ -62,6 +62,13 @@ impl Work {
     }
 }
 
+/// The bytes of a call's pieces in all, saturating: an estimate's total must
+/// not overflow (a panic in debug, a tiny estimate in release) before
+/// [`weigh`] saturates it.
+pub(crate) fn total(bytes: impl IntoIterator<Item = usize>) -> usize {
+    bytes.into_iter().fold(0, usize::saturating_add)
+}
+
 /// Where a call's jobs run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
@@ -108,6 +115,13 @@ pub(crate) fn on() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn total_saturates() {
+        assert_eq!(super::total([1usize, 2, 3]), 6);
+        assert_eq!(super::total([usize::MAX, 1, usize::MAX]), usize::MAX);
+        assert!(super::Work::refreshes(2, super::total([usize::MAX, 4096])).0 >= u64::MAX / 1000);
+    }
+
     use super::super::{Job, wide_with};
     use super::*;
     use std::collections::HashSet;

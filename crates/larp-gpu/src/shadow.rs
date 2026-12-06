@@ -784,7 +784,7 @@ const PIECE: usize = 64 << 10;
 // lists only afterwards).
 
 mod wide_small;
-pub(crate) use wide_small::Work;
+pub(crate) use wide_small::{total as work_bytes, Work};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -981,7 +981,7 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    let work = Work::bytes(snaps.len(), wide_small::total(snaps.iter().map(|s| s.2)));
     wide(work, copy_jobs(snaps));
 }
 
@@ -1122,7 +1122,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
-    let work = Work::bytes(scans.len(), scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
+    let work = Work::bytes(scans.len(), wide_small::total(scans.iter().map(|s| s.4.saturating_sub(s.3))));
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;

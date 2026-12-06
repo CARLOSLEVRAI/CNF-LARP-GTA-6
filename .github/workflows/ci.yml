@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Cheap checks first: formatting and the Windows launcher scripts.
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the channel, targets and components;
+      # rustup installs them on first use.
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      # The launchers must stay pure ASCII with CRLF line endings so cmd.exe
+      # parses them reliably (see docs/launchers/README.md).
+      - name: Launcher scripts are ASCII + CRLF
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($f in Get-ChildItem docs/launchers -Filter *.bat) {
+            $b = [IO.File]::ReadAllBytes($f.FullName)
+            if ($b | Where-Object { $_ -gt 127 }) { $bad += "$($f.Name): non-ASCII byte" }
+            $lf = 0; $crlf = 0
+            for ($i = 0; $i -lt $b.Length; $i++) {
+              if ($b[$i] -eq 10) { $lf++; if ($i -gt 0 -and $b[$i-1] -eq 13) { $crlf++ } }
+            }
+            if ($lf -ne $crlf) { $bad += "$($f.Name): bare LF line ending" }
+          }
+          if ($bad) { $bad | ForEach-Object { Write-Error $_ }; exit 1 }
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (locked)
+        run: cargo check --workspace --all-targets --locked
+
+  # Advisory until the tree is known to be clippy-clean on CI; flip
+  # continue-on-error to false (and add -D warnings) once it is.
+  clippy:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked

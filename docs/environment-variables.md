@@ -79,6 +79,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `1` (any non-empty value except `0`) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+| `LARP_PERF_STYLE` | `classic`, `darner` | `classic` | Visual style of the `F9` performance panel (`darner` uses the Darner-ported translucent dark-plum layout with FPS/VRAM graphs; also adjustable live in `F10`). |
+| `LARP_PERF_POSITION` | `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, `bottom-right` | `top-left` | Screen anchor position for the `F9` performance panel (also adjustable live in `F10`). |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

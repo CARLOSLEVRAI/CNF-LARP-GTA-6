@@ -76,6 +76,14 @@ pub(super) struct Snapshot {
     pub(super) session_s: u64,
 }
 
+impl Snapshot {
+    /// The milliseconds of a frame the card was busy (the share of its clock, as the medium panel's
+    /// "busy" figure), not the time the submitting thread waited for it.
+    pub(super) fn gpu_busy_ms(&self) -> f64 {
+        self.frame_ms * f64::from(self.gpu_pct.min(100)) / 100.0
+    }
+}
+
 pub(super) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
@@ -750,7 +758,7 @@ pub(super) fn paint_overlay(
                         &e.build,
                     );
                 }
-                let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
+                let lat = s.submit_ms + s.gpu_busy_ms() + s.frame_ms / 2.0;
                 let items: [(&str, String, [u8; 3]); 8] = [
                     (
                         tr("panel.scene"),
@@ -984,11 +992,11 @@ pub(super) fn paint_overlay(
                     Align::Left,
                     tr("panel.response"),
                 );
-                let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
+                let lat = s.submit_ms + s.gpu_busy_ms() + s.frame_ms / 2.0;
                 for (at, label, value) in [
                     (57.0, tr("panel.est_latency"), format!("{lat:.0} ms")),
                     (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.submit_ms)),
-                    (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_ms)),
+                    (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_busy_ms())),
                 ] {
                     tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);

@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -14352,6 +14354,7 @@ fn display_state(message: u32, wparam: usize, foreground: bool, not_minimized: b
     match message {
         WM_ACTIVATE => Some((wparam & 0xFFFF) != WA_INACTIVE as usize && not_minimized),
         WM_SIZE => Some(wparam != SIZE_MINIMIZED as usize && foreground),
+        WM_SHOWWINDOW => Some(wparam != 0 && foreground),
         WM_NCDESTROY => Some(false),
         _ => None,
     }
@@ -14360,7 +14363,9 @@ fn display_state(message: u32, wparam: usize, foreground: bool, not_minimized: b
 #[cfg(test)]
 mod display_power_tests {
     use super::display_state;
-    use windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_NCDESTROY, WM_SIZE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ACTIVATE, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
+    };
 
     #[test]
     fn display_request_follows_activation_minimize_restore_and_destroy() {
@@ -14370,6 +14375,9 @@ mod display_power_tests {
         assert_eq!(display_state(WM_SIZE, 1, false, false), Some(false));
         assert_eq!(display_state(WM_SIZE, 0, true, false), Some(true));
         assert_eq!(display_state(WM_SIZE, 0, false, false), Some(false));
+        assert_eq!(display_state(WM_SHOWWINDOW, 1, true, false), Some(true));
+        assert_eq!(display_state(WM_SHOWWINDOW, 0, true, false), Some(false));
+        assert_eq!(display_state(WM_SHOWWINDOW, 1, false, false), Some(false));
         assert_eq!(display_state(WM_NCDESTROY, 0, false, false), Some(false));
         assert_eq!(display_state(0x000F, 0, false, false), None);
     }
@@ -14405,7 +14413,7 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let foreground = message == WM_SIZE && window_is_foreground(hwnd);
+    let foreground = matches!(message, WM_SIZE | WM_SHOWWINDOW) && window_is_foreground(hwnd);
     let not_minimized = message == WM_ACTIVATE && unsafe { !IsIconic(hwnd).as_bool() };
     if let Some(required) = display_state(message, wparam.0, foreground, not_minimized) {
         set_display_required(required);

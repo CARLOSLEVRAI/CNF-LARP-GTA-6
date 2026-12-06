@@ -1265,7 +1265,8 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     if on_map {
-        if CAPTURED.load(Ordering::Relaxed) {
+        let pad_active = super::pad_last_active();
+        if CAPTURED.load(Ordering::Relaxed) && !pad_active {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
@@ -1281,7 +1282,59 @@ pub fn handle_window_message(
                 | wm::WM_XBUTTONDOWN
                 | wm::WM_MOUSEWHEEL
         ) {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            if !CAPTURED.load(Ordering::Relaxed) {
+                if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+                    super::note_kbm_activity();
+                }
+            } else if matches!(
+                message,
+                wm::WM_LBUTTONDOWN
+                    | wm::WM_RBUTTONDOWN
+                    | wm::WM_MBUTTONDOWN
+                    | wm::WM_XBUTTONDOWN
+                    | wm::WM_MOUSEWHEEL
+            ) {
+                // Gamepad user deliberately clicked or scrolled on the open map:
+                // hand control smoothly to mouse-on-map. Reveal the cursor first on
+                // blind LMB/RMB/MMB clicks (avoiding placing a waypoint at an unseen
+                // position); forward wheel and side buttons immediately.
+                super::note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                if matches!(message, wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL) {
+                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                }
+            }
+            return false;
+        }
+        if message == wm::WM_INPUT && CAPTURED.load(Ordering::Relaxed) && pad_active {
+            // While a gamepad is driving the open map, stay captured unless the user
+            // deliberately moves the mouse (>= 4 raw counts), avoiding popping the OS
+            // cursor on stray 1-count desk vibrations (Issue #222).
+            let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            let got = unsafe {
+                GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    raw.as_mut_ptr().cast(),
+                    &mut size,
+                    size_of::<RAWINPUTHEADER>() as u32,
+                )
+            };
+            if got != u32::MAX {
+                let raw = unsafe { raw.assume_init() };
+                if raw.header.dwType == RIM_TYPEMOUSE as u32 {
+                    let m = unsafe { raw.data.mouse };
+                    if (m.usFlags & 1) == 0
+                        && m.lLastX.unsigned_abs().saturating_add(m.lLastY.unsigned_abs()) >= 4
+                    {
+                        super::note_kbm_activity();
+                        set_capture(hwnd, false);
+                        MAP_RELEASED.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             return false;
         }
     } else if MAP_RELEASED.load(Ordering::Relaxed)
@@ -1289,7 +1342,9 @@ pub fn handle_window_message(
         && !crate::settings::is_open()
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
-        set_capture(hwnd, true);
+        if !super::pad_last_active() {
+            set_capture(hwnd, true);
+        }
     }
 
     match message {
@@ -1311,6 +1366,7 @@ pub fn handle_window_message(
             if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
+            super::note_kbm_activity();
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
                 set_capture(hwnd, true);
                 return true;
@@ -1323,6 +1379,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                super::note_kbm_activity();
+            }
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             false
         }
@@ -1334,6 +1393,9 @@ pub fn handle_window_message(
             if REBIND_CAPTURING.load(Ordering::Relaxed) {
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
                 return true;
+            }
+            if CAPTURED.load(Ordering::Relaxed) {
+                super::note_kbm_activity();
             }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             false
@@ -1353,6 +1415,9 @@ pub fn handle_window_message(
                     return true;
                 }
             }
+            if CAPTURED.load(Ordering::Relaxed) {
+                super::note_kbm_activity();
+            }
             if hi == 1 {
                 MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
             } else if hi == 2 {
@@ -1371,6 +1436,7 @@ pub fn handle_window_message(
         }
         wm::WM_MOUSEWHEEL => {
             if CAPTURED.load(Ordering::Relaxed) {
+                super::note_kbm_activity();
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
@@ -1398,6 +1464,9 @@ pub fn handle_window_message(
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     let next = !CAPTURED.load(Ordering::Relaxed);
+                    if !next {
+                        MAP_RELEASED.store(false, Ordering::Relaxed);
+                    }
                     set_capture(hwnd, next);
                     return true;
                 } else if wparam == 0x77 /* VK_F8 */
@@ -1441,6 +1510,9 @@ pub fn handle_window_message(
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
+                        if m.lLastX.unsigned_abs().saturating_add(m.lLastY.unsigned_abs()) >= 4 {
+                            super::note_kbm_activity();
+                        }
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {

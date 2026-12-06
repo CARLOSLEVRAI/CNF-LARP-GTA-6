@@ -811,7 +811,8 @@ pub(super) fn paint_overlay(
                     (
                         "Reflex",
                         match e.reflex {
-                            Some(true) => format!("{lat:.0} ms"),
+                            Some(true) if s.gpu_known => format!("{lat:.0} ms"),
+                            Some(true) => "On".to_owned(),
                             Some(false) => tr("panel.off").to_owned(),
                             None => "--".to_owned(),
                         },
@@ -868,7 +869,11 @@ pub(super) fn paint_overlay(
                 c.face = super::canvas::Face::Plain;
                 let rows = if gpu {
                     [
-                        (tr("panel.usage"), format!("{}%", s.gpu_pct), O_WHITE),
+                        (
+                            tr("panel.usage"),
+                            if s.gpu_known { format!("{}%", s.gpu_pct) } else { "--".to_owned() },
+                            O_WHITE,
+                        ),
                         (
                             tr("panel.temp"),
                             h.temperature
@@ -1013,9 +1018,17 @@ pub(super) fn paint_overlay(
                 );
                 let lat = s.latency_ms();
                 for (at, label, value) in [
-                    (57.0, tr("panel.est_latency"), format!("{lat:.0} ms")),
+                    (
+                        57.0,
+                        tr("panel.est_latency"),
+                        if s.gpu_known { format!("{lat:.0} ms") } else { "--".to_owned() },
+                    ),
                     (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.cpu_busy_ms())),
-                    (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_busy_ms())),
+                    (
+                        111.0,
+                        tr("panel.gpu_time"),
+                        if s.gpu_known { format!("{:.1} ms", s.gpu_busy_ms()) } else { "--".to_owned() },
+                    ),
                 ] {
                     tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);
@@ -1023,7 +1036,7 @@ pub(super) fn paint_overlay(
                 // What the figures show, not a guess from the card's use alone: the card when it
                 // is busy, the CPU when preparing a frame takes about all of it, and neither (a
                 // cap, the sync, a wait) otherwise.
-                let limiter = if s.gpu_pct >= 90 {
+                let limiter = if s.gpu_known && s.gpu_pct >= 90 {
                     "GPU"
                 } else if s.submit_ms >= 0.85 * s.frame_ms && s.frame_ms > 0.0 {
                     "CPU"

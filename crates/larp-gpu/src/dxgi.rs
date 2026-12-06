@@ -224,13 +224,15 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// lists a 1080p mode).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
+static DISPLAY_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Select the display mode before the title enumerates outputs.
+pub fn set_display_size(size: (u32, u32)) {
+    let _ = DISPLAY_SIZE.set(size);
+}
+
 fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
-        size
-    })
+    DISPLAY_SIZE.get().copied().unwrap_or((3840, 2160))
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks

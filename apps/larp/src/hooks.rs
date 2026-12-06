@@ -61,6 +61,18 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if blake3_hex != RETAIL_BUILD {
         return;
     }
+    if (w, h) == (5120, 2160) {
+        // The device configuration selects from five fixed 60 Hz modes.
+        // Keep the highest entry in order and preserve its height and refresh.
+        const LAST_MODE: usize = 0x0615_C100;
+        // SAFETY: retail image hash checked above; patch verifies the original width.
+        if let Err(e) = unsafe {
+            larp_loader::patch(base + LAST_MODE, &3840u32.to_le_bytes(), &w.to_le_bytes())
+        } {
+            tracing::warn!("ultrawide display mode could not be registered: {e}");
+            return;
+        }
+    }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         return;

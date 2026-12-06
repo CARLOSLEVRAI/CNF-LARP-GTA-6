@@ -587,7 +587,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -604,6 +604,15 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
     buttons.push((b'4', RIGHT));
+    // `melee` adds its keys to X beside jump's: the example file and F10's
+    // file both set `jump`, which would otherwise hide a `melee` line.
+    if let Some(raw) = custom.get("melee") {
+        buttons.extend(
+            raw.split(',')
+                .filter_map(|part| parse_vk(part.trim()))
+                .map(|vk| (vk, X)),
+        );
+    }
 
     let single_key = |names: &[&str], default: u8| -> u8 {
         for &name in names {
@@ -1621,8 +1630,17 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on(cfg.move_down));
         *right_trigger = (*right_trigger).max(on(cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        // A trigger bound to a mouse button (`rt = Mouse4`) is read from `mb`:
+        // the host's key poll has no mouse buttons.
+        let trigger = |vk: u8| -> f32 {
+            if bound_vk_held(keys, mb, vk) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        *left_trigger = trigger(cfg.left_trigger_vk).max(on(cfg.move_down));
+        *right_trigger = trigger(cfg.right_trigger_vk).max(on(cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -1942,6 +1960,60 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn melee_binds_alongside_jump_as_in_the_example_and_f10_files() {
+        // docs/controls.example.ini and F10's own file both have `jump = SPACE`;
+        // uncommenting `melee = Mouse4` there must still bind Mouse4 to X.
+        let map = parse_ini_text("jump = SPACE\nmelee = Mouse4\n");
+        let b = build_bindings(&map);
+        assert_eq!(
+            eval_buttons(&b, &[], MB_X1, false, false, false),
+            X,
+            "Mouse4 presses X, not LB"
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x20)], 0, false, false, false),
+            X,
+            "Space still jumps"
+        );
+        // An unbound jump leaves melee's own key working.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, false, false, false), 0);
+    }
+
+    #[test]
+    fn keyboard_driving_reads_triggers_bound_to_mouse_buttons() {
+        // `rt = Mouse4` / `lt = Mouse5`: the host's key poll has no mouse
+        // buttons, so the driving triggers must read them from `mb`.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\nlt = Mouse5\n"));
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &b,
+            &[],
+            MB_X1,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((lt, rt), (0.0, 1.0), "Mouse4 is gas");
+        apply_driving_overrides(
+            &b,
+            &[],
+            MB_X2,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((lt, rt), (1.0, 0.0), "Mouse5 is brake");
     }
 
     #[test]

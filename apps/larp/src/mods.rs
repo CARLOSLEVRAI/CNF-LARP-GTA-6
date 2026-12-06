@@ -207,6 +207,7 @@ pub fn load_mfg() {
                 "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
             );
             eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+            warn_ampere_external_unlocker_dlss();
         }
         return;
     };
@@ -215,12 +216,28 @@ pub fn load_mfg() {
             larp_hle::mfg::set_external_loaded(true);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
     }
+}
+
+/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
+/// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
+/// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
+fn warn_ampere_external_unlocker_dlss() {
+    if !matches!(larp_hle::mfg::arch(), larp_hle::mfg::Arch::AmpereTuring) {
+        return;
+    }
+    tracing::warn!(
+        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS \
+         upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
+         SuperSampling without that error, unset LARP_MFG_UNLOCKER or remove the unlocker DLL \
+         (see #818 / #1080)."
+    );
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.

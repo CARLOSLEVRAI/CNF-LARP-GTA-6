@@ -109,9 +109,11 @@ static SLOT: [Slot; SLOTS] = [const {
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
-/// thread not started, or `LARP_STALL_S=0`).
+/// thread not started), returning `0` when `LARP_STALL_S=0` so disabled
+/// stall watching never reads `Instant::now()` on every lock.
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
+        0 if after_s() == 0 => 0,
         0 => now_ms(),
         at => at,
     }

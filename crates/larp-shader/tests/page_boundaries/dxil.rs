@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
-use super::dispatch::{Operation, boundary_shader};
+use super::page_boundary_input::{Operation, boundary_shader};
 use larp_shader::emit::translate;
 
 fn disassemble(bytes: &[u8]) -> String {
@@ -154,7 +154,7 @@ fn assert_same_page_path(dump: &str, check_load: bool) {
 }
 
 #[test]
-#[ignore = "requires dxc.exe on PATH to disassemble emitted DXIL"]
+#[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
 fn same_page_x4_dxil() {
     for op in [
         Operation::GlobalLoad,

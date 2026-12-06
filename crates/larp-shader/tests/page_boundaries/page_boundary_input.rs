@@ -84,3 +84,73 @@ pub(crate) fn boundary_container(
     );
     container
 }
+
+pub(crate) const STORE_BASE: u32 = 0xC000_0100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    GlobalLoad,
+    GlobalStore,
+    ScalarLoad,
+}
+
+/// Encode only the guest instructions needed by the fixture. The console
+/// root constants are s[0:1] (address under test) and s[2:3] (load result).
+pub(crate) fn boundary_shader(op: Operation, width: u8, active: bool) -> Vec<u8> {
+    const NULL: u32 = 125;
+    const EXEC_LO: u32 = 126;
+    let mut code = Vec::new();
+    let v_mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
+    let s_mov = |dst: u32, src: u32| 0xBE80_0300 | dst << 16 | src;
+    let global = |opcode: u32, addr: u32, data: u32, dst: u32, offset: u32| {
+        [
+            0xDC00_8000 | opcode << 18 | offset,
+            dst << 24 | NULL << 16 | data << 8 | addr,
+        ]
+    };
+    let vector_width = || match width {
+        2 => 1,
+        3 => 3,
+        4 => 2,
+        _ => unreachable!(),
+    };
+    if op != Operation::ScalarLoad {
+        code.extend([v_mov(0, 0), v_mov(1, 1)]);
+    }
+    if op == Operation::GlobalStore || !active {
+        for k in 0..u32::from(width) {
+            code.extend([v_mov(4 + k, 255), STORE_BASE + k]);
+        }
+    }
+    if !active {
+        // Save EXEC and keep lanes whose dynamically supplied address low
+        // word is zero. The test deliberately passes a nonzero low word.
+        code.push(s_mov(4, EXEC_LO));
+        code.push(0x7C00_0000 | 0xD2 << 17 | 128); // v_cmpx_eq_u32 0, v0
+    }
+    match op {
+        Operation::GlobalLoad => code.extend(global(0x0C + vector_width(), 0, 0, 4, 0)),
+        Operation::GlobalStore => code.extend(global(0x1C + vector_width(), 0, 4, 0, 0)),
+        Operation::ScalarLoad => {
+            assert!(active && matches!(width, 2 | 4 | 8 | 16));
+            // s_load_dwordxN s[8:...], s[0:1], 0
+            code.extend([0xF400_0000 | width.ilog2() << 18 | 8 << 6, NULL << 25]);
+        }
+    }
+    if !active {
+        code.push(s_mov(EXEC_LO, 4));
+    }
+    if op != Operation::GlobalStore {
+        code.extend([0xBF8C_0000, v_mov(2, 2), v_mov(3, 3)]); // s_waitcnt 0
+        for k in 0..u32::from(width) {
+            if op == Operation::ScalarLoad {
+                code.push(v_mov(4 + k, 8 + k));
+            }
+            // Individual stores keep the observation independent of the
+            // vector lowering under test.
+            code.extend(global(0x1C, 2, 4 + k, 0, 4 * k));
+        }
+    }
+    code.push(0xBF81_0000); // s_endpgm
+    boundary_container(&code, 4 + u16::from(width), 4 << 1, [1, 1, 1])
+}

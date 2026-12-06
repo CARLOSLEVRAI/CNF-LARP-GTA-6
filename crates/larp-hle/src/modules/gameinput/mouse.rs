@@ -4,7 +4,7 @@
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
-//! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
+//! - PC-style keybindings + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
@@ -75,7 +75,7 @@ pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
     #[default]
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly (GTA V PC feel).
+    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,

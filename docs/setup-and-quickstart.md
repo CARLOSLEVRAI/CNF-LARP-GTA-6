@@ -117,30 +117,9 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 ---
 
-## 5. Using `larp` Inside AmericasLauncher (Optional)
+## 5. Building and launching from source
 
-Larp does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
-
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "larp",
-     "name": "Larp (Enhanced)",
-     "gitUrl": "https://github.com/gamingwithhomie/larp.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p larp"
-     ],
-     "exe": "target\\release\\larp.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Community Enhanced Larp fork.",
-     "recommended": {}
-   }
-   ```
-4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+See [Agent workflows](agent-workflows.md) for locked builds, smoke checks, and
+a launcher that keeps runtime state outside the checkout. For a build launched
+from outside a release package, point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`,
+and `LARP_FSR_PATH` at the applicable directories in your runtime package.

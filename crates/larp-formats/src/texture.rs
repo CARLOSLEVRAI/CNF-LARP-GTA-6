@@ -162,6 +162,8 @@ pub struct Layout {
     pub desc: Desc,
     /// Block dimensions in elements (linear: the pitch alignment, 1, 1).
     pub block: [u32; 3],
+    /// `log2(block[i])` cached for shift/mask coordinate math.
+    block_log2: [u8; 3],
     /// 3D blocks span `block[2]` depth slices (GFX10 3D `S` and `D` modes).
     pub thick: bool,
     /// Array slices, depth slabs of `block[2]` slices (thick), or depth
@@ -315,6 +317,7 @@ impl Layout {
         Layout {
             desc: d,
             block: [align, 1, 1],
+            block_log2: [align.trailing_zeros() as u8, 0, 0],
             thick: false,
             slices: d.depth,
             slice_size: offset,
@@ -497,6 +500,11 @@ impl Layout {
         Layout {
             desc: d,
             block,
+            block_log2: [
+                block[0].trailing_zeros() as u8,
+                block[1].trailing_zeros() as u8,
+                block[2].trailing_zeros() as u8,
+            ],
             thick,
             slices,
             slice_size,
@@ -523,7 +531,8 @@ impl Layout {
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
-            (z / self.block[2], z % self.block[2])
+            let bz = self.block_log2[2];
+            (z >> bz, z & ((1 << bz) - 1))
         } else {
             (z, 0)
         }
@@ -558,21 +567,21 @@ impl Layout {
     /// The part of an address that depends on the row (and depth in a
     /// thick block).
     fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
-        let [bw, bh, _] = self.block;
+        let [bw_l2, bh_l2, _] = self.block_log2;
         let log2 = self.alignment.trailing_zeros();
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
-        let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
-        (blocks << log2) + u64::from(self.pattern[1][(y % bh) as usize] | self.pattern[2][z as usize])
+        let blocks = u64::from(y >> bh_l2) * u64::from(m.pitch >> bw_l2);
+        (blocks << log2) + u64::from(self.pattern[1][(y & ((1 << bh_l2) - 1)) as usize] | self.pattern[2][z as usize])
     }
 
     /// The part of an address that depends on the column.
     fn column(&self, m: &Mip, x: u32) -> u64 {
-        let bw = self.block[0];
+        let bw_l2 = self.block_log2[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x / bw) << self.alignment.trailing_zeros())
-            + u64::from(self.pattern[0][(x % bw) as usize])
+        (u64::from(x >> bw_l2) << self.alignment.trailing_zeros())
+            + u64::from(self.pattern[0][(x & ((1 << bw_l2) - 1)) as usize])
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -735,6 +744,12 @@ impl Layout {
                         }
                         Some(32) if tiled_row.is_multiple_of(32) => {
                             copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
+                        Some(64) if tiled_row.is_multiple_of(64) => {
+                            copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
+                        Some(128) if tiled_row.is_multiple_of(128) => {
+                            copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
                         _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                     }
@@ -911,5 +926,46 @@ impl Texture {
             size,
             alignment,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_log2_matches_block_and_tile_detile_round_trips() {
+        for (dim, swizzle, bpe, width, height, depth) in [
+            (Dimension::Tex2d, Swizzle::LINEAR, 4, 37, 19, 1),
+            (Dimension::Tex2d, Swizzle::SW_64KB_S, 4, 128, 64, 1),
+            (Dimension::Tex2d, Swizzle::SW_64KB_D, 16, 64, 32, 1),
+            (Dimension::Tex3d, Swizzle::SW_64KB_S, 4, 32, 16, 12),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: dim,
+                width,
+                height,
+                depth,
+                mips: 2,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            for i in 0..3 {
+                assert_eq!(1u32 << layout.block_log2[i], layout.block[i]);
+            }
+            let row_pitch = width as usize * bpe as usize;
+            let depth_pitch = row_pitch * height as usize;
+            let linear: Vec<u8> = (0..(depth_pitch * depth as usize))
+                .map(|i| ((i * 31 + 7) & 0xff) as u8)
+                .collect();
+            let mut tiled = vec![0u8; layout.size as usize];
+            layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+            let mut round = vec![0u8; linear.len()];
+            layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
+            assert_eq!(round, linear);
+        }
     }
 }

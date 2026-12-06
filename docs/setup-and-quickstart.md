@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Do not run `larp.exe` in an empty folder!**
 > Downloading *only* `larp.exe` from GitHub Releases without the base Larp folder structure will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Always extract the base Larp package first, then copy the enhanced `larp.exe` into `Larp\bin\larp.exe` (overwriting the existing file).
+> For a first install, extract the **FULL** zip for your platform. It already includes `bin\larp.exe` and its runtime files. Use the **UPDATE** zip only with an existing installation. See the [release file guide](releases.md#files-in-each-release).
 
 Expected `Larp\` folder layout:
 ```text
@@ -28,7 +28,7 @@ Larp\
 ├── mods\                 (optional — drop .dll / .asi trainers here)
 ├── mfg\                  (optional — drop MFGUnlocker winmm.dll here; it also needs bin\streamline\)
 └── bin\
-    ├── larp.exe          <-- replace this with the Enhanced release binary
+    ├── larp.exe
     ├── launch.ps1
     ├── SDL3.dll
     ├── dlss\

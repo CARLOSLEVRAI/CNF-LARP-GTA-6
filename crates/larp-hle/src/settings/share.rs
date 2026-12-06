@@ -26,6 +26,9 @@ use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Pro
 use super::extra::{self, STARTS, Store};
 use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 
+/// The columns a note has in the classic panel's one line.
+const NOTE_COLUMNS: usize = 74;
+
 /// The file the export writes, beside `settings.ini`.
 pub(super) const FILE_NAME: &str = "larp-settings-export.ini";
 /// The format's name and version, in `[larp-settings]`.
@@ -221,10 +224,20 @@ fn not_a_value(plan: &mut Plan, name: &str, value: &str) {
     plan.skipped.push((name.to_owned(), format!("`{value}` is not a value it takes")));
 }
 
+/// The lines with a key that comes again later left out: of a key written
+/// twice (a hand-edited file) the last line counts, whatever the section's
+/// kind, so a value is applied and counted once.
+fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<&Line> = lines.iter().rev().filter(|l| seen.insert((l.section.as_str(), l.key.as_str()))).collect();
+    kept.reverse();
+    kept
+}
+
 /// Checks every line of an import file against what the menu has.
 pub(super) fn plan(lines: &[Line]) -> Plan {
     let mut plan = Plan::default();
-    for l in lines {
+    for l in last_line_wins(lines) {
         if l.section == HEADER {
             continue;
         }
@@ -336,6 +349,21 @@ impl Outcome {
     }
 }
 
+/// Whether a start option's change waits for the next start: not the display
+/// mode (set at once, as Alt+Enter does) and not the panels' (read at their
+/// next painting).
+fn start_needs_restart(key: &str) -> bool {
+    key != "display_mode" && !key.starts_with("panel_")
+}
+
+/// Whether the Controls values to import wait for the next start: keyboard
+/// driving is read once at the title's start (`running`: what the title runs
+/// with), and the vehicle camera's auto-center only without its hook.
+fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
+        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+}
+
 /// Puts a checked plan into the menu: every value through the menu's own
 /// way of changing it (so it is saved where the menu saves it).
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
@@ -383,7 +411,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         if extra::current(s, i) != v {
             extra::set(s, i, v);
-            restart |= key != "display_mode";
+            restart |= start_needs_restart(key);
         }
         applied += 1;
     }
@@ -393,10 +421,18 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by LARP_CONTROLS=pad".to_owned()));
     }
     let controls_count = controls.count();
+    // Read before the import changes them: what runs now against what is asked.
+    let controls_restart = controls_need_restart(
+        &controls,
+        crate::vehicle::keyboard_driving(),
+        mouse::vehicle_auto_center_mode(),
+        crate::vehicle::auto_center_hook_active(),
+    );
     if controls_count > 0 {
         match mouse::import_controls(&controls) {
             Ok(path) => {
                 applied += controls_count;
+                restart |= controls_restart;
                 println!("settings       import: controls saved to {}", path.display());
             }
             Err(e) => plan.skipped.push((format!("{CONTROLS_SECTION}.*"), format!("controls.ini not saved ({e})"))),
@@ -441,6 +477,37 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
     }
 }
 
+/// `path` as an absolute path Explorer and the Shell take: made absolute
+/// against the working folder (an empty one is the working folder itself),
+/// slashes and `..` as the OS normalises them, and without the `\\?\` prefix.
+pub(super) fn absolute_clean(path: &Path) -> PathBuf {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(strip_verbatim(&abs.to_string_lossy()))
+}
+
+/// `text` without a verbatim prefix: `\\?\C:\x` is `C:\x`, `\\?\UNC\h\s` is `\\h\s`.
+fn strip_verbatim(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// `text` in at most `width` columns, its end kept (`...` before it).
+fn shorten_tail(text: &str, width: usize) -> String {
+    let n = text.chars().count();
+    if n <= width {
+        return text.to_owned();
+    }
+    let keep = width.saturating_sub(3);
+    let tail: String = text.chars().skip(n - keep).collect();
+    format!("...{tail}")
+}
+
 /// Where the export is written: beside `settings.ini`.
 pub(super) fn export_path(s: &State) -> PathBuf {
     s.path.with_file_name(FILE_NAME)
@@ -452,9 +519,12 @@ pub(super) fn export(s: &State) -> String {
     let path = export_path(s);
     match save(&path, &render(&entries)) {
         Ok(()) => {
-            println!("settings       export: {} values written to {}", entries.len(), path.display());
-            show_in_explorer(&path);
-            larp_core::i18n::format("share.exported", &[&entries.len(), &path.display()])
+            let full = absolute_clean(&path);
+            println!("settings       export: {} values written to {}", entries.len(), full.display());
+            show_in_explorer(&full);
+            // One line of the classic panel (74 columns): the path's end if it does not fit.
+            let room = NOTE_COLUMNS.saturating_sub(larp_core::i18n::display_width(&larp_core::i18n::format("share.exported", &[&entries.len(), &""])));
+            larp_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
         Err(e) => {
             println!("settings       export: {} not written ({e})", path.display());
@@ -574,7 +644,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, IShellItem,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, IShellItem,
         SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
     use windows::core::{HRESULT, PCWSTR, w};
@@ -590,7 +660,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
         let result = (|| -> windows::core::Result<Option<PathBuf>> {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
-            dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST)?;
+            dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
             dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
             let types = [
                 COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
@@ -637,7 +707,9 @@ pub(super) fn finish_pick(s: &mut State, result: Result<Option<PathBuf>, String>
 
 /// Starts the import's dialog; the note says what to do or why not.
 pub(super) fn start_import(s: &State) -> String {
-    let start = s.path.parent().map(Path::to_path_buf);
+    // The dialog's start folder must be absolute (`SHCreateItemFromParsingName`);
+    // a bare `settings.ini` has the working folder.
+    let start = Some(absolute_clean(s.path.parent().unwrap_or(Path::new(""))));
     if start_picker(start) {
         larp_core::i18n::text("share.choose").to_owned()
     } else {
@@ -810,5 +882,86 @@ mod tests {
         assert_eq!(s.opts[gamma].wanted, Some(0));
         assert!(saved.contains(&format!("gamma = {choice}")), "{saved}");
         assert_eq!(menu_file, "see = 50\n");
+    }
+
+    #[test]
+    fn a_key_written_twice_counts_once_and_the_last_line_wins() {
+        let def = &SETTINGS[0];
+        let first = def.choices[0].text;
+        let adv = STARTS.iter().position(|d| d.key == "advisor").expect("advisor start option");
+        let (v0, v1) = (STARTS[adv].values[0].0, STARTS[adv].values[1].0);
+        let text = format!(
+            "[larp-settings]\nversion = 1\n[settings]\n{k} = default\n{k} = {first}\n\
+             [menu]\nsee = 10\nsee = 40\nadvisor = {v0}\nadvisor = {v1}\n\
+             [controls]\nsensitivity = 1\nsensitivity = 2\nmove_up = Up\nmove_up = Down\n",
+            k = def.key
+        );
+        let planned = plan(&parse(&text).unwrap());
+        assert!(planned.skipped.is_empty() && planned.ignored.is_empty(), "{:?}", planned.skipped);
+        assert_eq!(planned.settings.len(), 1);
+        assert_eq!(planned.settings[0].1, Some(0), "the second line's choice");
+        assert_eq!(planned.menu, [MenuSet::See(40)]);
+        assert_eq!(planned.starts.len(), 1);
+        assert_eq!(STARTS[planned.starts[0].0].values[planned.starts[0].1].0, v1);
+        assert_eq!(planned.controls.sensitivity, Some(2.0));
+        assert_eq!(planned.controls.binds, [("move_up", "Down".to_owned())]);
+        assert_eq!(planned.count(), 1 + 1 + 1 + 2);
+        // A later bad line is the one that counts: the earlier good value is not applied.
+        let text = "[larp-settings]\nversion = 1\n[menu]\nsee = 40\nsee = banana\n";
+        let later = plan(&parse(text).unwrap());
+        assert!(later.menu.is_empty());
+        assert_eq!(later.skipped.len(), 1);
+    }
+
+    #[test]
+    fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
+        assert!(!start_needs_restart("display_mode"));
+        assert!(!start_needs_restart("panel_shown"));
+        assert!(!start_needs_restart("panel_anything"));
+        assert!(start_needs_restart("advisor"));
+    }
+
+    #[test]
+    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
+        let none = ControlsImport::default();
+        let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
+        let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
+        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
+        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        // The auto-center is live with its hook, a restart without it.
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+    }
+
+    #[test]
+    fn paths_are_made_absolute_and_clean() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Games\larp\settings.ini"), r"C:\Games\larp\settings.ini");
+        assert_eq!(strip_verbatim(r"\\?\UNC\host\share\x.ini"), r"\\host\share\x.ini");
+        assert_eq!(strip_verbatim(r"D:\plain.ini"), r"D:\plain.ini");
+        // `settings.ini` has no folder: its parent is empty, which is the working folder.
+        let cwd = std::env::current_dir().unwrap();
+        let bare = Path::new("settings.ini");
+        assert_eq!(bare.parent(), Some(Path::new("")));
+        assert_eq!(absolute_clean(bare.parent().unwrap()), absolute_clean(&cwd));
+        let rel = absolute_clean(Path::new(r"sub\..\larp-settings-export.ini"));
+        assert!(rel.is_absolute(), "{rel:?}");
+        assert_eq!(rel, absolute_clean(&cwd).join("larp-settings-export.ini"));
+        assert!(!rel.to_string_lossy().starts_with(r"\\?\"));
+        #[cfg(windows)]
+        {
+            let slashes = absolute_clean(Path::new("C:/Games/larp/settings.ini"));
+            assert_eq!(slashes, Path::new(r"C:\Games\larp\settings.ini"));
+        }
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end_in_the_note() {
+        assert_eq!(shorten_tail("short", 10), "short");
+        let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
+        assert_eq!(s.chars().count(), 30);
+        assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
     }
 }

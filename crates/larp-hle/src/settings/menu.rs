@@ -116,6 +116,10 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
     rebind_swallow: bool,
+    /// After the import's file dialog closed: the menu and the title get no
+    /// input until every key has been up this long (the dialog's Enter / Esc
+    /// may still be down, or its focus not yet back).
+    dialog_release: Option<Instant>,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -260,6 +264,22 @@ fn nearest_sens_idx(sens: f32) -> usize {
         .map_or(4, |(i, _)| i)
 }
 
+/// How long every key must be up after the import's file dialog closed.
+const DIALOG_RELEASE: Duration = Duration::from_millis(300);
+
+/// One poll while the menu waits for the keys to come up after the file
+/// dialog: the deadline to keep waiting for, or `None` when it is over. A key
+/// down (the dialog's Enter, Esc, a click) puts the deadline off again.
+fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    if anything {
+        Some(now + DIALOG_RELEASE)
+    } else if now >= until {
+        None
+    } else {
+        Some(until)
+    }
+}
+
 /// Legacy signature kept for callers/tests without raw key list.
 #[allow(dead_code)]
 pub fn input(held: u32, anything: bool) -> bool {
@@ -280,6 +300,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
         s.menu.held = held;
+        s.menu.dialog_release = Some(Instant::now() + DIALOG_RELEASE);
         if s.menu.open {
             show(s);
         }
@@ -287,6 +308,12 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     if share::picking() {
         s.menu.held = held;
+        return true;
+    }
+    if let Some(until) = s.menu.dialog_release {
+        s.menu.dialog_release = release_step(until, Instant::now(), anything);
+        // Whatever was down at the end counts as released: nothing fires from it.
+        s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
         return true;
     }
     // While listening for a keybind press, capture the next keyboard key.
@@ -432,6 +459,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = false;
+    s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
@@ -1291,4 +1319,22 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
+        let t0 = Instant::now();
+        let until = t0 + DIALOG_RELEASE;
+        // Enter still down: the wait starts over from now.
+        let later = t0 + DIALOG_RELEASE * 2;
+        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
+        // Nothing down but the time is not up (focus may not be back yet).
+        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+        // Up for the whole time: over.
+        assert_eq!(release_step(until, until, false), None);
+    }
 }

@@ -64,7 +64,9 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`) are enabled by default in `launch.ps1`.
+4. **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`) are enabled by default in `launch.ps1`. The game's own PS5 trigger effects are passed through to the pad: weapon click (pistol/rifle), brake and aim resistance, feedback zones, vibration and slope effects, and the game's lightbar colour (unless `LARP_DS_LIGHTBAR` is set). In vehicles the throttle (R2) gets the PS5 gas-pedal notch, and rumble uses the PS5 strength curve (when the PlayStation pad is connected at start; an Xbox pad keeps the Xbox curve).
+   - While `LARP_DS_TRIGGERS` is on and a PlayStation pad is connected, pads are read over XInput + HID instead of SDL, since SDL cannot send the trigger effects. No `LARP_SDL_PATH` workaround is needed.
+   - Diagnostics: `$env:LARP_DS_TRIGGER_LOG = '1'` writes `trigger-log` lines (the game's effect objects and the bytes sent to the pad) to `logs\play.log`.
 5. **Optional Customization** (in `Larp\bin\launch.ps1`):
    - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (hex RGB color, or `'off'` to turn off the LED bar)
    - `$env:LARP_DS_TRIGGER_RUMBLE = '1'` (mirrors game rumble motors onto adaptive triggers)

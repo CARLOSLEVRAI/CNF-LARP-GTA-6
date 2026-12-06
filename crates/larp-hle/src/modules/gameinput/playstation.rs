@@ -426,6 +426,13 @@ pub(super) fn install_hook() {
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
+    let log = std::env::var_os("LARP_PAD_EFFECTS_LOG").is_some_and(|v| v == "1");
+    // SAFETY: `base` is the mapped title image (`size` bytes) and title
+    // code is not running yet.
+    unsafe {
+        larp_loader::vehicle_notch::install(base, size, log);
+        larp_loader::ps5_rumble::install(base, size);
+    }
 }
 
 #[cfg(windows)]
@@ -437,6 +444,7 @@ unsafe extern "system" fn apply_hook(
     list: *const std::ffi::c_void,
 ) -> u8 {
     use std::sync::atomic::Ordering;
+    larp_loader::vehicle_notch::set_pad(pad as usize);
     let original = ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return 0;

@@ -32,6 +32,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `0` (`1` in `launch.ps1`) | `1` enables DualSense adaptive triggers over USB & Bluetooth (and forwards the title's trigger effects and trigger rumble); `2` is a fixed strong-feedback test on both triggers, `3` the title's PlayStation preset demo. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB` hex, or `red`, `amber`/`orange`, `magenta`/`pink`, `white` | unset (no override) | Custom DualSense LED lightbar color (e.g. `FF0080`). Unset — like any unrecognised value, including `off` — sends no override (it does not command the LED off): the light bar shows the colours the title's own effects ask for, as on the PS5 (police lights and the like), and otherwise keeps the pad's own colour. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | With `LARP_DS_TRIGGERS=1`, logs the PS5 R2 vehicle notch's decisions. (`LARP_DS_TRIGGERS=1` also splits single-strength rumble between the motors with the PS5 build's curve and gives R2 the PS5 build's throttle notch in vehicles.) |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

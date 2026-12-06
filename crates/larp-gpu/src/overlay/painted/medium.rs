@@ -547,8 +547,11 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             let (draws, dropped) = (grouped(s.draws), grouped(s.skipped));
             let (l_label, r_label) = (tr("panel.draw_calls"), tr("panel.dropped_calls"));
             let wide = |sz: f32, weight: i32, t: &str| c.measure(sz * k, weight, t) / k;
-            let need = wide(fs, 400, l_label) + 6.0 + wide(vs, 600, &draws)
-                + wide(fs, 400, r_label) + 6.0 + wide(vs, 600, &dropped) + 12.0;
+            // (Measured with at least five digits each, which the draws reach in the game against
+            // a handful in the menu: the letters' size must not change as the figures grow.)
+            let figure = |t: &str| wide(vs, 600, t).max(wide(vs, 600, "99,999"));
+            let need = wide(fs, 400, l_label) + 6.0 + figure(&draws)
+                + wide(fs, 400, r_label) + 6.0 + figure(&dropped) + 12.0;
             let room = right - pad - 12.0;
             let f = if need > room { (room / need).max(0.35) } else { 1.0 };
             let a = text(&mut c, pad, y, fs * f, 400, O_LABEL, Align::Left, l_label);

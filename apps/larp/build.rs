@@ -11,10 +11,12 @@
 //! fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
-//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
-//! (native D3D12 refuses a container without one outside developer mode);
-//! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
+//! newest of the Windows Kits, else `dxc` on the path. Replacements use `-O3`,
+//! except `191ecaed66eea3b1.compute`, which uses `-Od` to avoid pathological
+//! DXC host-memory exhaustion (Issue #249). Validation is on, which also
+//! writes the container's hash (native D3D12 refuses a container without one
+//! outside developer mode); `-Qstrip_reflect` drops the reflection part, which
+//! no runtime reads.
 //!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
@@ -60,6 +62,17 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Avoid DXC host-memory exhaustion for the shadow tile shader reported in Issue #249.
+/// The report used NVIDIA 616.56/616.64; local `-Od` compilation succeeded where
+/// the issue reports `-O1` and `-O3` exhausting system memory; its
+/// runtime GPU cost has not yet been measured.
+fn optimization(path: &Path) -> &'static str {
+    match path.file_stem().and_then(|name| name.to_str()) {
+        Some("191ecaed66eea3b1.compute") => "-Od",
+        _ => "-O3",
+    }
+}
+
 /// The newest include under `dir`, by modification time.
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -99,7 +112,10 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    command
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"])
+        .arg(optimization(from))
+        .arg("-Qstrip_reflect");
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -175,4 +191,26 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optimization;
+    use std::path::Path;
+
+    #[test]
+    fn only_the_reported_shadow_tile_shader_disables_dxc_optimization() {
+        assert_eq!(
+            optimization(Path::new("191ecaed66eea3b1.compute.hlsl")),
+            "-Od"
+        );
+        assert_eq!(
+            optimization(Path::new("191ecaed66eea3b1.pixel.hlsl")),
+            "-O3"
+        );
+        assert_eq!(
+            optimization(Path::new("07c93bfb77fecebb.compute.hlsl")),
+            "-O3"
+        );
+    }
 }

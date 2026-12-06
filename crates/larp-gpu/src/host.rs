@@ -94,6 +94,10 @@ pub(crate) struct Host {
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
+    /// Dedicated async compute queue for frame generation (`fsrfg`, `mvfg`)
+    /// so FG interpolation overlaps with title rendering on the graphics queue
+    /// instead of stalling it (`LARP_FG_ASYNC_COMPUTE`, default on).
+    fg_compute: Option<ID3D12CommandQueue>,
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -2055,6 +2059,24 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        let fg_compute: Option<ID3D12CommandQueue> = if fg_async_compute_enabled() {
+            match device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            }) {
+                Ok(q) => {
+                    tracing::info!("host device: dedicated async compute queue ready for frame generation");
+                    Some(q)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host device: async compute queue for frame generation unavailable, falling back to graphics queue");
+                    None
+                }
+            }
+        } else {
+            tracing::info!("host device: frame generation async compute disabled (LARP_FG_ASYNC_COMPUTE=0)");
+            None
+        };
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -2077,6 +2099,7 @@ fn create() -> windows::core::Result<Host> {
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
+            fg_compute,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
@@ -5698,7 +5721,14 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
+    let mut after = [0u64; 2];
+    for item in &line.line {
+        if let Late::Run(f) = item {
+            after[f.queue] = after[f.queue].max(f.fence);
+        }
+    }
     line.line.push(Late::Signal(fence, value));
+    crate::fence::note_pending_signal(fence as crate::object::This, value, after);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -9376,6 +9406,46 @@ impl Host {
         Ok(())
     }
 
+    /// Whether a dedicated async compute queue is available for frame generation.
+    pub(crate) fn has_fg_compute(&self) -> bool {
+        self.fg_compute.is_some()
+    }
+
+    /// Runs `list` (a closed `D3D12_COMMAND_LIST_TYPE_COMPUTE` list of frame
+    /// generation's) on the dedicated FG async compute queue after `wait_fence`
+    /// reaches `wait_val`, and signals `signal_fence` with `signal_val` behind it.
+    pub(crate) fn run_fg_compute(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait_fence: &ID3D12Fence,
+        wait_val: u64,
+        signal_fence: &ID3D12Fence,
+        signal_val: u64,
+    ) -> windows::core::Result<()> {
+        let Some(queue) = self.fg_compute.as_ref() else {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        };
+        // SAFETY: a closed compute command list, our dedicated compute queue, and caller fences.
+        unsafe {
+            if wait_val != 0 {
+                queue.Wait(wait_fence, wait_val)?;
+            }
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(signal_fence, signal_val)?;
+        }
+        Ok(())
+    }
+
+    /// Orders subsequent graphics queue work behind `fg_fence` reaching `fg_val`
+    /// purely on the GPU timeline (no CPU stall).
+    pub(crate) fn wait_fg_on_graphics(&self, fg_fence: &ID3D12Fence, fg_val: u64) -> windows::core::Result<()> {
+        if fg_val == 0 {
+            return Ok(());
+        }
+        // SAFETY: our graphics queue and caller's fence.
+        unsafe { self.queues[crate::queues::GRAPHICS].Wait(fg_fence, fg_val) }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -12839,12 +12909,47 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// Default swap chain backbuffer count: triple-buffered (3) so flip-queue
+/// backpressure never stalls `Present()` across pipelined frames or 2x FG.
+const BUFFERS: u32 = 3;
+/// Default backbuffer count when frame generation is requested at swap-chain
+/// creation/resize, giving extra headroom for multi-frame generation.
+const FG_BUFFERS: u32 = 4;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+fn parse_swapchain_buffers(env_val: Option<&str>, fg_active: bool) -> u32 {
+    if let Some(raw) = env_val
+        && let Ok(n) = raw.trim().parse::<u32>()
+    {
+        return n.clamp(2, 8);
+    }
+    if fg_active { FG_BUFFERS } else { BUFFERS }
+}
+
+fn parse_fg_async_compute(env_val: Option<&str>) -> bool {
+    let Some(raw) = env_val else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+fn fg_async_compute_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_fg_async_compute(std::env::var("LARP_FG_ASYNC_COMPUTE").ok().as_deref()))
+}
+
+/// The swap chain's back buffers: [`BUFFERS`] (or [`FG_BUFFERS`] when FG is
+/// active), overridden by `LARP_SWAPCHAIN_BUFFERS` (2..=8), or Streamline's
+/// count where Streamline owns the swap chain (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    let env = std::env::var("LARP_SWAPCHAIN_BUFFERS").ok();
+    let fg_active = crate::dlssfg::asked_count() > 0 || crate::dlssfg::generated_each() > 0;
+    parse_swapchain_buffers(env.as_deref(), fg_active)
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -14852,3 +14957,31 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod pack_b_host_tests {
+    use super::{parse_fg_async_compute, parse_swapchain_buffers};
+
+    #[test]
+    fn swapchain_buffers_defaults_and_clamping() {
+        assert_eq!(parse_swapchain_buffers(None, false), 3);
+        assert_eq!(parse_swapchain_buffers(None, true), 4);
+        assert_eq!(parse_swapchain_buffers(Some("2"), true), 2);
+        assert_eq!(parse_swapchain_buffers(Some("1"), false), 2);
+        assert_eq!(parse_swapchain_buffers(Some("6"), false), 6);
+        assert_eq!(parse_swapchain_buffers(Some("16"), true), 8);
+        assert_eq!(parse_swapchain_buffers(Some("bogus"), false), 3);
+        assert_eq!(parse_swapchain_buffers(Some("bogus"), true), 4);
+    }
+
+    #[test]
+    fn fg_async_compute_env_parsing() {
+        assert!(parse_fg_async_compute(None));
+        assert!(parse_fg_async_compute(Some("1")));
+        assert!(parse_fg_async_compute(Some("on")));
+        assert!(!parse_fg_async_compute(Some("0")));
+        assert!(!parse_fg_async_compute(Some("OFF")));
+        assert!(!parse_fg_async_compute(Some("false")));
+        assert!(!parse_fg_async_compute(Some("no")));
+    }
+}

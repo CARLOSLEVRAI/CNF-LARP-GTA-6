@@ -53,6 +53,7 @@ impl Driver {
                 Some(store),
                 PSO,
                 "graphics",
+                false,
                 |cached| {
                     let mut calls = self.0.borrow_mut();
                     match cached {
@@ -312,4 +313,41 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn colour_lut_reuses_its_blob_for_resident_warmup_unless_bypassed() {
+    use super::super::make::Pending;
+
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    assert!(!driver.request(&first_run, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+
+    let store = disk(&scratch.0, A);
+    let before = fs::read(entry(&store)).unwrap();
+    let pending = Pending::new(Vec::new(), None);
+    assert!(!driver.request(&store, BLOB_A, pending.needs_blob_only(true)));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+
+    let calls = std::cell::Cell::new(0);
+    let create = |cached: Option<&[u8]>| {
+        assert!(cached.is_none());
+        calls.set(calls.get() + 1);
+        Ok(())
+    };
+    let get_blob = |_: &()| panic!("an uncached PSO must not replace the existing entry");
+    let (deferred, skipped) = unless_on_disk(pending.needs_blob_only(false), || {
+        pipeline_in(Some(&store), PSO, "graphics", true, create, get_blob)
+    });
+    assert!(skipped);
+    assert_eq!(deferred.unwrap_err().code(), E_ABORT);
+    assert_eq!(calls.get(), 0);
+
+    pipeline_in(Some(&store), PSO, "graphics", true, create, get_blob).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(fs::read(entry(&store)).unwrap(), before);
 }

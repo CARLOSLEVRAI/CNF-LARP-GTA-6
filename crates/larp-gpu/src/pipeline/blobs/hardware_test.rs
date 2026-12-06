@@ -81,6 +81,7 @@ fn compute_pipeline(
         Some(store),
         name,
         "compute",
+        false,
         |cached| {
             attempts.borrow_mut().push(cached.is_some());
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

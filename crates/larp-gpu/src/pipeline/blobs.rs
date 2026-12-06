@@ -534,23 +534,33 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
+    fresh_lut: bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    let pso = pipeline_in(store(), name, kind, fresh_lut, create, cached_blob)?;
+    if fresh_lut {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| tracing::info!("pipeline blobs: NVIDIA colour LUT PSO created without a cached blob"));
+    }
+    Ok(pso)
 }
 
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
     kind: &str,
+    fresh_lut: bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && kind != "compute" && (fresh_lut || store.is_some_and(|store| store.on_disk(name))) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+        if !fresh_lut {
+            PASSED_OVER.fetch_add(1, Relaxed);
+        }
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    let store = store.filter(|_| !fresh_lut);
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {

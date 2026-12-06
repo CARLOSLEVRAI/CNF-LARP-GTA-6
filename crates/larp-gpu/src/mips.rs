@@ -1679,9 +1679,12 @@ impl Store {
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// not have gone yet count as free), and—when the card's use is already
+    /// past its target—at least enough to shed the over-target excess even
+    /// if fragmented free space inside allocated heaps exceeds it. With no
+    /// budget reported, nothing is kept. The card is queried once a frame.
+    /// The ceiling is enforced at every keep because a frame can release
+    /// tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
@@ -1702,16 +1705,23 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let need = trim_drops_needed(
+            f.used,
+            f.target(),
+            f.reserve(),
+            heaps.saturating_sub(taken),
+            going,
+        );
+        let mut dropped = 0u64;
+        while dropped < need {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            dropped = dropped.saturating_add(bytes);
         }
     }
 
@@ -1738,6 +1748,22 @@ impl Store {
     }
 }
 
+/// How many bytes of kept mip textures [`Store::trim`] should drop given the
+/// card's current usage, target, reserve, internal `texheap` free space, and
+/// already-dropping bytes (`going`).
+///
+/// While under target, internal `texheap` free space counts toward `reserve`.
+/// Once `used > target`, internal fragmented holes inside already-allocated
+/// D3D12 heaps do not reduce DXGI `CurrentUsage` until a heap empties, so the
+/// over-target excess must be shed regardless of `heap_free`.
+fn trim_drops_needed(used: u64, target: u64, reserve: u64, heap_free: u64, going: u64) -> u64 {
+    let over = used.saturating_sub(target);
+    let need_over = over.saturating_sub(going);
+    let asked = used.saturating_add(reserve).saturating_sub(target);
+    let need_reserve = asked.saturating_sub(heap_free.saturating_add(going));
+    need_over.max(need_reserve)
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
@@ -1762,7 +1788,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, parse_kept_cap, trim_drops_needed};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1783,6 +1809,26 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn over_target_evicts_even_when_fragmented_heap_free_exceeds_asked() {
+        const MB: u64 = 1 << 20;
+        // Under target with sufficient headroom: no eviction.
+        assert_eq!(trim_drops_needed(12_000 * MB, 14_000 * MB, 900 * MB, 0, 0), 0);
+        // Slightly below target needing reserve, low heap_free: drops reserve shortfall.
+        assert_eq!(trim_drops_needed(13_500 * MB, 14_000 * MB, 900 * MB, 100 * MB, 0), 300 * MB);
+        // Slightly below target with enough heap_free for reserve: no eviction.
+        assert_eq!(trim_drops_needed(13_500 * MB, 14_000 * MB, 900 * MB, 500 * MB, 0), 0);
+        // Over target by 500 MB with 1.5 GB fragmented heap_free: must still shed 500 MB.
+        assert_eq!(trim_drops_needed(14_500 * MB, 14_000 * MB, 900 * MB, 1_500 * MB, 0), 500 * MB);
+        // Already-going bytes credit against over-target eviction (no double drop).
+        assert_eq!(trim_drops_needed(14_500 * MB, 14_000 * MB, 900 * MB, 1_500 * MB, 200 * MB), 300 * MB);
+        assert_eq!(trim_drops_needed(14_500 * MB, 14_000 * MB, 900 * MB, 1_500 * MB, 500 * MB), 0);
+        // Over target with zero heap_free: drops full over + reserve shortfall.
+        assert_eq!(trim_drops_needed(14_500 * MB, 14_000 * MB, 900 * MB, 0, 100 * MB), 1_300 * MB);
+        // Extreme values never overflow.
+        assert_eq!(trim_drops_needed(u64::MAX, u64::MAX - 10, 100, u64::MAX, 0), 10);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

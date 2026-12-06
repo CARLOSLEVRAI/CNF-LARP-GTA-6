@@ -944,10 +944,10 @@ mod clamp_shader_tests {
             *mesh_src_p.add(8) = 1;
         }
 
-        // 4. Regression test for 32-bit `total_cost` wraparound: 64 active draw records
-        // each with vertex_count = 1, instance_count = 1 << 26 (cost = 1 << 26 each).
-        // Exact sum is 64 * (1 << 26) == 2^32 (wraps u32 to 0 if saturation isn't sticky!).
-        // Only the first 2 records (2 * 2^26 == BUDGET == 2^27) may pass; records 2..64 must be 0.
+        // 4. Upper-bound saturation stress test: 64 active draw records each at the
+        // max per-record draw cost (vertex_count = 1, instance_count = 1 << 26 -> cost = 2^26).
+        // Combined with the source invariant check above, verifies that only the first 2
+        // records (2 * 2^26 == BUDGET == 2^27) pass and records 2..64 are clamped to 0.
         let (wrap_src, wrap_src_p) = make_shared(4096);
         let (wrap_dst, wrap_dst_p) = make_shared(4096);
         let (wrap_budget, wrap_budget_p) = make_shared(256);
@@ -1073,13 +1073,13 @@ mod clamp_shader_tests {
             assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
             assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
 
-            // Verify Case 4 (64 * 2^26 wraparound regression: only records 0 and 1 fit).
+            // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
             for i in 0..64usize {
                 let expected = if i < 2 { (1, 1u32 << 26) } else { (0, 0) };
                 assert_eq!(
                     (*wrap_dst_p.add(i * 4), *wrap_dst_p.add(i * 4 + 1)),
                     expected,
-                    "record {i} mismatch in 64x2^26 wraparound regression"
+                    "record {i} mismatch in 64x2^26 upper-bound saturation test"
                 );
             }
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");

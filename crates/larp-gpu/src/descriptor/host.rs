@@ -3886,32 +3886,6 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
-    /// Typed buffer views of integer formats are marked in the table of
-    /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
-    #[test]
-    fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
-        // Format, dimension (buffer), first element, count, stride, counter, flags.
-        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
-        let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
-        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
-        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
-        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
-        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
-        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
-        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
-        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
-        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
-        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
-        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
-        assert_eq!(view_stride(&srv(12)), Some(8));
-        // What a shader reads of the stride.
-        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
-        assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
-        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
-    }
-
     /// The tests' numbers (xorshift): the same at every run.
     struct Numbers(u64);
 
@@ -4190,5 +4164,31 @@ mod tests {
         assert_eq!(words[0].load(Relaxed), 0, "the other word");
         // Past the words' end: nothing to set, and nothing set.
         assert!(!bit_on(&words, 128) && !bit_off(&words, 128));
+    }
+
+    /// Typed buffer views of integer formats are marked in the table of
+    /// strides; float, normalized, raw and structured ones are not, and the
+    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    #[test]
+    fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
+        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
+        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
+        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
+        assert_eq!(view_stride(&srv(12)), Some(8));
+        // What a shader reads of the stride.
+        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
+        assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
+        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
 }

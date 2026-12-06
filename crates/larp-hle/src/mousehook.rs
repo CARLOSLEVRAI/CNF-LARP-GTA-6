@@ -35,6 +35,8 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
+const EXTRA_PAUSE: usize = 0x0745_3ed0;
+const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
@@ -150,6 +152,15 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
+/// Whether the title called `look_pull` recently, independent of `right_stick_mouse_active`.
+pub fn look_recently_polled() -> bool {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) < LIVE_US
+}
+
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
@@ -157,8 +168,7 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
-    let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    look_recently_polled() && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -204,6 +214,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     let (dx, dy) = take_motion(block as usize);
@@ -319,6 +330,45 @@ pub fn is_radial_wheel_active() -> bool {
                 return false;
             }
             return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        }
+    }
+    false
+}
+
+/// Whether the title is on a pause menu, shop menu, frontend or modal screen,
+/// or before the world loads (no local player yet). Returns `false` when the
+/// direct camera hook is not installed.
+pub fn is_menu_or_paused() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; the RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            {
+                return true;
+            }
+            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
+                return false;
+            }
+        }
+        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
+            return true;
+        }
+        let modal_mgr = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        if ptr_ok(modal_mgr) && ((modal_mgr + 0x14) as *const u32).read_unaligned() != 0 {
+            return true;
         }
     }
     false

@@ -3,9 +3,11 @@
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
+//! folder (a distribution's layout), `..\shader-replace` and
+//! `..\..\shader-replace` from it (the build tree: the executable is
+//! `target\<profile>\larp.exe`, or `target\<target>\<profile>\larp.exe`
+//! with `--target`, and the build compiles the replacements into
+//! `target\shader-replace`).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -242,7 +244,8 @@ pub(super) fn missing_wide_variants() -> usize {
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// first that exists of `<executable's folder>\shader-replace`,
+/// `<executable's folder>\..\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
@@ -250,9 +253,7 @@ fn folder() -> Result<PathBuf, String> {
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
-    let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = looked_for(exe.parent().unwrap_or(Path::new(".")));
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -260,6 +261,18 @@ fn folder() -> Result<PathBuf, String> {
             looked.join(", ")
         )
     })
+}
+
+/// The folders [`folder`] tries, in order, for an executable in `at`: its
+/// own `shader-replace` (a distribution's), then `target\shader-replace`
+/// from `target\<profile>` (`cargo build`) and from
+/// `target\<target>\<profile>` (`cargo build --target`).
+fn looked_for(at: &Path) -> Vec<PathBuf> {
+    let dirs = [Some(at), at.parent(), at.parent().and_then(Path::parent)];
+    dirs.into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1015,7 +1028,8 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, looked_for, nvidia_shadow_policy};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
@@ -1038,5 +1052,19 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn looks_in_target_shader_replace_from_a_plain_cargo_build() {
+        let looked = looked_for(Path::new(r"C:\repo\target\release"));
+        let want = [
+            r"C:\repo\target\release\shader-replace",
+            r"C:\repo\target\shader-replace",
+            r"C:\repo\shader-replace",
+        ];
+        assert_eq!(looked, want.map(PathBuf::from));
+        // `cargo build --target x86_64-pc-windows-msvc`: two levels up.
+        let with_target = looked_for(Path::new(r"C:\repo\target\x86_64-pc-windows-msvc\release"));
+        assert!(with_target.contains(&PathBuf::from(r"C:\repo\target\shader-replace")));
     }
 }

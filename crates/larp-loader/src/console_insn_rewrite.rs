@@ -429,7 +429,7 @@ pub(crate) unsafe fn patch_image(base: usize, info: &ImageInfo) -> PatchReport {
                     let stub_va = if let Some(&addr) = shared_addrs.get(&key) {
                         addr
                     } else {
-                        let stub = emit_insertq_imm(*dst, *src, *field_len, *field_index, features.avx);
+                        let stub = emit_insertq_imm(*dst, *src, *field_len, *field_index);
                         if stub_cursor + stub.len() > stub_alloc_len {
                             continue;
                         }
@@ -466,7 +466,7 @@ pub(crate) unsafe fn patch_image(base: usize, info: &ImageInfo) -> PatchReport {
                     let stub_va = if let Some(&addr) = shared_addrs.get(&key) {
                         addr
                     } else {
-                        let stub = emit_extrq_imm(*dst, *field_len, *field_index, features.avx);
+                        let stub = emit_extrq_imm(*dst, *field_len, *field_index);
                         if stub_cursor + stub.len() > stub_alloc_len {
                             continue;
                         }
@@ -1099,31 +1099,26 @@ fn emit_vec0_restore_keep_flags(buf: &mut Vec<u8>, avx: bool) {
     }
 }
 
-/// `[v]movq r64, xmm` where `r64` is `RAX(0)` or `RCX(1)` and `xmm` is `0..16`.
-fn emit_movq_r64_xmm(buf: &mut Vec<u8>, r64: u8, xmm: u8, avx: bool) {
+/// Legacy SSE `movq r64, xmm` (`66 REX.W 0F 7E /r`) where `r64` is `RAX(0)` or `RCX(1)` and
+/// `xmm` is `0..16`.
+fn emit_movq_r64_xmm(buf: &mut Vec<u8>, r64: u8, xmm: u8) {
     debug_assert!(r64 < 8 && xmm < 16);
     let modrm = 0xC0 | ((xmm & 7) << 3) | r64;
-    if avx {
-        let vex1 = if xmm < 8 { 0xE1 } else { 0x61 };
-        buf.extend_from_slice(&[0xC4, vex1, 0xF9, 0x7E, modrm]);
-    } else {
-        let rex = 0x48 | ((xmm >> 3) << 2);
-        buf.extend_from_slice(&[0x66, rex, 0x0F, 0x7E, modrm]);
-    }
+    let rex = 0x48 | ((xmm >> 3) << 2);
+    buf.extend_from_slice(&[0x66, rex, 0x0F, 0x7E, modrm]);
 }
 
-/// `[v]movq xmm, r64` where `r64` is `RAX(0)` or `RCX(1)` and `xmm` is `0..16`.
-/// Zeroes bits 127:64 (and 255:128 on AVX) of `xmm`.
-fn emit_movq_xmm_r64(buf: &mut Vec<u8>, xmm: u8, r64: u8, avx: bool) {
+/// Legacy SSE `movq xmm, r64` (`66 REX.W 0F 6E /r`) where `r64` is `RAX(0)` or `RCX(1)` and
+/// `xmm` is `0..16`.
+///
+/// Always uses the legacy SSE encoding (never VEX `vmovq`) so bits 127:64 are cleared while
+/// bits 255:128 of the destination YMM register remain untouched — matching both hardware
+/// SSE4a `insertq`/`extrq` and the VEH fallback in `console_insn::emulate`.
+fn emit_movq_xmm_r64(buf: &mut Vec<u8>, xmm: u8, r64: u8) {
     debug_assert!(r64 < 8 && xmm < 16);
     let modrm = 0xC0 | ((xmm & 7) << 3) | r64;
-    if avx {
-        let vex1 = if xmm < 8 { 0xE1 } else { 0x61 };
-        buf.extend_from_slice(&[0xC4, vex1, 0xF9, 0x6E, modrm]);
-    } else {
-        let rex = 0x48 | ((xmm >> 3) << 2);
-        buf.extend_from_slice(&[0x66, rex, 0x0F, 0x6E, modrm]);
-    }
+    let rex = 0x48 | ((xmm >> 3) << 2);
+    buf.extend_from_slice(&[0x66, rex, 0x0F, 0x6E, modrm]);
 }
 
 /// Appends `jmp return_va` (`E9 rel32`) relative to `stub_va + buf.len()`.
@@ -1220,16 +1215,16 @@ fn emit_clzero_with_tail(
 }
 
 /// Emits a `call`-invoked native stub for `insertq xmm_dst, xmm_src, len, index`.
-/// Preserves all GPRs and RFLAGS; writes `dst.Low` and clears `dst.High`.
-fn emit_insertq_imm(dst: u8, src: u8, field_len: u8, field_index: u8, avx: bool) -> Vec<u8> {
+/// Preserves all GPRs, RFLAGS, and `ymm_dst[255:128]`; writes `dst.Low` and clears `dst.High`.
+fn emit_insertq_imm(dst: u8, src: u8, field_len: u8, field_index: u8) -> Vec<u8> {
     let mask = field_mask(field_len);
     let at = field_index & 63;
     let keep_mask = !(mask.wrapping_shl(u32::from(at)));
 
     let mut buf = Vec::with_capacity(64);
     buf.extend_from_slice(&[0x9C, 0x50, 0x51, 0x52]); // pushfq; push rax; push rcx; push rdx
-    emit_movq_r64_xmm(&mut buf, 0, dst, avx); // movq rax, xmm_dst
-    emit_movq_r64_xmm(&mut buf, 1, src, avx); // movq rcx, xmm_src
+    emit_movq_r64_xmm(&mut buf, 0, dst); // movq rax, xmm_dst
+    emit_movq_r64_xmm(&mut buf, 1, src); // movq rcx, xmm_src
 
     if keep_mask == 0 {
         buf.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
@@ -1248,20 +1243,20 @@ fn emit_insertq_imm(dst: u8, src: u8, field_len: u8, field_index: u8, avx: bool)
         buf.extend_from_slice(&[0x48, 0xC1, 0xE1, at]); // shl rcx, at
     }
     buf.extend_from_slice(&[0x48, 0x09, 0xC8]); // or rax, rcx
-    emit_movq_xmm_r64(&mut buf, dst, 0, avx); // movq xmm_dst, rax
+    emit_movq_xmm_r64(&mut buf, dst, 0); // movq xmm_dst, rax (legacy SSE: keeps ymm_dst[255:128])
     buf.extend_from_slice(&[0x5A, 0x59, 0x58, 0x9D, 0xC3]); // pop rdx; pop rcx; pop rax; popfq; ret
     buf
 }
 
 /// Emits a `call`-invoked native stub for `extrq xmm_dst, len, index`.
-/// Preserves all GPRs and RFLAGS; writes `dst.Low` and clears `dst.High`.
-fn emit_extrq_imm(dst: u8, field_len: u8, field_index: u8, avx: bool) -> Vec<u8> {
+/// Preserves all GPRs, RFLAGS, and `ymm_dst[255:128]`; writes `dst.Low` and clears `dst.High`.
+fn emit_extrq_imm(dst: u8, field_len: u8, field_index: u8) -> Vec<u8> {
     let mask = field_mask(field_len);
     let at = field_index & 63;
 
     let mut buf = Vec::with_capacity(48);
     buf.extend_from_slice(&[0x9C, 0x50, 0x52]); // pushfq; push rax; push rdx
-    emit_movq_r64_xmm(&mut buf, 0, dst, avx); // movq rax, xmm_dst
+    emit_movq_r64_xmm(&mut buf, 0, dst); // movq rax, xmm_dst
     if at != 0 {
         buf.extend_from_slice(&[0x48, 0xC1, 0xE8, at]); // shr rax, at
     }
@@ -1270,7 +1265,7 @@ fn emit_extrq_imm(dst: u8, field_len: u8, field_index: u8, avx: bool) -> Vec<u8>
         buf.extend_from_slice(&mask.to_le_bytes());
         buf.extend_from_slice(&[0x48, 0x21, 0xD0]); // and rax, rdx
     }
-    emit_movq_xmm_r64(&mut buf, dst, 0, avx); // movq xmm_dst, rax
+    emit_movq_xmm_r64(&mut buf, dst, 0); // movq xmm_dst, rax (legacy SSE: keeps ymm_dst[255:128])
     buf.extend_from_slice(&[0x5A, 0x58, 0x9D, 0xC3]); // pop rdx; pop rax; popfq; ret
     buf
 }
@@ -1513,13 +1508,21 @@ mod tests {
             for dst in 0..16u8 {
                 for src in [0u8, dst, (dst + 7) & 15, 15] {
                     for (len, idx) in [(0, 0), (1, 0), (8, 16), (32, 32), (63, 1), (16, 56)] {
-                        let stub = emit_insertq_imm(dst, src, len, idx, avx);
-                        decode_all_valid(&stub, 0x10_0000);
+                        let stub = emit_insertq_imm(dst, src, len, idx);
+                        let insns = decode_all_valid(&stub, 0x10_0000);
+                        assert!(
+                            insns.iter().all(|i| i.encoding() == iced_x86::EncodingKind::Legacy),
+                            "insertq stub must use legacy SSE MOVQ (not VEX) to preserve YMM[255:128]"
+                        );
                     }
                 }
                 for (len, idx) in [(0, 0), (1, 63), (8, 16), (40, 30)] {
-                    let stub = emit_extrq_imm(dst, len, idx, avx);
-                    decode_all_valid(&stub, 0x10_0000);
+                    let stub = emit_extrq_imm(dst, len, idx);
+                    let insns = decode_all_valid(&stub, 0x10_0000);
+                    assert!(
+                        insns.iter().all(|i| i.encoding() == iced_x86::EncodingKind::Legacy),
+                        "extrq stub must use legacy SSE MOVQ (not VEX) to preserve YMM[255:128]"
+                    );
                 }
             }
         }
@@ -1713,101 +1716,225 @@ mod tests {
         }
 
         /// Executes real generated `insertq` and `extrq` stubs on the host CPU
-        /// and verifies exact 128-bit XMM output against the reference functions.
+        /// and verifies exact 128-bit XMM output, GPR/RFLAGS preservation, and
+        /// (on AVX hosts) exact preservation of destination `ymm_dst[255:128]`.
         #[test]
         fn executes_insertq_and_extrq_stubs_bit_exact() {
-            let modes: Vec<bool> = if std::is_x86_feature_detected!("avx") {
-                vec![false, true]
-            } else {
-                vec![false]
-            };
             let mem = ExecBuf::new(4096);
             let stub_off = 256usize;
             let stub_va = mem.ptr as usize + stub_off;
 
-            for avx in modes {
-                for &(dst_reg, src_reg, len, idx) in &[
-                    (1u8, 2u8, 8u8, 16u8),
-                    (9u8, 10u8, 0u8, 0u8),
-                    (3u8, 3u8, 12u8, 20u8),
-                    (15u8, 0u8, 16u8, 56u8),
-                    (0u8, 15u8, 63u8, 1u8),
-                ] {
-                    // Wrapper: fn(dst_ptr: *mut [u64; 2], src_ptr: *const [u64; 2])
-                    // Loads [rcx] -> xmm_dst, [rdx] -> xmm_src, calls stub, stores xmm_dst -> [rcx].
-                    // Uses only volatile XMM0..XMM5 or saves/restores callee-saved XMM6..XMM15.
+            let emit_movups_store_rsp = |b: &mut Vec<u8>, xmm: u8, disp: u8| {
+                if xmm >= 8 {
+                    b.push(0x44);
+                }
+                b.extend_from_slice(&[0x0F, 0x11, 0x44 | ((xmm & 7) << 3), 0x24, disp]);
+            };
+            let emit_movups_load_rsp = |b: &mut Vec<u8>, xmm: u8, disp: u8| {
+                if xmm >= 8 {
+                    b.push(0x44);
+                }
+                b.extend_from_slice(&[0x0F, 0x10, 0x44 | ((xmm & 7) << 3), 0x24, disp]);
+            };
+            let emit_movups_load_gpr = |b: &mut Vec<u8>, xmm: u8, gpr: u8| {
+                if xmm >= 8 {
+                    b.push(0x44);
+                }
+                b.extend_from_slice(&[0x0F, 0x10, ((xmm & 7) << 3) | gpr]);
+            };
+            let emit_movups_store_gpr = |b: &mut Vec<u8>, gpr: u8, xmm: u8| {
+                if xmm >= 8 {
+                    b.push(0x44);
+                }
+                b.extend_from_slice(&[0x0F, 0x11, ((xmm & 7) << 3) | gpr]);
+            };
+
+            let cases = [
+                (1u8, 2u8, 8u8, 16u8),
+                (9u8, 10u8, 0u8, 0u8),
+                (3u8, 3u8, 12u8, 20u8),
+                (15u8, 0u8, 16u8, 56u8),
+                (0u8, 15u8, 63u8, 1u8),
+            ];
+
+            for &(dst_reg, src_reg, len, idx) in &cases {
+                // Wrapper: fn(dst_ptr: *mut [u64; 2], src_ptr: *const [u64; 2], out_state: *mut [u64; 4])
+                // Seeds rax/rcx/rdx and RFLAGS (CF=1, SF=0, ZF=0, OF=0 via `stc`), calls stub,
+                // records post-call (rax, rcx, rdx, rflags_masked) into [r8], and stores xmm_dst -> [dst_ptr].
+                let mut w = Vec::new();
+                w.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
+                emit_movups_store_rsp(&mut w, dst_reg, 0);
+                emit_movups_store_rsp(&mut w, src_reg, 16);
+                emit_movups_load_gpr(&mut w, src_reg, 2); // movups xmm_src, [rdx]
+                emit_movups_load_gpr(&mut w, dst_reg, 1); // movups xmm_dst, [rcx]
+                // mov r9, rcx (preserve dst_ptr while testing rcx preservation)
+                w.extend_from_slice(&[0x49, 0x89, 0xC9]);
+                // movabs rax, 0x1111_2222_3333_4444
+                w.extend_from_slice(&[0x48, 0xB8]);
+                w.extend_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+                // movabs rcx, 0x5555_6666_7777_8888
+                w.extend_from_slice(&[0x48, 0xB9]);
+                w.extend_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+                // movabs rdx, 0x9999_AAAA_BBBB_CCCC
+                w.extend_from_slice(&[0x48, 0xBA]);
+                w.extend_from_slice(&0x9999_AAAA_BBBB_CCCCu64.to_le_bytes());
+                // stc (sets CF=1)
+                w.push(0xF9);
+                let call_pos = w.len();
+                let rel = (stub_va as i64 - (mem.ptr as usize + call_pos + 5) as i64) as i32;
+                w.push(0xE8);
+                w.extend_from_slice(&rel.to_le_bytes());
+                // pushfq; mov [r8], rax; mov [r8+8], rcx; mov [r8+16], rdx; pop rax; mov [r8+24], rax
+                w.extend_from_slice(&[
+                    0x9C,
+                    0x49, 0x89, 0x00,
+                    0x49, 0x89, 0x48, 0x08,
+                    0x49, 0x89, 0x50, 0x10,
+                    0x58,
+                    0x49, 0x89, 0x40, 0x18,
+                ]);
+                // mov rcx, r9; movups [rcx], xmm_dst
+                w.extend_from_slice(&[0x4C, 0x89, 0xC9]);
+                emit_movups_store_gpr(&mut w, 1, dst_reg);
+                emit_movups_load_rsp(&mut w, src_reg, 16);
+                emit_movups_load_rsp(&mut w, dst_reg, 0);
+                w.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 40; ret
+                decode_all_valid(&w, mem.ptr as u64);
+
+                let stub = emit_insertq_imm(dst_reg, src_reg, len, idx);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(w.as_ptr(), mem.ptr, w.len());
+                    std::ptr::copy_nonoverlapping(
+                        stub.as_ptr(),
+                        mem.ptr.add(stub_off),
+                        stub.len(),
+                    );
+                }
+                let f: extern "C" fn(*mut [u64; 2], *const [u64; 2], *mut [u64; 4]) =
+                    unsafe { std::mem::transmute(mem.ptr) };
+
+                let mut dst_val = [0xDEAD_BEEF_CAFE_BABEu64, 0x1122_3344_5566_7788u64];
+                let src_val = [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64];
+                let mut state = [0u64; 4];
+                let expected_src_low = if dst_reg == src_reg { dst_val[0] } else { src_val[0] };
+                let expected = [ref_insertq(dst_val[0], expected_src_low, len, idx), 0];
+                f(&mut dst_val, &src_val, &mut state);
+                assert_eq!(dst_val, expected, "insertq failed (dst={dst_reg}, src={src_reg}, len={len}, idx={idx})");
+                assert_eq!(state[0], 0x1111_2222_3333_4444, "insertq clobbered rax");
+                assert_eq!(state[1], 0x5555_6666_7777_8888, "insertq clobbered rcx");
+                assert_eq!(state[2], 0x9999_AAAA_BBBB_CCCC, "insertq clobbered rdx");
+                assert_eq!(state[3] & 1, 1, "insertq clobbered CF in RFLAGS");
+
+                // Also test extrq on `dst_reg` with the same wrapper!
+                let ex_stub = emit_extrq_imm(dst_reg, len, idx);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ex_stub.as_ptr(),
+                        mem.ptr.add(stub_off),
+                        ex_stub.len(),
+                    );
+                }
+                let mut ex_val = [0xDEAD_BEEF_CAFE_BABEu64, 0x9988_7766_5544_3322u64];
+                let mut ex_state = [0u64; 4];
+                let ex_expected = [ref_extrq(ex_val[0], len, idx), 0];
+                f(&mut ex_val, &src_val, &mut ex_state);
+                assert_eq!(ex_val, ex_expected, "extrq failed (dst={dst_reg}, len={len}, idx={idx})");
+                assert_eq!(ex_state[0], 0x1111_2222_3333_4444, "extrq clobbered rax");
+                assert_eq!(ex_state[1], 0x5555_6666_7777_8888, "extrq clobbered rcx");
+                assert_eq!(ex_state[2], 0x9999_AAAA_BBBB_CCCC, "extrq clobbered rdx");
+                assert_eq!(ex_state[3] & 1, 1, "extrq clobbered CF in RFLAGS");
+            }
+
+            // AVX regression: seed destination YMM[255:128] with non-zero lanes before `insertq`
+            // and `extrq` and verify the upper 128 bits survive untouched (legacy SSE semantics).
+            if std::is_x86_feature_detected!("avx") {
+                let emit_vmovdqu_load_gpr = |b: &mut Vec<u8>, ymm: u8, gpr: u8| {
+                    debug_assert!(ymm < 16 && gpr < 8);
+                    let vex1 = if ymm < 8 { 0xE1 } else { 0x61 };
+                    let modrm = ((ymm & 7) << 3) | gpr;
+                    b.extend_from_slice(&[0xC4, vex1, 0x7E, 0x6F, modrm]);
+                };
+                let emit_vmovdqu_store_gpr = |b: &mut Vec<u8>, gpr: u8, ymm: u8| {
+                    debug_assert!(ymm < 16 && gpr < 8);
+                    let vex1 = if ymm < 8 { 0xE1 } else { 0x61 };
+                    let modrm = ((ymm & 7) << 3) | gpr;
+                    b.extend_from_slice(&[0xC4, vex1, 0x7E, 0x7F, modrm]);
+                };
+
+                for &(dst_reg, src_reg, len, idx) in &cases {
+                    // Wrapper: fn(dst_ymm: *mut [u64; 4], src_ymm: *const [u64; 4])
                     let mut w = Vec::new();
                     w.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
-                    // Save xmm_dst & xmm_src on stack (movups [rsp], xmm_dst; movups [rsp+16], xmm_src)
-                    let emit_movups_store_rsp = |b: &mut Vec<u8>, xmm: u8, disp: u8| {
-                        if xmm >= 8 {
-                            b.push(0x44);
-                        }
-                        b.extend_from_slice(&[0x0F, 0x11, 0x44 | ((xmm & 7) << 3), 0x24, disp]);
-                    };
-                    let emit_movups_load_rsp = |b: &mut Vec<u8>, xmm: u8, disp: u8| {
-                        if xmm >= 8 {
-                            b.push(0x44);
-                        }
-                        b.extend_from_slice(&[0x0F, 0x10, 0x44 | ((xmm & 7) << 3), 0x24, disp]);
-                    };
-                    let emit_movups_load_gpr = |b: &mut Vec<u8>, xmm: u8, gpr: u8| {
-                        if xmm >= 8 {
-                            b.push(0x44);
-                        }
-                        b.extend_from_slice(&[0x0F, 0x10, ((xmm & 7) << 3) | gpr]);
-                    };
-                    let emit_movups_store_gpr = |b: &mut Vec<u8>, gpr: u8, xmm: u8| {
-                        if xmm >= 8 {
-                            b.push(0x44);
-                        }
-                        b.extend_from_slice(&[0x0F, 0x11, ((xmm & 7) << 3) | gpr]);
-                    };
+                    // Save Win64 callee-saved XMM low halves before modifying YMM registers.
                     emit_movups_store_rsp(&mut w, dst_reg, 0);
                     emit_movups_store_rsp(&mut w, src_reg, 16);
-                    emit_movups_load_gpr(&mut w, src_reg, 2); // movups xmm_src, [rdx]
-                    emit_movups_load_gpr(&mut w, dst_reg, 1); // movups xmm_dst, [rcx]
+                    emit_vmovdqu_load_gpr(&mut w, src_reg, 2); // vmovdqu ymm_src, [rdx]
+                    emit_vmovdqu_load_gpr(&mut w, dst_reg, 1); // vmovdqu ymm_dst, [rcx]
                     let call_pos = w.len();
                     let rel = (stub_va as i64 - (mem.ptr as usize + call_pos + 5) as i64) as i32;
                     w.push(0xE8);
                     w.extend_from_slice(&rel.to_le_bytes());
-                    emit_movups_store_gpr(&mut w, 1, dst_reg); // movups [rcx], xmm_dst
+                    emit_vmovdqu_store_gpr(&mut w, 1, dst_reg); // vmovdqu [rcx], ymm_dst
+                    w.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper before legacy SSE restore
                     emit_movups_load_rsp(&mut w, src_reg, 16);
                     emit_movups_load_rsp(&mut w, dst_reg, 0);
                     w.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 40; ret
+                    decode_all_valid(&w, mem.ptr as u64);
 
-                    let stub = emit_insertq_imm(dst_reg, src_reg, len, idx, avx);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(w.as_ptr(), mem.ptr, w.len());
-                        std::ptr::copy_nonoverlapping(
-                            stub.as_ptr(),
-                            mem.ptr.add(stub_off),
-                            stub.len(),
-                        );
-                    }
-                    let f: extern "C" fn(*mut [u64; 2], *const [u64; 2]) =
+                    let f: extern "C" fn(*mut [u64; 4], *const [u64; 4]) =
                         unsafe { std::mem::transmute(mem.ptr) };
 
-                    let mut dst_val = [0xDEAD_BEEF_CAFE_BABEu64, 0x1122_3344_5566_7788u64];
-                    let src_val = [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64];
-                    let expected_src_low = if dst_reg == src_reg { dst_val[0] } else { src_val[0] };
-                    let expected = [ref_insertq(dst_val[0], expected_src_low, len, idx), 0];
-                    f(&mut dst_val, &src_val);
-                    assert_eq!(dst_val, expected, "insertq failed (avx={avx}, dst={dst_reg}, src={src_reg}, len={len}, idx={idx})");
-
-                    // Also test extrq on `dst_reg` with the same wrapper!
-                    let ex_stub = emit_extrq_imm(dst_reg, len, idx, avx);
+                    let stub = emit_insertq_imm(dst_reg, src_reg, len, idx);
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ex_stub.as_ptr(),
-                            mem.ptr.add(stub_off),
-                            ex_stub.len(),
-                        );
+                        std::ptr::copy_nonoverlapping(w.as_ptr(), mem.ptr, w.len());
+                        std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.ptr.add(stub_off), stub.len());
                     }
-                    let mut ex_val = [0xDEAD_BEEF_CAFE_BABEu64, 0x9988_7766_5544_3322u64];
-                    let ex_expected = [ref_extrq(ex_val[0], len, idx), 0];
-                    f(&mut ex_val, &src_val);
-                    assert_eq!(ex_val, ex_expected, "extrq failed (avx={avx}, dst={dst_reg}, len={len}, idx={idx})");
+                    let mut dst_ymm = [
+                        0xDEAD_BEEF_CAFE_BABEu64,
+                        0x1122_3344_5566_7788u64,
+                        0xAAAA_BBBB_CCCC_DDDDu64,
+                        0x5555_6666_7777_8888u64,
+                    ];
+                    let src_ymm = [
+                        0x0123_4567_89AB_CDEFu64,
+                        0xFEDC_BA98_7654_3210u64,
+                        0x1357_2468_9ACE_BDF0u64,
+                        0x0FDB_ECA9_8642_7531u64,
+                    ];
+                    let expected_src_low = if dst_reg == src_reg { dst_ymm[0] } else { src_ymm[0] };
+                    let expected_ins = [
+                        ref_insertq(dst_ymm[0], expected_src_low, len, idx),
+                        0,
+                        0xAAAA_BBBB_CCCC_DDDDu64,
+                        0x5555_6666_7777_8888u64,
+                    ];
+                    f(&mut dst_ymm, &src_ymm);
+                    assert_eq!(
+                        dst_ymm, expected_ins,
+                        "insertq corrupted YMM[255:128] or result (dst={dst_reg}, src={src_reg}, len={len}, idx={idx})"
+                    );
+
+                    let ex_stub = emit_extrq_imm(dst_reg, len, idx);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ex_stub.as_ptr(), mem.ptr.add(stub_off), ex_stub.len());
+                    }
+                    let mut ex_ymm = [
+                        0xDEAD_BEEF_CAFE_BABEu64,
+                        0x9988_7766_5544_3322u64,
+                        0xCAFE_F00D_1234_5678u64,
+                        0x9ABC_DEF0_FEED_FACEu64,
+                    ];
+                    let expected_ex = [
+                        ref_extrq(ex_ymm[0], len, idx),
+                        0,
+                        0xCAFE_F00D_1234_5678u64,
+                        0x9ABC_DEF0_FEED_FACEu64,
+                    ];
+                    f(&mut ex_ymm, &src_ymm);
+                    assert_eq!(
+                        ex_ymm, expected_ex,
+                        "extrq corrupted YMM[255:128] or result (dst={dst_reg}, len={len}, idx={idx})"
+                    );
                 }
             }
         }

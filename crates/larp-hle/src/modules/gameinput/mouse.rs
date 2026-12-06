@@ -65,7 +65,7 @@ static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
-const DEFAULT_ADS_SENS: f32 = 0.65;
+const DEFAULT_ADS_SENS: f32 = 1.0;
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
@@ -1987,6 +1987,19 @@ fn eval_buttons_with_seat(
     buttons
 }
 
+fn should_route_mouse_to_right_stick(
+    direct_active: bool,
+    captured: bool,
+    minigame_mode: bool,
+    manual_rs_held: bool,
+    quick_nav_held: bool,
+    unarmed_focus_held: bool,
+) -> bool {
+    direct_active
+        && captured
+        && (minigame_mode || manual_rs_held || quick_nav_held || unarmed_focus_held)
+}
+
 fn apply_lmb_melee_assist(
     on_foot: bool,
     radial_wheel_active: bool,
@@ -2096,18 +2109,36 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     let minigame_mode = force_minigame || auto_minigame;
 
-    // Right-Stick mouse hold (default Alt) or minigame mode (auto / F5) under
-    // `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
-    // steers the 360-degree analog right stick directly with the mouse.
-    let rs_mouse_held = direct_active
-        && captured
-        && (minigame_mode
-            || (cfg.right_stick_mouse_vk != 0
-                && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
-                && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-                && !key_held(keys, 0x09))); // don't collide with Alt+Tab
+    let on_foot = seat == crate::vehicle::Seat::None;
+    let unarmed = if on_foot {
+        crate::vehicle::is_unarmed()
+    } else {
+        None
+    };
+
+    // Route mouse deltas to the emulated Right Stick when lock-on target
+    // switching (`quick_nav` or unarmed NPC focus) or minigame steering needs
+    // analog RS input instead of `mousehook` overwriting camera heading/pitch.
+    let manual_rs_held = cfg.right_stick_mouse_vk != 0
+        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
+        && !key_held(keys, 0x0D) // don't collide with Alt+Enter
+        && !key_held(keys, 0x09); // don't collide with Alt+Tab
+    let quick_nav_held = cfg.quick_nav_vk != 0
+        && !seat_claims_key(&cfg, seat, cfg.quick_nav_vk)
+        && bound_vk_held(keys, mb, cfg.quick_nav_vk);
+    let lt_held = (cfg.left_trigger_vk != 0 && bound_vk_held(keys, mb, cfg.left_trigger_vk))
+        || (!is_mouse_vk(cfg.left_trigger_vk) && (mb & MB_RIGHT) != 0);
+    let unarmed_focus_held = on_foot && !wheel_open && unarmed == Some(true) && lt_held;
+    let rs_mouse_held = should_route_mouse_to_right_stick(
+        direct_active,
+        captured,
+        minigame_mode,
+        manual_rs_held,
+        quick_nav_held,
+        unarmed_focus_held,
+    );
     let was_rs_mouse = RIGHT_STICK_MOUSE_ACTIVE.swap(rs_mouse_held, Ordering::Relaxed);
-    if rs_mouse_held && !was_rs_mouse {
+    if rs_mouse_held != was_rs_mouse {
         crate::mousehook::clear_motion();
     }
 
@@ -2181,13 +2212,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     {
         buttons |= LEFT_SHOULDER;
     }
-    let on_foot = seat == crate::vehicle::Seat::None;
     let lmb_melee = LMB_MELEE.load(Ordering::Relaxed);
-    let unarmed = if on_foot {
-        crate::vehicle::is_unarmed()
-    } else {
-        None
-    };
     apply_lmb_melee_assist(
         on_foot,
         wheel_open,
@@ -2694,6 +2719,34 @@ mod tests {
         let mut b_off = 0;
         apply_lmb_melee_assist(true, false, false, MB_LEFT, false, Some(true), &mut b_off);
         assert_eq!(b_off, 0);
+    }
+
+    #[test]
+    fn mouse_routes_to_right_stick_for_unarmed_focus_and_quick_nav() {
+        assert!(should_route_mouse_to_right_stick(true, true, false, false, true, false));
+        assert!(should_route_mouse_to_right_stick(true, true, false, false, false, true));
+        assert!(!should_route_mouse_to_right_stick(true, true, false, false, false, false));
+        assert!(!should_route_mouse_to_right_stick(false, true, false, false, true, true));
+    }
+
+    #[test]
+    fn hold_pulses_stays_asserted_past_550ms_without_retriggering_and_clears_on_release() {
+        let mut pulses = HoldPulses::default();
+        let t0 = Instant::now();
+        let quick_nav_held = [false, false, false, false, true];
+
+        // Short tap releases cleanly once the 550 ms pulse window expires.
+        assert_eq!(pulses.step(quick_nav_held, t0), DOWN);
+        assert_eq!(pulses.step([false; 5], t0 + Duration::from_millis(HOLD_PULSE_MS - 1)), DOWN);
+        assert_eq!(pulses.step([false; 5], t0 + Duration::from_millis(HOLD_PULSE_MS)), 0);
+
+        // Physically holding past 550 ms keeps the button asserted without re-arming extra pulses,
+        // and releasing clears it immediately on the next poll.
+        assert_eq!(pulses.step(quick_nav_held, t0 + Duration::from_millis(600)), DOWN);
+        assert_eq!(pulses.step(quick_nav_held, t0 + Duration::from_millis(600 + HOLD_PULSE_MS - 1)), DOWN);
+        assert_eq!(pulses.step(quick_nav_held, t0 + Duration::from_millis(600 + HOLD_PULSE_MS)), DOWN);
+        assert_eq!(pulses.step(quick_nav_held, t0 + Duration::from_millis(1_500)), DOWN);
+        assert_eq!(pulses.step([false; 5], t0 + Duration::from_millis(1_510)), 0);
     }
 
     #[test]

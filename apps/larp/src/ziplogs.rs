@@ -20,6 +20,12 @@ fn sanitize_text(input: &str) -> String {
     out
 }
 
+fn is_log_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("err")
+    })
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -101,6 +107,20 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::is_log_file;
+    use std::path::Path;
+
+    #[test]
+    fn includes_log_and_error_logs_case_insensitively() {
+        assert!(is_log_file(Path::new("play.log")));
+        assert!(is_log_file(Path::new("play.err")));
+        assert!(is_log_file(Path::new("PLAY.ERR")));
+        assert!(!is_log_file(Path::new("options.ini")));
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -119,7 +139,7 @@ pub fn run() -> Result<()> {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
+                if p.is_file() && is_log_file(&p) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         add_file(format!("logs/{name}"), &p);
                     }

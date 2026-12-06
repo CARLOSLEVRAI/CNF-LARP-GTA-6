@@ -60,6 +60,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
+        crate::loudness_eq::module(),
     ]
 }
 

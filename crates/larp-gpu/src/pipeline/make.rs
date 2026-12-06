@@ -370,6 +370,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// variant is listed for the next start either way (`super::created::note_quad`).
 /// Opt-in (`LARP_QUAD_NO_WAIT=1`); otherwise [`ready`].
 pub(crate) fn ready_or_queue(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Only quad mask variants come here (`super::quad_pipeline`), and every
+    // one is made by [`Pending::quad_of`], which sets `base`: the `asked`
+    // sentinel taken below is then always followed by `note_quad`.
+    debug_assert!(p.base.is_some(), "ready_or_queue: a quad mask variant without its base pipeline");
     if !quad_no_wait() {
         return ready(p);
     }

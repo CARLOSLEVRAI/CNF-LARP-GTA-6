@@ -11,8 +11,8 @@
 - [ ] **FULL** — changes shader translation or cache layout globally
 
 ## Target Track & Risk Scope
-- [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
-- [ ] AMD-specific (vendor-gated or targets `amd-test`)
+- [ ] Safe for **Windows NVIDIA** (changes nothing there, or tested there)
+- [ ] AMD-specific (gated behind `is_amd()`)
 - [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
 
 ## Testing & Verification

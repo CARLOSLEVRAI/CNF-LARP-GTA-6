@@ -203,16 +203,33 @@ fn lower_budget() {
         return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut title_budgets = [0u64; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        c[0] = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        title_budgets[i] = c[0];
+    }
+    let scaled = scaled_categories();
+    let headroom = headroom_bytes();
+    let lowered = lowered_categories(&title_budgets, own, asked.saturating_sub(headroom), scaled);
+    if headroom != 0 {
+        tracing::info!(
+            headroom_mb = headroom >> 20,
+            "streamed memory: the lowered categories share the pool less LARP_STREAM_HEADROOM_MB, left for what no category bounds"
+        );
+    }
+    for (i, c) in categories.iter_mut().enumerate() {
+        c[1] = lowered[i];
+        // SAFETY: as above.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(c[1]) };
+    }
+    if scaled != ALL_CATEGORIES {
+        tracing::info!(
+            scaled = format_args!("{scaled:#05x}"),
+            "streamed memory: only the categories in LARP_STREAM_SCALE are lowered; the others keep the title's budgets"
+        );
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -224,6 +241,73 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// `LARP_STREAM_HEADROOM_MB` (0 by default): of the pool `--stream-budget`
+/// gives, what the lowered categories do not share, so that the title's fit
+/// thins them (its means to stream less) before the pool itself is full.
+/// At 2,000 MB with category 0 alone lowered to the pool's rest, the pool
+/// stood full (1,999 MB) and refused hand-outs by the million every 5 s
+/// with the title starved, while no category was over its budget to thin.
+fn headroom_bytes() -> u64 {
+    std::env::var("LARP_STREAM_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+}
+
+/// Every category's bit.
+const ALL_CATEGORIES: u16 = (1 << CATEGORIES) - 1;
+
+/// The categories `--stream-budget` lowers, as bits: `LARP_STREAM_SCALE`, a
+/// comma list of category indices (0 to 9), or `all` (the default).
+///
+/// Lowering every category in the pool's ratio left a store's walls and
+/// floor unloaded at 2,000 MB of 6,236 (they were there at the title's own
+/// budget), while what the title streams is mostly category 0 (1,855 of
+/// its 2,618 MB of category budgets). Which category held them is not
+/// known; this lets a run keep the others whole and take the cut from
+/// the listed ones alone ([`lowered_categories`]).
+fn scaled_categories() -> u16 {
+    let Ok(v) = std::env::var("LARP_STREAM_SCALE") else {
+        return ALL_CATEGORIES;
+    };
+    if v.trim().eq_ignore_ascii_case("all") || v.trim().is_empty() {
+        return ALL_CATEGORIES;
+    }
+    let bits = v
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&i| i < CATEGORIES)
+        .fold(0u16, |b, i| b | 1 << i);
+    if bits == 0 {
+        tracing::warn!(value = %v, "LARP_STREAM_SCALE names no category 0 to 9; every category is lowered");
+        return ALL_CATEGORIES;
+    }
+    bits
+}
+
+/// The category budgets for a pool lowered from `own` to `asked`: those in
+/// `scaled` share what the pool has left once the others keep `title`'s
+/// budgets, in proportion to their own; with every category scaled, each
+/// goes down in the pool's ratio. Multiples of 64 KiB.
+fn lowered_categories(title: &[u64; CATEGORIES], own: u64, asked: u64, scaled: u16) -> [u64; CATEGORIES] {
+    let is_scaled = |i: usize| scaled & (1 << i) != 0;
+    let (scaled_sum, kept_sum) = title
+        .iter()
+        .enumerate()
+        .fold((0u64, 0u64), |(s, k), (i, &b)| if is_scaled(i) { (s + b, k) } else { (s, k + b) });
+    // With all scaled: the pool's ratio, as before. Otherwise what the
+    // kept leave of the pool, over the scaled ones' own sum (never above 1).
+    let (num, den) = if scaled == ALL_CATEGORIES || scaled_sum == 0 {
+        (asked, own)
+    } else {
+        (asked.saturating_sub(kept_sum).min(scaled_sum), scaled_sum)
+    };
+    std::array::from_fn(|i| {
+        if is_scaled(i) || scaled == ALL_CATEGORIES {
+            ((u128::from(title[i]) * u128::from(num) / u128::from(den.max(1))) as u64) & !0xFFFF
+        } else {
+            title[i]
+        }
+    })
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -979,6 +1063,49 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Streaming under pressure, at info level, at most every 5 s and only
+/// when it is: hand-outs refused (`refused_budget` at the pool's budget,
+/// `refused_room` for room in the arena) since the last call, or the
+/// title's starved flag set. The pool's use against its budget says
+/// whether the pool itself is full; refusals with room to spare in the
+/// pool point at a category's budget (the title thins those itself and
+/// says nothing of it here).
+fn pressure_line(refused_budget: f64, refused_room: f64) {
+    static SUMS: Mutex<(f64, f64, Option<std::time::Instant>)> = Mutex::new((0.0, 0.0, None));
+    let t = title();
+    // SAFETY: the title's counters and flag in its image; read without
+    // its lock, for the log.
+    let (used, budget, starved) = unsafe {
+        (
+            (t.used as *const u64).read_volatile(),
+            (t.budget as *const u64).read_volatile(),
+            (t.starved as *const u8).read_volatile(),
+        )
+    };
+    let mut s = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+    s.0 += refused_budget;
+    s.1 += refused_room;
+    let now = std::time::Instant::now();
+    let since = *s.2.get_or_insert(now);
+    if now.duration_since(since) < std::time::Duration::from_secs(5) {
+        return;
+    }
+    let (rb, rr) = (s.0, s.1);
+    *s = (0.0, 0.0, Some(now));
+    drop(s);
+    if rb == 0.0 && rr == 0.0 && starved == 0 {
+        return;
+    }
+    tracing::info!(
+        pool_used_mb = used >> 20,
+        pool_budget_mb = budget >> 20,
+        refused_for_budget = rb as u64,
+        refused_for_room = rr as u64,
+        starved,
+        "streamed memory under pressure: hand-outs refused over the last 5 s"
+    );
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -986,6 +1113,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    pressure_line(c[REFUSED_BUDGET] * frames, c[REFUSED_ROOM] * frames);
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
@@ -1041,4 +1169,46 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    // The title's category budgets as a Series X (MB, rounded to 64 KiB).
+    fn title() -> [u64; CATEGORIES] {
+        [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|m| m * MB)
+    }
+
+    #[test]
+    fn all_categories_follow_the_pools_ratio() {
+        let low = lowered_categories(&title(), 6236 * MB, 2000 * MB, ALL_CATEGORIES);
+        assert_eq!(low[0] >> 20, 1855 * 2000 / 6236);
+        assert_eq!(low[1] >> 20, 246 * 2000 / 6236);
+    }
+
+    #[test]
+    fn only_listed_categories_take_the_cut() {
+        let low = lowered_categories(&title(), 6236 * MB, 2000 * MB, 1);
+        // Categories 1 to 9 keep 763 MB; category 0 gets the pool's rest.
+        assert_eq!(&low[1..], &title()[1..]);
+        assert_eq!(low[0] >> 20, 2000 - 763);
+        assert!(low.iter().sum::<u64>() <= 2000 * MB);
+    }
+
+    #[test]
+    fn headroom_comes_out_of_the_lowered_categories() {
+        // 2,000 MB with 800 MB of headroom: category 0 gets 2000 - 800 - 763.
+        let low = lowered_categories(&title(), 6236 * MB, 1200 * MB, 1);
+        assert_eq!(low[0] >> 20, 437);
+        assert_eq!(&low[1..], &title()[1..]);
+    }
+
+    #[test]
+    fn a_pool_smaller_than_the_kept_leaves_the_scaled_nothing() {
+        let low = lowered_categories(&title(), 6236 * MB, 500 * MB, 1);
+        assert_eq!(low[0], 0);
+        assert_eq!(&low[1..], &title()[1..]);
+    }
 }

@@ -5,15 +5,18 @@ set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 if not defined LARP_GAME_DIR if exist "%LARP_ROOT%\game-dir.txt" set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
-set "CACHE=%LARP_CACHE_DIR%"
-if defined CACHE goto :cache_ready
-if not defined LARP_GAME_DIR goto :user_cache
-if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
-for %%I in ("%LARP_GAME_DIR%") do set "CACHE=%%~dpI%%~nxI.larp-cache"
-if exist "%CACHE%\pipelines" goto :cache_ready
-:user_cache
-set "CACHE=%LOCALAPPDATA%\larp\cache"
-:cache_ready
+rem Ask larp.exe to resolve the same cache path, including junctions and fallback.
+set "CACHE="
+for /f "tokens=1,* delims=:" %%A in ('"%LARP_ROOT%\bin\larp.exe" config 2^>nul') do if /i "%%A"=="cache_dir   " set "CACHE=%%B"
+if not defined CACHE (
+    echo ERROR: Could not resolve Larp's cache directory.
+    echo Check that "%LARP_ROOT%\bin\larp.exe" exists and that the configured paths are valid.
+    pause
+    exit /b 1
+)
+set "CACHE=%CACHE:~1%"
+if /i "%CACHE:~0,8%"=="\\?\UNC\" set "CACHE=\\%CACHE:~8%"
+if /i "%CACHE:~0,4%"=="\\?\" set "CACHE=%CACHE:~4%"
 set "PIPELINES=%CACHE%\pipelines"
 if defined LARP_PIPELINE_CACHE_DIR set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
 if not exist "%PIPELINES%" (

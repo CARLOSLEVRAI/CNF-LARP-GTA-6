@@ -150,9 +150,16 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The loader's line ([`show_loader_text`]) in the bottom left corner.
+    LoaderText = 3,
+    /// The loader's line in the bottom right corner.
+    LoaderTextRight = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In drawing order: the loader's places first, so the menu and the panels
+/// are drawn over them.
+const PLACES: [Place; 5] =
+    [Place::LoaderText, Place::LoaderTextRight, Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +180,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +249,24 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the loader's line of text from the next present on, in the bottom
+/// left corner or, if `right`, the bottom right one; the other's goes.
+pub(crate) fn show_loader_text(painter: Painter, right: bool) {
+    let (to, from) = if right {
+        (Place::LoaderTextRight, Place::LoaderText)
+    } else {
+        (Place::LoaderText, Place::LoaderTextRight)
+    };
+    put_content(to, Content::Painted(painter));
+    take_away(from);
+}
+
+/// Shows no loader text from the next present on.
+pub(crate) fn hide_loader_text() {
+    take_away(Place::LoaderText);
+    take_away(Place::LoaderTextRight);
 }
 
 /// Whether a panel is to be drawn.
@@ -778,8 +803,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
     fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
         PASS.get_or_init(|| {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
@@ -849,6 +875,39 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     /// Whether a picture can be blended over a back buffer of `format`.
     pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
         takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+    }
+
+    /// Whether the pass for `format` is still being made: the first ask
+    /// starts making it on a thread of its own and says so, so that the
+    /// present does not wait for the shaders' compiling and the pipeline
+    /// (with the title's pipelines being made, the screen stayed black
+    /// until the loader's first picture had its pass; 12-06).
+    pub(super) fn pending(format: DXGI_FORMAT) -> bool {
+        static STARTED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+        if !takes(format) {
+            return false;
+        }
+        let made = PASS.get().map(|p| {
+            p.as_ref().map(|p| p.made.try_lock().map(|m| m.iter().any(|m| m.0 == format.0)))
+        });
+        match made {
+            Some(None) | Some(Some(Ok(true))) => return false,
+            _ => {}
+        }
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !started.contains(&format.0) {
+            started.push(format.0);
+            let make = move || {
+                if let Some(host) = crate::host::host() {
+                    let _ = ready(host, format);
+                }
+            };
+            let spawned = std::thread::Builder::new().name("larp-overlay-blend".into()).spawn(make);
+            if spawned.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
@@ -945,7 +1004,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1006,7 +1065,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::LoaderText | Place::LoaderTextRight => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1015,6 +1074,12 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
+        // The loader's line waits (not drawn) while its blend pass is being made;
+        // every other place makes the pass as it always has.
+        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
+        if line && super::blend::pending(format) {
+            return None;
+        }
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
@@ -1067,11 +1132,7 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = at(place, (width, height), (f.Width, f.Height), inset);
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1091,7 +1152,22 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Where a picture `size` at `place` goes on an output `width` x `height`
+    /// (the picture fits): the loader's corner stands in from the bottom right
+    /// by a fortieth of the height.
+    fn at(place: Place, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+        match place {
+            Place::Middle => ((width - w) / 2, (height - h) / 2),
+            Place::Corner => super::panels::place((w, h), (width, height), inset),
+            Place::Top => ((width - w) / 2, inset),
+            // Its picture carries its own margins.
+            Place::LoaderText => (0, height - h),
+            Place::LoaderTextRight => (width - w, height - h),
+        }
+    }
+
+    /// The painted picture in `d`, blended over the output at `place`.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1107,10 +1183,9 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
+        // The corner's panel stands in by 14 of 941 lines when blended.
+        let inset = if place == Place::Corner { (14 * height).div_ceil(941) } else { 0 };
+        let at = at(place, (width, height), (f.Width, f.Height), inset);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }

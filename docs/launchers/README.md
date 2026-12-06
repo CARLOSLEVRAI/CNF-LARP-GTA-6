@@ -4,6 +4,12 @@ Ready-to-use, pure-ASCII `.bat` launchers for the root of a `Larp\` runtime fold
 
 Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`.
 
+## Dark squares around the Gone Fishing pickup
+
+On Windows NVIDIA, if the water around the floating package breaks into dark squares, copy `3-Play-SeriesS-KBM-WaterTiles.bat` and `3-Play-SeriesS-KBM.bat` next to `bin\` and start the WaterTiles launcher. This is the Series S keyboard and mouse preset with one extra pipeline skipped. It does not change your saved settings or require clearing the cache. Use the regular launcher to turn it off.
+
+Skipping `CS_ComputeDerivedLightClusters` (`7c90a988167650a1`) routes the water tiles away from the local-light pass. Local lights no longer illuminate the water through that pass; volumetric fog may also change. This is a workaround for the [pickup artifact](https://github.com/gamingwithhomie/larp/issues/122#issuecomment-7458147573), not a general shadow fix. See the [capture and workaround](https://github.com/gamingwithhomie/larp/issues/817#issuecomment-7458188952).
+
 ## Quick Usage
 
 Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:

@@ -60,7 +60,7 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the pipelines a draw or dispatch actually used, a line each.
+/// The keys of the graphics pipelines a draw actually used, a line each.
 const USED_FILE: &str = "used-pipelines.txt";
 
 /// The stages a record names, by their number in it.
@@ -199,7 +199,7 @@ pub(crate) fn note_quad(key: &str) {
     }
 }
 
-/// A draw or dispatch used the pipeline with `key`.
+/// A draw used the graphics pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     if super::blobs::dir().is_none() {
         return;
@@ -510,9 +510,31 @@ fn read_quads(dir: &Path) -> HashSet<String> {
     parse_key_lines(&listed)
 }
 
-/// The keys of the pipelines a draw or dispatch of some earlier run used.
-pub(crate) fn used() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_used(dir))
+/// Reads up to the last `limit` distinct non-empty keys in append order
+/// (most recently first seen, since `used-pipelines.txt` only appends new
+/// keys). Used by startup preloading to bound resident memory; [`Disk::read`]
+/// keeps reading the full file via [`read_used`] so older keys are never
+/// re-appended as duplicates.
+fn parse_last_key_lines(text: &str, limit: usize) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for key in text.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
+        if out.len() >= limit {
+            break;
+        }
+        out.insert(key.to_owned());
+    }
+    out
+}
+
+/// Up to the last `limit` distinct keys of graphics pipelines a draw of some
+/// earlier run used (most recently first seen).
+pub(crate) fn used(limit: usize) -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| read_used_capped(dir, limit))
+}
+
+fn read_used_capped(dir: &Path, limit: usize) -> HashSet<String> {
+    let listed = std::fs::read_to_string(dir.join(USED_FILE)).unwrap_or_default();
+    parse_last_key_lines(&listed, limit)
 }
 
 fn read_used(dir: &Path) -> HashSet<String> {

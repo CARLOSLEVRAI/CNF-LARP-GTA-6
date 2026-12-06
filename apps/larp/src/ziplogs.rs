@@ -8,16 +8,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-fn sanitize_text(input: &str) -> String {
+fn sanitize_text_for(input: &str, users: &[&str]) -> String {
     let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
+    for &user in users {
         if user.len() >= 2 {
             out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
             out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
             out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+            out = out.replace(&format!("\\home\\{user}"), "\\home\\<user>");
+            out = out.replace(&format!("/home/{user}"), "/home/<user>");
         }
     }
     out
+}
+
+fn sanitize_text(input: &str) -> String {
+    let users: Vec<String> = ["USERNAME", "USER"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    let refs: Vec<&str> = users.iter().map(String::as_str).collect();
+    sanitize_text_for(input, &refs)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -184,6 +195,18 @@ pub fn run() -> Result<()> {
         }
     }
 
+    // 4. Wine/runtime logs in Config::load().data_dir (`larp.log`, `stalls.log`)
+    let runtime_data_dir = larp_core::Config::load()
+        .ok()
+        .map(|cfg| cfg.data_dir)
+        .unwrap_or_else(|| data_dir.clone());
+    for fname in ["larp.log", "stalls.log"] {
+        let p = runtime_data_dir.join(fname);
+        if p.is_file() {
+            add_file(format!("data/{fname}"), &p);
+        }
+    }
+
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -208,7 +231,7 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod encoding_tests {
-    use super::{add_text_file, decode_text};
+    use super::{add_text_file, decode_text, sanitize_text_for};
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
     /// the zip, decoded, with the profile path in it redacted. It was left
@@ -260,6 +283,16 @@ mod encoding_tests {
         assert_eq!(
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
+        );
+    }
+
+    #[test]
+    fn sanitize_text_redacts_windows_and_wine_home_paths() {
+        let input = r"win=C:\Users\alice\Larp wine=Z:\home\bob\games\larp.exe unix=/home/bob/.cache/larp";
+        let got = sanitize_text_for(input, &["alice", "bob"]);
+        assert_eq!(
+            got,
+            r"win=C:\Users\<user>\Larp wine=Z:\home\<user>\games\larp.exe unix=/home/<user>/.cache/larp"
         );
     }
 }

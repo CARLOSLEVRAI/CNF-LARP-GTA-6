@@ -244,4 +244,21 @@ fn used_pipelines_round_trip_and_deduplicate() {
     let raw = std::fs::read_to_string(dir.join(USED_FILE)).unwrap();
     let lines: Vec<_> = raw.lines().collect();
     assert_eq!(lines, vec!["aaaa", "bbbb", "cccc"]);
+
+    // Preload read caps to the last N distinct keys while Disk::read stays uncapped
+    // so keys older than the cap ("aaaa") are never re-appended as duplicates.
+    assert_eq!(read_used_capped(dir, 0), HashSet::new());
+    assert_eq!(read_used_capped(dir, 2), HashSet::from(["bbbb".to_owned(), "cccc".to_owned()]));
+    assert_eq!(read_used(dir), HashSet::from(["aaaa".to_owned(), "bbbb".to_owned(), "cccc".to_owned()]));
+
+    let mut disk3 = None;
+    let noted3 = Mutex::new(Some(Noted {
+        used: HashSet::from(["aaaa".to_owned()]),
+        fresh_used: vec!["aaaa".to_owned()],
+        ..Default::default()
+    }));
+    assert_eq!(save_to(dir, &mut disk3, &noted3, append_shaders).unwrap().unwrap(), (0, 0));
+    let raw = std::fs::read_to_string(dir.join(USED_FILE)).unwrap();
+    let lines: Vec<_> = raw.lines().collect();
+    assert_eq!(lines, vec!["aaaa", "bbbb", "cccc"]);
 }

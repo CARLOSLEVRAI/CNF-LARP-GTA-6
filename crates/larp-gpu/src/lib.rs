@@ -132,7 +132,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine, set_borderless};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use stall::set_log_dir as set_stall_log_dir;

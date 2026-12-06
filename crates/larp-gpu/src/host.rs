@@ -12422,7 +12422,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -14461,13 +14461,18 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
-/// Borderless window style: strips the overlapped frame and sets `WS_POPUP`
-/// so Wine/Wayland/KWin compositors treat it as a true borderless fullscreen
-/// surface while keeping the current visibility bits intact.
-fn borderless_style(style: isize) -> isize {
+/// Borderless window style: strips the overlapped frame, and under Wine/Proton
+/// also sets `WS_POPUP` so Wayland/KWin compositors treat it as a true
+/// borderless fullscreen surface without altering native Windows DWM
+/// Direct/Composed Flip style bits.
+fn borderless_style(style: isize, on_wine: bool) -> isize {
     let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-    let popup = WS_POPUP.0 as isize;
-    (style & !frame) | popup
+    let stripped = style & !frame;
+    if on_wine {
+        stripped | (WS_POPUP.0 as isize)
+    } else {
+        stripped
+    }
 }
 
 /// Restored windowed style: takes the saved style but preserves the window's
@@ -14511,7 +14516,7 @@ fn switch_borderless(hwnd: HWND) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style));
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -14609,13 +14614,19 @@ mod fullscreen_tests {
     use super::*;
 
     #[test]
-    fn borderless_style_drops_frame_sets_popup_and_is_idempotent() {
+    fn borderless_style_drops_frame_sets_popup_only_on_wine_and_is_idempotent() {
         let initial = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
-        let once = borderless_style(initial);
-        assert_eq!(once & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
-        assert_ne!(once & (WS_POPUP.0 as isize), 0);
-        assert_ne!(once & (WS_VISIBLE.0 as isize), 0);
-        assert_eq!(borderless_style(once), once);
+        let wine = borderless_style(initial, true);
+        assert_eq!(wine & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+        assert_ne!(wine & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(wine, true), wine);
+
+        let native = borderless_style(initial, false);
+        assert_eq!(native & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_eq!(native & (WS_POPUP.0 as isize), 0);
+        assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(native, false), native);
     }
 
     #[test]

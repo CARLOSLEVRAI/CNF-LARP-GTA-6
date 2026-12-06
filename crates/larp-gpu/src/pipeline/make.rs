@@ -37,104 +37,73 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
-/// Parses `LARP_PRELOAD_USED`: `1`/`on` enables, `0`/`off` disables, unset
-/// enables under Wine/Proton only so native Windows keeps its existing behavior.
-fn preload_used_switch(value: Option<&str>, on_wine: bool) -> bool {
-    match value.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
-        _ => on_wine,
-    }
+/// Whether this run is an offline `LARP_PRELOAD` warmup that exits before
+/// gameplay (`LARP_PRELOAD` set to anything other than `"0"`, matching
+/// upstream's exact check in [`progress`]).
+fn preload_run() -> bool {
+    std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0")
 }
 
-/// Whether pipelines used in earlier runs are preloaded and kept in parallel
-/// at startup (default on under Wine/Proton, off on native Windows;
-/// `LARP_PRELOAD_USED=1|0` overrides).
+/// Upper bound on previously-used graphics pipelines loaded from
+/// `used-pipelines.txt` (most recently first seen, since the file only appends
+/// new keys), bounding resident memory across long multi-area sessions.
+const PRELOAD_USED_MAX: usize = 12_000;
+
+/// Wine-only switch for `LARP_PRELOAD_USED`: enabled under Wine unless this is
+/// an offline `LARP_PRELOAD` run or `LARP_PRELOAD_USED` is `0`/`off`.
+/// Always false on native Windows so native behavior is byte-for-byte unchanged.
+fn preload_used_switch(value: Option<&str>, on_wine: bool, offline_preload: bool) -> bool {
+    if !on_wine || offline_preload {
+        return false;
+    }
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Whether graphics pipelines used in earlier runs are preloaded and kept
+/// across parallel workers at startup (Wine-only; `LARP_PRELOAD_USED=0`/`off`
+/// disables; always off on native Windows and during offline `LARP_PRELOAD` runs).
 fn preload_used_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        preload_used_switch(std::env::var("LARP_PRELOAD_USED").ok().as_deref(), crate::host::on_wine())
+        preload_used_switch(
+            std::env::var("LARP_PRELOAD_USED").ok().as_deref(),
+            crate::host::on_wine(),
+            preload_run(),
+        )
     })
-}
-
-/// Upper bound on non-compute graphics pipelines kept resident solely from
-/// `used-pipelines.txt` preloading (`LARP_PRELOAD_USED_MAX`, default `12_000`;
-/// `0` = unlimited), so a growing `used-pipelines.txt` cannot bloat resident
-/// RAM across long multi-area sessions.
-const DEFAULT_PRELOAD_USED_MAX: u64 = 12_000;
-
-fn parse_preload_used_max(value: Option<&str>) -> u64 {
-    match value.map(str::trim) {
-        Some("0") => u64::MAX,
-        Some(s) => s.parse::<u64>().ok().unwrap_or(DEFAULT_PRELOAD_USED_MAX),
-        None => DEFAULT_PRELOAD_USED_MAX,
-    }
-}
-
-fn preload_used_max() -> u64 {
-    static MAX: OnceLock<u64> = OnceLock::new();
-    *MAX.get_or_init(|| parse_preload_used_max(std::env::var("LARP_PRELOAD_USED_MAX").ok().as_deref()))
-}
-
-static PRELOADED_USED_GRAPHICS: AtomicU64 = AtomicU64::new(0);
-
-fn claim_preload_graphics_slot() -> bool {
-    let limit = preload_used_max();
-    if limit == u64::MAX {
-        return true;
-    }
-    let mut cur = PRELOADED_USED_GRAPHICS.load(Ordering::Relaxed);
-    loop {
-        if cur >= limit {
-            return false;
-        }
-        match PRELOADED_USED_GRAPHICS.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
-        }
-    }
 }
 
 #[cfg(test)]
 mod preload_used_tests {
-    use super::{DEFAULT_PRELOAD_USED_MAX, parse_preload_used_max, preload_used_switch};
+    use super::preload_used_switch;
 
     #[test]
-    fn preload_used_switch_defaults_to_wine_and_trims() {
-        assert!(preload_used_switch(None, true));
-        assert!(!preload_used_switch(None, false));
-        assert!(!preload_used_switch(Some(" 0 "), true));
-        assert!(!preload_used_switch(Some("OFF"), true));
-        assert!(preload_used_switch(Some(" 1 "), false));
-        assert!(preload_used_switch(Some("on"), false));
-    }
-
-    #[test]
-    fn parse_preload_used_max_handles_default_zero_and_custom() {
-        assert_eq!(parse_preload_used_max(None), DEFAULT_PRELOAD_USED_MAX);
-        assert_eq!(parse_preload_used_max(Some(" 0 ")), u64::MAX);
-        assert_eq!(parse_preload_used_max(Some("4096")), 4096);
-        assert_eq!(parse_preload_used_max(Some("bad")), DEFAULT_PRELOAD_USED_MAX);
+    fn preload_used_switch_is_wine_only_and_trims() {
+        assert!(preload_used_switch(None, true, false));
+        assert!(preload_used_switch(Some(""), true, false));
+        assert!(preload_used_switch(Some("1"), true, false));
+        assert!(!preload_used_switch(Some(" 0 "), true, false));
+        assert!(!preload_used_switch(Some("OFF"), true, false));
+        assert!(!preload_used_switch(None, false, false));
+        assert!(!preload_used_switch(Some("1"), false, false));
+        assert!(!preload_used_switch(Some("on"), false, false));
+        assert!(!preload_used_switch(None, true, true));
+        assert!(!preload_used_switch(Some("1"), true, true));
     }
 }
 
-/// Keys of pipelines actually used by draws or dispatches in earlier runs
-/// (`super::created::used`). Read once on first pipeline creation so both
-/// `created` and `listed` see the exact same set with no startup race.
+/// Keys of up to [`PRELOAD_USED_MAX`] graphics pipelines drawn in earlier runs
+/// (`super::created::used`, most recently first seen). Empty when
+/// [`preload_used_enabled`] is false.
 fn used_before_set() -> &'static HashSet<String> {
     static USED: OnceLock<HashSet<String>> = OnceLock::new();
     USED.get_or_init(|| {
         if preload_used_enabled() {
-            super::created::used()
+            super::created::used(PRELOAD_USED_MAX)
         } else {
             HashSet::new()
         }
     })
-}
-
-/// Whether an earlier run recorded a non-empty list of used pipelines.
-fn has_used_list() -> bool {
-    !used_before_set().is_empty()
 }
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -251,15 +220,11 @@ impl Pending {
                 made
             }
         };
-        // Under Wine (`preload_used_enabled()`), pipelines recorded as used in
-        // earlier runs are preloaded in parallel; unused pipelines whose blobs
-        // are already on disk (including unused compute blobs when blobs are
-        // enabled) are skipped during warming. On native Windows (or with
-        // `LARP_PRELOAD_USED=0` / `LARP_PIPELINE_BLOBS=0`), compute pipelines
+        // Under Wine (`preload_used_enabled()`), up to `PRELOAD_USED_MAX`
+        // graphics pipelines drawn in earlier runs are preloaded and kept in
+        // parallel instead of skipped during warmup. Compute pipelines always
         // keep upstream's exact behavior: never skipped and always kept.
-        let skip_unused_compute = preload_used_enabled() && has_used_list() && super::blobs::blobs_on();
-        let preload = self.used_before || (self.computes() && !skip_unused_compute);
-        let warming = !preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes() && !self.used_before && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -280,23 +245,19 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        // Always keep compute pipelines once made (avoids compiling twice under
-        // `LARP_PIPELINE_BLOBS=0` and keeps native Windows unchanged). Bound
-        // unasked preloaded graphics pipelines by `LARP_PRELOAD_USED_MAX`.
-        let keep_used_graphics = !compute && self.used_before && made.is_some() && claim_preload_graphics_slot();
-        let keep = made.is_none() || compute || keep_used_graphics || {
+        let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
+            let keep = self.asked.load(Ordering::Relaxed) != u64::MAX || self.used_before;
+            if !keep {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
-            asked
+            keep
         };
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if made.is_some() && self.used_before && self.asked.load(Ordering::Relaxed) == u64::MAX {
+            if made.is_some() && !compute && self.used_before && self.asked.load(Ordering::Relaxed) == u64::MAX {
                 PRELOADED_USED.fetch_add(1, Ordering::Relaxed);
             }
             let _ = self.made.set(made);
@@ -449,8 +410,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
-        // Next starts preload and keep this pipeline across the worker pool.
-        super::created::note_used(&p.key);
+        // Under Wine, record non-compute graphics pipelines so the next start
+        // preloads them in parallel; compute pipelines are already always kept.
+        if preload_used_enabled() && !p.computes() {
+            super::created::note_used(&p.key);
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -1003,8 +967,6 @@ fn listed() {
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        let mut used_first = Vec::new();
-        let mut rest = Vec::new();
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1016,31 +978,16 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            if p.used_before {
-                used_first.push(p.clone());
-            } else {
-                rest.push(p.clone());
-            }
+            queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                let q = shared(Pending::quad_of(&p));
-                if q.used_before {
-                    used_first.push(q);
-                } else {
-                    rest.push(q);
-                }
+                queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        }
-        let used_to_preload = used_first.len();
-        for p in used_first.into_iter().chain(rest) {
-            queue(&p);
         }
         tracing::info!(
             listed = list.len(),
             queued,
-            used_to_preload,
-            used_list_size = used_before_set().len(),
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1154,7 +1101,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
-                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                    if preload_run() {
                         preload_done(made);
                     }
                 }

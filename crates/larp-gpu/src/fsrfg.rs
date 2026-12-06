@@ -44,6 +44,7 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -159,9 +160,16 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    async_workload: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
+        (async_workload, ASYNC_WORKLOAD_SUPPORT),
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
@@ -293,9 +301,17 @@ impl Context {
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
-    /// Records the generation of the frame before `f`'s picture on `list`;
-    /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// Configures and records the preparation phase (`Prepare`) on `list`
+    /// (always a graphics/DIRECT command list). When `allow_async` is true,
+    /// `dispatch_generate` may run on a dedicated async compute command list
+    /// once `list` finishes. Returns the monotonic frame index to pass to
+    /// [`dispatch_generate`].
+    pub(crate) fn prepare(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+        allow_async: bool,
+    ) -> Result<u64, String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
@@ -308,7 +324,7 @@ impl Context {
             generation_callback: std::ptr::null(),
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
-            allow_async: false,
+            allow_async,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
@@ -353,6 +369,21 @@ impl Context {
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
+        Ok(frame)
+    }
+
+    /// Records the interpolation dispatch (`Generate`) on `list` (either the
+    /// same graphics list or an async compute command list when `prepare` was
+    /// called with `allow_async = true`).
+    pub(crate) fn dispatch_generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+        frame: u64,
+    ) -> Result<(), String> {
+        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
         let hdr = hdr(f.format);
@@ -376,5 +407,12 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+
+    /// Records the generation of the frame before `f`'s picture on `list`
+    /// synchronously on a single graphics list; Err: the call that failed.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let frame = self.prepare(list, f, false)?;
+        self.dispatch_generate(list, f, frame)
     }
 }

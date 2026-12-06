@@ -15346,6 +15346,8 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+    // Display requests are per-thread; clear if the fallback window thread exits.
+    crate::display_awake::clear_for_thread();
 }
 
 pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {

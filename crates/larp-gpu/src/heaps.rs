@@ -33,10 +33,16 @@
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
+//! otherwise make and release a heap at the boundary. The card's memory
+//! keeps no spare where the card is short of it ([`card_short`]: a budget of
+//! 8 GiB or less, or a use past the layer's target), and its heaps are
+//! smaller on such a budget ([`heap_size`]): there an empty heap holds
+//! memory the title is short of, at the price of a heap made again for the
+//! next buffers. So memory the reserved buffers give back is the card's
+//! again, but for at most one heap. The tiles of the card's memory (`crate::sparse`, ray tracing) have
+//! heaps of their own ([`Kind::CardTiles`]): they are held for long, and
+//! among the pieces of a frame's buffers they would keep those heaps from
+//! emptying. A heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
@@ -63,8 +69,9 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
-/// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where a buffer's memory is and how it is reached. Its number is the
+/// index of its pool (`POOLS`, [`Kind::ALL`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -76,27 +83,81 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
-    /// Persistent sparse tile memory in the card's memory (`crate::sparse`).
+    /// The card's memory, for [`Tiles`] only ([`tiles`] takes them of
+    /// [`Kind::Card`] from here): pieces held for long, with heaps of their
+    /// own (module comment, "Heaps go back").
     CardTiles = 4,
 }
 
 impl Kind {
-    /// Where its heaps lie, for `crate::hostmem`.
-    fn place(self) -> crate::hostmem::Place {
-        if matches!(self, Kind::Card | Kind::CardTiles) {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        }
+    /// Every kind, by its number.
+    const ALL: [Kind; 5] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles];
+
+    /// Whether its heaps lie in the card's memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardTiles)
     }
 
-    fn heap_size(self) -> u64 {
-        if matches!(self, Kind::Card | Kind::CardTiles) && crate::cardmem::tight_vram() {
-            64 << 20
-        } else {
-            HEAP
-        }
+    /// Where its heaps lie, for `crate::hostmem`.
+    fn place(self) -> crate::hostmem::Place {
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+}
+
+/// The kinds, and the pools.
+const KINDS: usize = Kind::ALL.len();
+const _: () = assert!(Kind::CardTiles as usize == KINDS - 1, "a kind is missing from Kind::ALL");
+
+/// The size of a heap of the card's memory on a budget of 8 GiB or less.
+const TIGHT_HEAP: u64 = 64 << 20;
+
+/// The size of a heap of `kind` made now: [`HEAP`], but [`TIGHT_HEAP`] for
+/// the card's memory where its budget is 8 GiB or less (`tight`,
+/// `crate::cardmem::tight_vram`). A heap keeps its size while it lives
+/// (`Heap::size`), whatever the budget does later.
+fn heap_size(kind: Kind, tight: bool) -> u64 {
+    if tight && kind.on_card() { TIGHT_HEAP } else { HEAP }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The card's state for a test's thread, said by the test instead of
+    /// `crate::cardmem` (which would make the host's device to ask it): on
+    /// a budget of 8 GiB or less, and short of memory.
+    static CARD_SAID: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the card's budget is 8 GiB or less (`crate::cardmem::tight_vram`).
+fn tight_vram() -> bool {
+    #[cfg(test)]
+    if let Some((tight, _)) = CARD_SAID.get() {
+        return tight;
+    }
+    crate::cardmem::tight_vram()
+}
+
+/// Whether the card is too short of memory to keep an empty heap of its
+/// own as a spare ([`releases_empty`]): its budget is 8 GiB or less, or its
+/// use is past the layer's target.
+fn card_short() -> bool {
+    #[cfg(test)]
+    if let Some((_, short)) = CARD_SAID.get() {
+        return short;
+    }
+    short_of_card(crate::cardmem::tight_vram(), crate::cardmem::figures())
+}
+
+fn short_of_card(tight: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    tight || figures.is_some_and(|f| f.used > f.target())
+}
+
+/// Whether a heap of `kind` a piece's return leaves empty is released: when
+/// another heap of its kind is empty too (that one stays, the spare), and
+/// for the card's memory also when the card is short of memory
+/// ([`card_short`], asked only then: a lock and, once a frame, a call of
+/// the system's).
+fn releases_empty(kind: Kind, other_empty: bool, card_short: impl FnOnce() -> bool) -> bool {
+    other_empty || (kind.on_card() && card_short())
 }
 
 struct Heap {
@@ -124,19 +185,14 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 5]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; KINDS]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -182,7 +238,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let heap_bytes = kind.heap_size();
+    let heap_bytes = heap_size(kind, tight_vram());
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: match kind {
@@ -235,18 +291,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
+fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+/// "Heaps go back"; [`releases_empty`]).
+fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -261,12 +317,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let is_card = kind == Kind::Card as usize || kind == Kind::CardTiles as usize;
-        let drop_spare = is_card
-            && (crate::cardmem::tight_vram()
-                || crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (drop_spare || other_empty()) {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && releases_empty(kind, other_empty(), card_short) {
             pool.heaps[heap].take()
         } else {
             None
@@ -274,12 +326,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize || kind == Kind::CardTiles as usize {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -341,7 +388,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -380,7 +427,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -456,21 +503,27 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.kind, self.number, self.at, self.len);
     }
 }
 
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
-/// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
-/// has room and none can be made.
+/// of a heap of `kind` for `pool` ([`tiles_kind`]), with no buffer in it; `None` where it is
+/// larger or no heap has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = if kind == Kind::Card { Kind::CardTiles } else { kind };
+    let kind = tiles_kind(kind);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// The kind of heap a [`Tiles`] of `kind` is cut from: the card's tiles from
+/// heaps of their own ([`Kind::CardTiles`]).
+fn tiles_kind(kind: Kind) -> Kind {
+    if kind == Kind::Card { Kind::CardTiles } else { kind }
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
@@ -484,4 +537,146 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_its_pool_by_its_number() {
+        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, i, "{kind:?}");
+        }
+        assert_eq!(pools().len(), KINDS);
+    }
+
+    /// The card's tiles: heaps of their own, in the card's memory, of the
+    /// size of the card's heaps; the other kinds' tiles stay in their kind.
+    #[test]
+    fn card_tiles_are_heaps_of_their_own_in_the_cards_memory() {
+        assert_eq!(tiles_kind(Kind::Card), Kind::CardTiles);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles] {
+            assert_eq!(tiles_kind(kind), kind);
+        }
+        for kind in Kind::ALL {
+            let card = matches!(kind, Kind::Card | Kind::CardTiles);
+            assert_eq!(kind.on_card(), card, "{kind:?}");
+            let place = if card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+            assert_eq!(kind.place(), place, "{kind:?}");
+        }
+        for tight in [false, true] {
+            assert_eq!(heap_size(Kind::CardTiles, tight), heap_size(Kind::Card, tight));
+        }
+    }
+
+    /// 128 MiB heaps, but 64 MiB ones for the card's memory on a budget of
+    /// 8 GiB or less; every size whole 64 KiB steps with room for the
+    /// largest piece.
+    #[test]
+    fn heap_sizes_by_kind_and_budget() {
+        for kind in Kind::ALL {
+            assert_eq!(heap_size(kind, false), HEAP, "{kind:?}");
+            assert_eq!(heap_size(kind, true), if kind.on_card() { TIGHT_HEAP } else { HEAP }, "{kind:?}");
+            for tight in [false, true] {
+                let size = heap_size(kind, tight);
+                assert!(size.is_multiple_of(STEP) && size >= MOST, "{kind:?} {size}");
+            }
+        }
+    }
+
+    /// A heap left empty is released when another of its kind is empty (the
+    /// card's shortage is then not asked); else, for the card's memory, when
+    /// the card is short of memory (no spare kept), never for the PC's.
+    #[test]
+    fn an_empty_heap_goes_by_the_spare_and_the_cards_shortage() {
+        for kind in Kind::ALL {
+            assert!(releases_empty(kind, true, || panic!("asked with another heap empty")));
+            assert!(!releases_empty(kind, false, || false), "{kind:?}: the spare is kept");
+            assert_eq!(releases_empty(kind, false, || true), kind.on_card(), "{kind:?} short of memory");
+        }
+    }
+
+    /// The card is short on a budget of 8 GiB or less, or past the target.
+    #[test]
+    fn the_card_is_short_on_a_tight_budget_or_past_its_target() {
+        let budget = 12u64 << 30;
+        let at = |used| Some(crate::cardmem::Figures { budget, system: budget, used });
+        let target = at(0).unwrap().target();
+        assert!(!short_of_card(false, None));
+        assert!(short_of_card(true, None));
+        assert!(!short_of_card(false, at(target)));
+        assert!(short_of_card(false, at(target + 1)));
+        assert!(short_of_card(true, at(0)));
+    }
+
+    /// [`Tiles`] of the card's memory, their whole life on a device (WARP:
+    /// no card is used; the card's state is said by the test, so no host is
+    /// made). Cut from a heap of [`Kind::CardTiles`], none of [`Kind::Card`]
+    /// made for them; a second from the same heap, the fullest with room;
+    /// both given back, joined into one free piece, the heap kept as its
+    /// kind's spare. With the card short of memory, a piece cut from the
+    /// spare and given back leaves it empty and it is released; on a budget
+    /// of 8 GiB or less, a heap made is of 64 MiB, and released as empty by
+    /// its own size.
+    #[test]
+    #[ignore = "requires D3D12 (the WARP adapter is enough)"]
+    fn card_tiles_lifecycle_on_warp() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain creation.
+        let device: ID3D12Device = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("the WARP adapter");
+            let mut device = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a WARP device");
+            device.expect("a WARP device")
+        };
+        let held = |kind: Kind| pools()[kind as usize].heaps.iter().flatten().count();
+        let alive = |number: usize| pools()[Kind::CardTiles as usize].heaps[number].is_some();
+        let card_heaps = held(Kind::Card);
+        let pool = crate::hostmem::Pool::RayTracing;
+
+        // Room on the card: the spare stays.
+        CARD_SAID.set(Some((false, false)));
+        let first = tiles(&device, Kind::Card, pool, STEP).expect("a piece");
+        let second = tiles(&device, Kind::Card, pool, 2 * STEP).expect("a second piece");
+        assert_eq!((first.kind, second.kind), (Kind::CardTiles, Kind::CardTiles));
+        assert_eq!(first.number, second.number, "the fullest heap with room");
+        assert_ne!(first.at, second.at);
+        assert_eq!(held(Kind::Card), card_heaps, "no heap of the card's buffers made");
+        let number = first.number;
+        {
+            let pools = pools();
+            let h = pools[Kind::CardTiles as usize].heaps[number].as_ref().expect("the heap");
+            assert_eq!(h.size, HEAP);
+            assert_eq!(h.free_bytes, h.size - 3 * STEP);
+        }
+        drop(first);
+        drop(second);
+        {
+            let pools = pools();
+            let h = pools[Kind::CardTiles as usize].heaps[number].as_ref().expect("kept as the spare");
+            assert!(h.empty());
+            assert_eq!(h.free.len(), 1, "the free pieces joined again");
+        }
+
+        // Short of memory: the spare goes once it is empty again.
+        CARD_SAID.set(Some((false, true)));
+        let released = COUNT[3].load(Ordering::Relaxed);
+        let third = tiles(&device, Kind::Card, pool, STEP).expect("a piece of the spare");
+        assert_eq!(third.number, number, "cut from the spare");
+        drop(third);
+        assert!(!alive(number), "no spare kept short of memory");
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), released + 1);
+
+        // A budget of 8 GiB or less: a heap of 64 MiB, released by its size.
+        CARD_SAID.set(Some((true, true)));
+        let fourth = tiles(&device, Kind::Card, pool, STEP).expect("a piece of a new heap");
+        let number = fourth.number;
+        assert_eq!(pools()[Kind::CardTiles as usize].heaps[number].as_ref().expect("the heap").size, TIGHT_HEAP);
+        drop(fourth);
+        assert!(!alive(number), "an empty heap of 64 MiB is empty");
+        CARD_SAID.set(None);
+    }
 }

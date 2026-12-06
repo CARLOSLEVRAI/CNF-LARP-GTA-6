@@ -344,11 +344,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
-        )
+        let (block, small_block) =
+            crate::texheap::chosen_block_sizes().unwrap_or((crate::texheap::BLOCK, crate::texheap::BLOCK));
+        let sizes = if small_block == block {
+            format!("{} MB", mb(block))
+        } else {
+            format!("{} MB ({} MB on 4 KiB)", mb(block), mb(small_block))
+        };
+        format!("; the streamed textures' heaps: {blocks} of {sizes}, {} MB in heaps of one texture", mb(all.saturating_sub(pooled)))
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -391,6 +394,20 @@ mod tight_vram_tests {
         assert!(is_tight_budget(None, 7200 << 20));
         assert!(is_tight_budget(None, eight_gib));
         assert!(!is_tight_budget(None, eight_gib + 1));
+    }
+
+    /// The texture pools' heaps follow the 8 GiB boundary, by the live
+    /// budget or the launch's when there are no figures.
+    #[test]
+    fn texture_pool_heaps_follow_the_8_gib_boundary() {
+        let eight_gib = 8u64 << 30;
+        let tight = (16u64 << 20, 8u64 << 20);
+        let wide = (crate::texheap::BLOCK, crate::texheap::BLOCK);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(Some(eight_gib), 0)), tight);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(Some(eight_gib + 1), 0)), wide);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, eight_gib)), tight);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, eight_gib + 1)), wide);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, 0)), wide);
     }
 
     #[test]

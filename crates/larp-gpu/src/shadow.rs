@@ -3050,8 +3050,12 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        if !self.owned && self.skip_taken && crate::regions::touches_taken(from, to - from) {
-            let taken = crate::regions::taken_in(from, to);
+        // One read of the region map both decides and drives the copy: a
+        // buffer taken or let go after it is seen at the next copy, never
+        // half in this one (`taken_in` is empty, without allocating, when
+        // nothing is taken).
+        let taken = if !self.owned && self.skip_taken { crate::regions::taken_in(from, to) } else { Vec::new() };
+        if !taken.is_empty() {
             let mut copied = 0;
             for (lo, hi) in outside(from, to, taken) {
                 #[cfg(feature = "diagnostics")]

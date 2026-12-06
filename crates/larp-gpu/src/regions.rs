@@ -531,7 +531,11 @@ fn clamp_in_map(
         return None;
     }
     for align in [64usize << 10, 4usize << 10] {
-        let a_lo = (gap_lo + align - 1) & !(align - 1);
+        // A gap that starts within `align` of the top of the address space
+        // has no aligned start: that alignment is passed over.
+        let Some(a_lo) = gap_lo.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            continue;
+        };
         let a_hi = gap_hi & !(align - 1);
         if a_lo <= address && a_hi >= end && a_hi > a_lo {
             return Some((a_lo, a_hi - a_lo));
@@ -1733,6 +1737,25 @@ mod clamp_tests {
         assert_eq!(
             clamp_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000),
             None
+        );
+    }
+
+    #[test]
+    fn clamp_near_the_top_of_the_address_space_does_not_overflow() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000, (0x2000, Owner::Taken));
+        let start = usize::MAX - 0xFFF;
+        // The window's end saturates at usize::MAX; neither alignment fits, so
+        // the whole gap is kept.
+        assert_eq!(
+            clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000),
+            Some((start, usize::MAX - start))
+        );
+        // A taken buffer right below the window: the gap starts at its end.
+        map.insert(start - 0x1000, (start + 0x10, Owner::Taken));
+        assert_eq!(
+            clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000),
+            Some((start + 0x10, usize::MAX - start - 0x10))
         );
     }
 }

@@ -165,9 +165,29 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one, else — on a card whose budget is under 10 GiB — a third of that
+/// budget, else none (the title's stands). The title's budgets are sized
+/// for a console's memory and it asks the system nothing, so on an 8 GB
+/// card the unasked-for budget streams past what the card can hold beside
+/// the title's other memory and the layer's own heaps; a third leaves that
+/// memory its room while staying near the 2500 MB the setup guide
+/// recommends there. [`lower_budget`] still only ever lowers.
+fn auto_stream_budget(asked: u64, card_budget: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if card_budget == 0 || card_budget >= (10 << 30) {
+        return 0;
+    }
+    (card_budget / 3) & !0xFFFF
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio. Where the launch asked for none and the card's budget is under
+/// 10 GiB, a third of that budget is asked for instead
+/// ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -188,6 +208,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let asked = auto_stream_budget(asked, crate::cardmem::figures().map_or(0, |f| f.budget));
     if asked == 0 {
         return;
     }
@@ -198,7 +220,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+            source
         );
         return;
     }
@@ -218,9 +241,10 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        source,
         mb(0),
         mb(1)
     );
@@ -1041,4 +1065,24 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for budget always stands, whatever the card.
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30), 2000 * MIB);
+        // No ask: a third of the card's budget under 10 GiB.
+        assert_eq!(auto_stream_budget(0, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 << 30), 2 << 30);
+        // At and above the gate, and with no figures, nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 0), 0);
+    }
 }

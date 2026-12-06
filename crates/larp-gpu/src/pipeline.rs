@@ -593,6 +593,11 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Says the title's waits for pipelines since the last call (`make::wait_line`).
+pub(crate) fn wait_line(frames: usize) {
+    make::wait_line(frames);
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()

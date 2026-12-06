@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod playstation;
+mod autopilot;
 mod script;
 mod sdl;
 mod stats;
@@ -245,6 +246,21 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
         left_y: or(pad.left_y, keys.left_y),
         right_x: or(pad.right_x, keys.right_x),
         right_y: or(pad.right_y, keys.right_y),
+    }
+}
+
+/// Logs each press of the layer's own keys (F7 first person, F9 panel,
+/// F10 menu) as the poll sees it, so a report that they do nothing can be
+/// told apart: no line means the key never reached the layer (focus, the
+/// keyboard read); a line means it did and what followed did not show.
+fn note_hotkeys(keys: &[KeyState]) {
+    const KEYS: [(u8, &str); 3] = [(0x76, "F7"), (0x78, "F9"), (0x79, "F10")];
+    static HELD: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+    for (i, (vk, name)) in KEYS.into_iter().enumerate() {
+        let held = keys.iter().any(|k| k.virtual_key == vk);
+        if !HELD[i].swap(held, Ordering::Relaxed) && held {
+            tracing::info!(key = name, "layer key: pressed");
+        }
     }
 }
 
@@ -675,6 +691,7 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
+        note_hotkeys(&keys);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
@@ -807,7 +824,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(autopilot::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -872,6 +889,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
+    larp_gpu::reflex::input_sampled();
     let state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1578,13 +1596,19 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
+    /// Each change is logged: keys are read only while it holds.
     fn focused() -> bool {
+        static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
-        unsafe {
+        let ours = unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
+        };
+        if WAS.swap(u8::from(ours), std::sync::atomic::Ordering::Relaxed) != u8::from(ours) {
+            tracing::info!(ours, foreground_process = process, "keyboard: focus changed; keys are read only while the window is ours");
         }
+        ours
     }
 
 }

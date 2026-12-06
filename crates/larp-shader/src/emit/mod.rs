@@ -120,7 +120,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{computed_barycentrics, host_uses_wave32, set_computed_barycentrics, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -947,6 +947,12 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         });
+    }
+    // The position twice more, for the pixel stage's computed barycentrics
+    // where the host cannot read SV_Barycentrics (`lower::computed_barycentrics`).
+    if !pixel && lower::computed_barycentrics() && outputs.iter().any(|e| e.kind == 3) {
+        let clip = lower::clip_outputs(&outputs).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+        outputs.extend(clip);
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.

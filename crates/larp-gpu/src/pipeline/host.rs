@@ -745,6 +745,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                super::make::note_graphics_error(&e, None);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -758,6 +759,7 @@ impl HostPipeline {
                 },
             )
         };
+        let pixel_dxil = || stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(|t| t.host.dxil.as_slice());
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -781,6 +783,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    super::make::note_graphics_error(&e, None);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -843,6 +846,7 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
+                    super::make::note_graphics_error(&e, pixel_dxil());
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
@@ -951,6 +955,14 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
+        if let Err(e) = &made
+            && super::make::out_of_memory(e)
+        {
+            // Not the geometry stage's fault: made again later, with it.
+            super::make::note_graphics_error(e, pixel_dxil());
+            tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
@@ -962,6 +974,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                super::make::note_graphics_error(&e, pixel_dxil());
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;

@@ -166,6 +166,9 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
+        if res == (5120, 2160) {
+            larp_hle::set_display_size(res);
+        }
         crate::hooks::ui_pool_for_resolution(
             &hash,
             image.base(),
@@ -173,6 +176,7 @@ pub fn run(
             res,
         );
     }
+    crate::hooks::autopilot_routes(&hash, image.base());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();

@@ -1461,6 +1461,7 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
+        crate::baryprobe::run(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -11808,9 +11809,36 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
+/// The flags of a present at interval 0 ([`TEARING`]). DXGI rejects
+/// `ALLOW_TEARING` on a present with a nonzero interval, so v-sync drops it.
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    if TEARING.load(Ordering::Relaxed) && sync_interval() == 0 { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// Refreshes each present waits for: `LARP_VSYNC` (1 to 4; `on` means 1),
+/// 0 when unset. Without it every present goes out at once with tearing
+/// allowed, which tears on a fixed-refresh screen. Streamline's frame
+/// generation needs v-sync off and paces its own presents, so it keeps 0.
+pub(crate) fn sync_interval() -> u32 {
+    static INTERVAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = *INTERVAL.get_or_init(|| {
+        let interval = match std::env::var("LARP_VSYNC").ok().as_deref().map(str::trim) {
+            None | Some("" | "0" | "off" | "false" | "no") => 0,
+            Some("on" | "true" | "yes") => 1,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n @ 1..=4) => n,
+                _ => {
+                    tracing::warn!("LARP_VSYNC={v:?} is not 0 to 4 or on/off; v-sync stays off");
+                    0
+                }
+            },
+        };
+        if interval != 0 {
+            tracing::info!("v-sync (LARP_VSYNC): each present waits for {interval} refresh(es); tearing off");
+        }
+        interval
+    });
+    if crate::slfg::ready() { 0 } else { asked }
 }
 
 struct Presenter {
@@ -11984,7 +12012,25 @@ impl Meter {
                 at(&steps, 0.95),
                 at(&steps, 1.0),
             );
+            // A slow stretch (median over 50 ms): where the system has put
+            // the process's memory right now. One play session ran at 3 to
+            // 15 fps for 2.5 minutes with 4 GB of it in the PC's memory, and
+            // recovered with the 4 GB still there: which of the two groups
+            // grew or shrank across such a stretch is what tells streaming
+            // apart from a scene that is simply heavy.
+            if at(&times, 0.5) > 50.0
+                && let Some([own, shared]) = host().and_then(Host::video_memory_groups)
+            {
+                tracing::info!(
+                    card_budget_mb = own[0] >> 20,
+                    card_used_mb = own[1] >> 20,
+                    shared_budget_mb = shared[0] >> 20,
+                    shared_used_mb = shared[1] >> 20,
+                    "slow frames: video memory as the system counts it for this process"
+                );
+            }
         }
+        crate::pipeline::wait_line(times.len());
         times.clear();
         self.intervals = times;
     }
@@ -12563,7 +12609,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(p.swap_chain.Present(sync_interval(), present_flags()));
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -12724,6 +12770,12 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+static ON_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_window_close(close: fn()) {
+    let _ = ON_WINDOW_CLOSE.set(close);
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
@@ -13465,6 +13517,15 @@ extern "system" fn window_proc(
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // CloseMainWindow sends WM_CLOSE directly. Both the fallback window
+    // and the title window must suspend the game before losing the HWND.
+    if message == WM_CLOSE
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && let Some(close) = ON_WINDOW_CLOSE.get()
+    {
+        close();
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));

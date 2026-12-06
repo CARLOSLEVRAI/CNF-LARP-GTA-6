@@ -13533,6 +13533,13 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // The window thread owns the display request; sync after the presentation HWND is bound.
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                WM_APP_DISPLAY_AWAKE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -14322,6 +14329,8 @@ pub(crate) fn transition(
     }
 }
 
+const WM_APP_DISPLAY_AWAKE: u32 = 0x8000 + 0x4E;
+
 thread_local! {
     /// The display request belongs to the thread that owns the host window.
     static DISPLAY_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -14348,30 +14357,45 @@ fn window_is_foreground(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
 }
 
-fn display_state(message: u32, wparam: usize, foreground: bool, not_minimized: bool) -> Option<bool> {
+fn display_state(
+    message: u32,
+    wparam: usize,
+    shown: bool,
+    foreground: bool,
+    not_minimized: bool,
+) -> Option<bool> {
+    if !shown {
+        return None;
+    }
     match message {
         WM_ACTIVATE => Some((wparam & 0xFFFF) != WA_INACTIVE as usize && not_minimized),
         WM_SIZE => Some(wparam != SIZE_MINIMIZED as usize && foreground),
-        WM_NCDESTROY => Some(false),
+        WM_APP_DISPLAY_AWAKE => Some(foreground),
+        WM_DESTROY | WM_NCDESTROY => Some(false),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod display_power_tests {
-    use super::display_state;
-    use windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_NCDESTROY, WM_SIZE};
+    use super::{display_state, WM_APP_DISPLAY_AWAKE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ACTIVATE, WM_DESTROY, WM_NCDESTROY, WM_SIZE,
+    };
 
     #[test]
-    fn display_request_follows_activation_minimize_restore_and_destroy() {
-        assert_eq!(display_state(WM_ACTIVATE, 1, false, true), Some(true));
-        assert_eq!(display_state(WM_ACTIVATE, 0, false, true), Some(false));
-        assert_eq!(display_state(WM_ACTIVATE, 1, false, false), Some(false));
-        assert_eq!(display_state(WM_SIZE, 1, false, false), Some(false));
-        assert_eq!(display_state(WM_SIZE, 0, true, false), Some(true));
-        assert_eq!(display_state(WM_SIZE, 0, false, false), Some(false));
-        assert_eq!(display_state(WM_NCDESTROY, 0, false, false), Some(false));
-        assert_eq!(display_state(0x000F, 0, false, false), None);
+    fn display_request_is_scoped_to_the_presentation_window_and_its_lifecycle() {
+        assert_eq!(display_state(WM_ACTIVATE, 1, true, false, true), Some(true));
+        assert_eq!(display_state(WM_ACTIVATE, 0, true, false, true), Some(false));
+        assert_eq!(display_state(WM_ACTIVATE, 1, true, false, false), Some(false));
+        assert_eq!(display_state(WM_SIZE, 1, true, false, false), Some(false));
+        assert_eq!(display_state(WM_SIZE, 0, true, true, false), Some(true));
+        assert_eq!(display_state(WM_SIZE, 0, true, false, false), Some(false));
+        assert_eq!(display_state(WM_APP_DISPLAY_AWAKE, 0, true, true, false), Some(true));
+        assert_eq!(display_state(WM_DESTROY, 0, true, false, false), Some(false));
+        assert_eq!(display_state(WM_NCDESTROY, 0, true, false, false), Some(false));
+        assert_eq!(display_state(WM_ACTIVATE, 1, false, true, true), None);
+        assert_eq!(display_state(0x000F, 0, true, false, false), None);
     }
 }
 
@@ -14383,9 +14407,6 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .spawn(move || {
             let made = make_window(width, height);
             let ok = made.is_ok();
-            if let Ok(hwnd) = &made {
-                set_display_required(window_is_foreground(*hwnd));
-            }
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
                 pump();
@@ -14405,10 +14426,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let foreground = message == WM_SIZE && window_is_foreground(hwnd);
+    let shown = hwnd.0 as usize == SHOWN_IN.load(Ordering::Acquire);
+    let foreground = matches!(message, WM_SIZE | WM_APP_DISPLAY_AWAKE)
+        && window_is_foreground(hwnd);
     let not_minimized = message == WM_ACTIVATE && unsafe { !IsIconic(hwnd).as_bool() };
-    if let Some(required) = display_state(message, wparam.0, foreground, not_minimized) {
+    if let Some(required) = display_state(message, wparam.0, shown, foreground, not_minimized) {
         set_display_required(required);
+    }
+    if message == WM_APP_DISPLAY_AWAKE {
+        return LRESULT(0);
     }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);

@@ -83,6 +83,47 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
 
+/// `LARP_AIM_PROBE=1`: logs the look block's fields while aiming, a few
+/// times a second, to find where the title keeps its aim assist.
+static AIM_PROBE: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_AIM_PROBE").is_ok_and(|v| v.trim() == "1"));
+static AIM_PROBE_LAST_US: AtomicU64 = AtomicU64::new(0);
+/// When the motion was last added to a block, for the stick deflection it
+/// stands for (`aim_assist_hint`).
+static HINT_LAST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the look block (`LARP_AIM_PROBE=1`) while aiming, at most every 200 ms.
+fn probe(block: u64, route: &str) {
+    if !*AIM_PROBE || !mouse::aiming() {
+        return;
+    }
+    let now = now_us();
+    let last = AIM_PROBE_LAST_US.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 200_000
+        || AIM_PROBE_LAST_US.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: `block` is the live `LookInputBlock` the title just filled
+    // (at least `+0x3c4`, which `look_pull` reads).
+    let f = |off: usize| unsafe { (block as *const u8).add(off).cast::<f32>().read_unaligned() };
+    let v = |off: usize| [f(off), f(off + 4), f(off + 8), f(off + 12)];
+    let active = unsafe { (block as *const u8).add(0x94).read() };
+    tracing::info!(
+        route,
+        out = ?v(0x00),
+        stick = ?v(0x10),
+        mul20 = ?v(0x20),
+        zoom30 = ?v(0x30),
+        v40 = ?v(0x40),
+        v50 = ?v(0x50),
+        v70 = ?[f(0x70), f(0x74)],
+        stick2 = f(0x8c),
+        active,
+        f3c0 = f(0x3c0),
+        "aim probe: look block"
+    );
+}
+
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -204,15 +245,31 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        probe(block, "stick");
         return;
     }
+    probe(block, "direct");
     let (dx, dy) = take_motion(block as usize);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = *CAMERA_SENS * mouse::look_sensitivity() * mouse::aim_factor();
+        // The stick deflection this motion stands for, squared as the
+        // title keeps it at `+0x8c` (|stick|², `look_pull`): the mouse's
+        // stick path's scale (~800 counts a second at sensitivity 1 is full
+        // deflection). Full deflection when `aim_assist_hint` is off.
+        let deflection2 = if mouse::aim_assist_hint() {
+            let now = now_us();
+            let last = HINT_LAST_US.swap(now, Ordering::Relaxed);
+            let dt = (now.saturating_sub(last) as f32 / 1e6).clamp(0.002, 0.05);
+            let counts_per_s = (dx as f32).hypot(dy as f32) / dt;
+            let d = (counts_per_s * mouse::look_sensitivity() * mouse::aim_factor() * 0.00125).min(1.0);
+            d * d
+        } else {
+            1.0
+        };
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -233,7 +290,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(deflection2);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
         }

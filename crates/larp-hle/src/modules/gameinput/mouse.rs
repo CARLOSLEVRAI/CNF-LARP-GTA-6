@@ -67,6 +67,21 @@ static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
+/// `aim_sensitivity` (`LARP_AIM_SENS`): the look speed's factor while aiming
+/// on foot (1.0, the default, leaves it as it is).
+static AIM_SENS_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// `aim_assist = stick` (`LARP_AIM_ASSIST`): under the direct camera, the
+/// mouse turns the right stick while aiming on foot, so the title's aim
+/// assist (snap, slow-down on a target, tracking), which works on the
+/// stick's input inside the look update, applies to it as to a pad's.
+static AIM_VIA_STICK: AtomicBool = AtomicBool::new(false);
+/// `aim_assist_hint = 1` (`LARP_AIM_ASSIST_HINT`): the direct camera tells
+/// the title the stick deflection its motion stands for (`mousehook`), not
+/// full deflection on every move.
+static AIM_ASSIST_HINT: AtomicBool = AtomicBool::new(false);
+/// Aiming on foot now: the left trigger held, not at the wheel, captured,
+/// no weapon wheel (the 8 ms poll, [`mnk_pad`]).
+static AIMING: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +148,22 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether the player aims on foot now ([`AIMING`]).
+pub fn aiming() -> bool {
+    AIMING.load(Ordering::Relaxed)
+}
+
+/// The look speed's factor now: `aim_sensitivity` while aiming, else 1.
+pub fn aim_factor() -> f32 {
+    if aiming() { f32::from_bits(AIM_SENS_BITS.load(Ordering::Relaxed)) } else { 1.0 }
+}
+
+/// Whether the direct camera reports the motion's stick deflection ([`AIM_ASSIST_HINT`]).
+pub fn aim_assist_hint() -> bool {
+    let _ = load_config();
+    AIM_ASSIST_HINT.load(Ordering::Relaxed)
 }
 
 const MIN_SENS: f32 = 0.05;
@@ -791,6 +822,30 @@ fn store() -> &'static Mutex<LiveStore> {
         }
         if let Some(v) = custom.get("keyboard_driving") {
             keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        }
+        // Aiming: the environment over `controls.ini`.
+        {
+            let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+            let setting = |env_key: &str, ini_key: &str| env(env_key).or_else(|| custom.get(ini_key).cloned());
+            let flag = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            if let Some(v) = setting("LARP_AIM_SENS", "aim_sensitivity")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.05..=4.0).contains(v))
+            {
+                AIM_SENS_BITS.store(v.to_bits(), Ordering::Relaxed);
+            }
+            if let Some(v) = setting("LARP_AIM_ASSIST", "aim_assist") {
+                AIM_VIA_STICK.store(v.eq_ignore_ascii_case("stick"), Ordering::Relaxed);
+            }
+            if let Some(v) = setting("LARP_AIM_ASSIST_HINT", "aim_assist_hint") {
+                AIM_ASSIST_HINT.store(flag(&v), Ordering::Relaxed);
+            }
+            tracing::info!(
+                aim_sensitivity = f32::from_bits(AIM_SENS_BITS.load(Ordering::Relaxed)),
+                aim_assist = if AIM_VIA_STICK.load(Ordering::Relaxed) { "stick" } else { "direct" },
+                aim_assist_hint = AIM_ASSIST_HINT.load(Ordering::Relaxed),
+                "mouse & keyboard: aiming"
+            );
         }
 
         let bindings = Arc::new(build_bindings(&custom));
@@ -1662,10 +1717,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    let was_rs_mouse = RIGHT_STICK_MOUSE_ACTIVE.swap(rs_mouse_held, Ordering::Relaxed);
-    if rs_mouse_held && !was_rs_mouse {
-        crate::mousehook::clear_motion();
-    }
 
     let driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
         && crate::vehicle::keyboard_driving()
@@ -1710,6 +1761,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
+    // Aiming on foot (the left trigger, before the map's clicks add theirs).
+    // With `aim_assist = stick` the mouse then turns the right stick, as
+    // under the Alt hold, so the title's aim assist works on it.
+    let aiming = captured && !driving && !wheel_open && left_trigger > 0.5;
+    AIMING.store(aiming, Ordering::Relaxed);
+    let aim_stick = direct_active && aiming && AIM_VIA_STICK.load(Ordering::Relaxed);
+    let stick_route = rs_mouse_held || aim_stick;
+    let was_stick_route = RIGHT_STICK_MOUSE_ACTIVE.swap(stick_route, Ordering::Relaxed);
+    if stick_route && !was_stick_route {
+        crate::mousehook::clear_motion();
+    }
+
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
     let map = crate::mapmouse::pad();
@@ -1733,11 +1796,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01) * aim_factor();
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
-    let (mut rx, mut ry) = if !rs_mouse_held && crate::mousehook::camera_live() {
+    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, while
+    // holding `right_stick_mouse` (Alt) for minigames, and while aiming with
+    // `aim_assist = stick` it stays here.
+    let (mut rx, mut ry) = if !stick_route && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))

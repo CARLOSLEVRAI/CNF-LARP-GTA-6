@@ -8,15 +8,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+fn replace_prefix_user_ci(input: &str, prefix: &str, user: &str) -> String {
+    let needle_lower = format!("{prefix}{user}").to_ascii_lowercase();
+    let needle_len = needle_lower.len();
+    if needle_len == 0 || input.len() < needle_len {
+        return input.to_owned();
+    }
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i <= input.len() - needle_len {
+        let boundary = matches!(
+            input.as_bytes().get(i + needle_len),
+            None | Some(b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b';' | b',' | b')')
+        );
+        if boundary && lower.as_bytes()[i..i + needle_len] == *needle_lower.as_bytes() {
+            out.push_str(&input[i..i + prefix.len()]);
+            out.push_str("<user>");
+            i += needle_len;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.push_str(&input[i..]);
+    out
+}
+
 fn sanitize_text_for(input: &str, users: &[&str]) -> String {
     let mut out = input.to_owned();
     for &user in users {
         if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
-            out = out.replace(&format!("\\home\\{user}"), "\\home\\<user>");
-            out = out.replace(&format!("/home/{user}"), "/home/<user>");
+            for prefix in ["\\users\\", "/users/", "\\home\\", "/home/"] {
+                out = replace_prefix_user_ci(&out, prefix, user);
+            }
         }
     }
     out
@@ -195,18 +221,6 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // 4. Wine/runtime logs in Config::load().data_dir (`larp.log`, `stalls.log`)
-    let runtime_data_dir = larp_core::Config::load()
-        .ok()
-        .map(|cfg| cfg.data_dir)
-        .unwrap_or_else(|| data_dir.clone());
-    for fname in ["larp.log", "stalls.log"] {
-        let p = runtime_data_dir.join(fname);
-        if p.is_file() {
-            add_file(format!("data/{fname}"), &p);
-        }
-    }
-
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -288,11 +302,11 @@ mod encoding_tests {
 
     #[test]
     fn sanitize_text_redacts_windows_and_wine_home_paths() {
-        let input = r"win=C:\Users\alice\Larp wine=Z:\home\bob\games\larp.exe unix=/home/bob/.cache/larp";
+        let input = r"win=C:\Users\alice\Larp wine_profile=C:\users\bob\AppData\Local\larp\data\larp.log wine=Z:\home\bob\games\larp.exe unix=/home/bob/.cache/larp keep=/home/bobby/file";
         let got = sanitize_text_for(input, &["alice", "bob"]);
         assert_eq!(
             got,
-            r"win=C:\Users\<user>\Larp wine=Z:\home\<user>\games\larp.exe unix=/home/<user>/.cache/larp"
+            r"win=C:\Users\<user>\Larp wine_profile=C:\users\<user>\AppData\Local\larp\data\larp.log wine=Z:\home\<user>\games\larp.exe unix=/home/<user>/.cache/larp keep=/home/bobby/file"
         );
     }
 }

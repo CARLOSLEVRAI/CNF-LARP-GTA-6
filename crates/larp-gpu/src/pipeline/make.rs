@@ -29,82 +29,13 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
-
-/// Whether this run is an offline `LARP_PRELOAD` warmup that exits before
-/// gameplay (`LARP_PRELOAD` set to anything other than `"0"`, matching
-/// upstream's exact check in [`progress`]).
-fn preload_run() -> bool {
-    std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0")
-}
-
-/// Upper bound on previously-used graphics pipelines loaded from
-/// `used-pipelines.txt` (most recently first seen, since the file only appends
-/// new keys), bounding resident memory across long multi-area sessions.
-const PRELOAD_USED_MAX: usize = 12_000;
-
-/// Wine-only switch for `LARP_PRELOAD_USED`: enabled under Wine unless this is
-/// an offline `LARP_PRELOAD` run or `LARP_PRELOAD_USED` is `0`/`off`.
-/// Always false on native Windows so native behavior is byte-for-byte unchanged.
-fn preload_used_switch(value: Option<&str>, on_wine: bool, offline_preload: bool) -> bool {
-    if !on_wine || offline_preload {
-        return false;
-    }
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-}
-
-/// Whether graphics pipelines used in earlier runs are preloaded and kept
-/// across parallel workers at startup (Wine-only; `LARP_PRELOAD_USED=0`/`off`
-/// disables; always off on native Windows and during offline `LARP_PRELOAD` runs).
-fn preload_used_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        preload_used_switch(
-            std::env::var("LARP_PRELOAD_USED").ok().as_deref(),
-            crate::host::on_wine(),
-            preload_run(),
-        )
-    })
-}
-
-#[cfg(test)]
-mod preload_used_tests {
-    use super::preload_used_switch;
-
-    #[test]
-    fn preload_used_switch_is_wine_only_and_trims() {
-        assert!(preload_used_switch(None, true, false));
-        assert!(preload_used_switch(Some(""), true, false));
-        assert!(preload_used_switch(Some("1"), true, false));
-        assert!(!preload_used_switch(Some(" 0 "), true, false));
-        assert!(!preload_used_switch(Some("OFF"), true, false));
-        assert!(!preload_used_switch(None, false, false));
-        assert!(!preload_used_switch(Some("1"), false, false));
-        assert!(!preload_used_switch(Some("on"), false, false));
-        assert!(!preload_used_switch(None, true, true));
-        assert!(!preload_used_switch(Some("1"), true, true));
-    }
-}
-
-/// Keys of up to [`PRELOAD_USED_MAX`] graphics pipelines drawn in earlier runs
-/// (`super::created::used`, most recently first seen). Empty when
-/// [`preload_used_enabled`] is false.
-fn used_before_set() -> &'static HashSet<String> {
-    static USED: OnceLock<HashSet<String>> = OnceLock::new();
-    USED.get_or_init(|| {
-        if preload_used_enabled() {
-            super::created::used(PRELOAD_USED_MAX)
-        } else {
-            HashSet::new()
-        }
-    })
-}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -114,8 +45,6 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
-    /// Whether an earlier run actually drew or dispatched with this pipeline.
-    used_before: bool,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -145,14 +74,12 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
-        let used_before = used_before_set().contains(&key);
         Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
-            used_before,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -166,15 +93,12 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
-        let key = quad_key(&base.key);
-        let used_before = used_before_set().contains(&key);
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
-            key,
-            used_before,
+            key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -220,11 +144,14 @@ impl Pending {
                 made
             }
         };
-        // Under Wine (`preload_used_enabled()`), up to `PRELOAD_USED_MAX`
-        // graphics pipelines drawn in earlier runs are preloaded and kept in
-        // parallel instead of skipped during warmup. Compute pipelines always
-        // keep upstream's exact behavior: never skipped and always kept.
-        let warming = !self.computes() && !self.used_before && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A graphics pipeline nothing has asked for is made only for its
+        // blob (released below), so not at all when its blob is there
+        // already (`super::blobs::unless_on_disk`): at a start after the
+        // first, the listed ones were all read and created from their blobs
+        // and released again, 102,687 in 43 to 47 s of the menu's hold
+        // (two runs: 17 GB of blobs read). A draw asking for it
+        // since makes it now; one asking later finds it released.
+        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -247,19 +174,16 @@ impl Pending {
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let keep = self.asked.load(Ordering::Relaxed) != u64::MAX || self.used_before;
-            if !keep {
+            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
-            keep
+            asked
         };
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if made.is_some() && !compute && self.used_before && self.asked.load(Ordering::Relaxed) == u64::MAX {
-                PRELOADED_USED.fetch_add(1, Ordering::Relaxed);
-            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -386,7 +310,6 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
-static PRELOADED_USED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
@@ -409,16 +332,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some(base) = &p.base
     {
-        // Under Wine, record non-compute graphics pipelines so the next start
-        // preloads them in parallel; compute pipelines are already always kept.
-        if preload_used_enabled() && !p.computes() {
-            super::created::note_used(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
+        // The next start makes the variant with its pipeline ([`listed`]).
+        super::created::note_quad(&base.key);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1101,7 +1018,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
-                    if preload_run() {
+                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
                 }
@@ -1535,7 +1452,6 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
-            preloaded_used = PRELOADED_USED.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),

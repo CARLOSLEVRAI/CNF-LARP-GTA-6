@@ -168,7 +168,9 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        let image_size = image.info().size_of_image as usize;
+        larp_hle::modules::gameinput::install_dualsense_triggers(image_size);
+        larp_hle::modules::gameinput::install_dualsense_haptics(image_size);
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();

@@ -27,13 +27,29 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+/// Retained `Journal::found` capacity during steady-state askings (128 KiB
+/// on 64-bit, covering 64 MiB of 4 KiB pages without reallocating).
+const FOUND_RETAIN: usize = 16_384;
+/// Hard cap on retained `Journal::found` capacity (matches [`AHEAD_MAX`]'s
+/// 1 GiB range: 2 MiB on 64-bit).
+const FOUND_MAX: usize = AHEAD_MAX * (PAGE / KERNEL_PAGE);
+/// Askings with `count <= FOUND_RETAIN` before shrinking a spiked buffer.
+const FOUND_STALE_ASKS: u32 = 256;
+/// `Journal::written` length at which dead (`MEM_FREE`) or unguarded view
+/// entries are swept.
+const WRITTEN_CAP: usize = 16_384;
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Next `written.len()` at which dead entries are pruned.
+    written_prune_at: usize,
     /// Room for the kernel's answer.
     found: Vec<usize>,
+    /// Askings since `found` last needed more than [`FOUND_RETAIN`] entries.
+    found_stale: u32,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -48,7 +64,9 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    written_prune_at: WRITTEN_CAP,
     found: Vec::new(),
+    found_stale: 0,
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
@@ -269,6 +287,109 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     ask_run(j, b);
 }
 
+/// Ensures `j.found` has at least `count` slots and tracks whether capacity
+/// above [`FOUND_RETAIN`] is still needed.
+fn prepare_found(j: &mut Journal, count: usize) {
+    if j.found.len() < count {
+        j.found.resize(count, 0);
+    }
+    if count > FOUND_RETAIN {
+        j.found_stale = 0;
+    } else if j.found.capacity() > FOUND_RETAIN {
+        j.found_stale = j.found_stale.saturating_add(1);
+    }
+}
+
+/// Shrinks `j.found` back to [`FOUND_MAX`] after spikes, or to
+/// [`FOUND_RETAIN`] after [`FOUND_STALE_ASKS`] small askings.
+fn trim_found(j: &mut Journal) {
+    let cap = j.found.capacity();
+    let target = if cap > FOUND_RETAIN && j.found_stale >= FOUND_STALE_ASKS {
+        j.found_stale = 0;
+        Some(FOUND_RETAIN)
+    } else if cap > FOUND_MAX {
+        Some(FOUND_MAX.max(FOUND_RETAIN))
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        j.found.truncate(target);
+        j.found.shrink_to(target);
+    }
+}
+
+/// Records kernel-reported 4 KiB page addresses `&j.found[..count]` into
+/// `j.written` at asking `now` (folded to 64 KiB pages) and trims `j.found`.
+fn record_found(j: &mut Journal, count: usize, now: u64) {
+    let Journal { found, written, .. } = j;
+    let mut last_page = usize::MAX;
+    for &at in &found[..count] {
+        let page = at / PAGE;
+        if page != last_page {
+            last_page = page;
+            written.insert(page, now);
+        }
+    }
+    trim_found(j);
+}
+
+/// Discards journal entries for address ranges that are now unallocated
+/// (`MEM_FREE`) or unguarded view memory once `j.written` grows past
+/// `written_prune_at`. Live write-watched entries are never dropped, because
+/// the kernel dirty bits they mirror were already reset.
+fn prune_written(j: &mut Journal) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    let mut dead = Vec::new();
+    let mut maybe_views = Vec::new();
+    let mut next_page = 0usize;
+    while let Some((&page, _)) = j.written.range(next_page..).next() {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = crate::vmcalls::timed(
+            || unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) },
+            |_| crate::vmcalls::Vm::Query,
+        );
+        let reg_end = if n == 0 {
+            page.saturating_add(1)
+        } else {
+            (info.BaseAddress as usize)
+                .saturating_add(info.RegionSize)
+                .div_ceil(PAGE)
+                .max(page.saturating_add(1))
+        };
+        if n == 0 || info.State == MEM_FREE {
+            dead.extend(j.written.range(page..reg_end).map(|(&p, _)| p));
+        } else if info.Type == MEM_MAPPED {
+            maybe_views.extend(j.written.range(page..reg_end).map(|(&p, _)| p));
+        }
+        if reg_end <= page {
+            break;
+        }
+        next_page = reg_end;
+    }
+    for page in dead {
+        j.written.remove(&page);
+    }
+    if !maybe_views.is_empty() {
+        let cutoff = j.asked.min(j.ahead_asked);
+        let g = guards();
+        for page in maybe_views {
+            let unguarded = !g.views.contains(&page)
+                && !g.protected.contains(&page)
+                && !g.clean.contains(&page)
+                && !g.absent.contains(&page)
+                && !g.hot.contains_key(&page);
+            if unguarded && j.written.get(&page).is_some_and(|&when| when < cutoff) {
+                j.written.remove(&page);
+            }
+        }
+    }
+    j.written_prune_at = (j.written.len() + WRITTEN_CAP / 2).max(WRITTEN_CAP);
+}
+
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
@@ -277,7 +398,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    prepare_found(j, count);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -298,6 +419,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
     if failed {
+        trim_found(j);
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -308,14 +430,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
+    record_found(j, count, now);
+    if j.written.len() >= j.written_prune_at {
+        prune_written(j);
     }
     true
 }
@@ -371,7 +488,6 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         ));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -379,6 +495,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let view = known_view(&guards(), first);
     if view {
         crate::vmcalls::spared();
+    } else {
+        prepare_found(j, count);
     }
     // SAFETY: the answer buffer holds `count` entries.
     let failed = view || crate::vmcalls::timed(
@@ -401,6 +519,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     let guarded = if failed {
         count = 0;
+        if !view {
+            trim_found(j);
+        }
         #[cfg(feature = "diagnostics")]
         let guarding = std::time::Instant::now();
         let written = guard(first * PAGE, last * PAGE);
@@ -419,21 +540,18 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
+    if !failed {
+        record_found(j, count, now);
     }
     for page in guarded {
-        written.insert(page, now);
+        j.written.insert(page, now);
+    }
+    if j.written.len() >= j.written_prune_at {
+        prune_written(j);
     }
     Some((
         now,
-        written
+        j.written
             .range(first..last)
             .map(|(&p, &w)| (p, w))
             .collect(),
@@ -1551,6 +1669,14 @@ fn unguarded(at: usize, len: usize) {
     if crate::writers::observing() {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
     }
+    let mut j = journal_write();
+    if len > 0 {
+        let pages: Vec<usize> = j.written.range(range.clone()).map(|(&p, _)| p).collect();
+        for page in pages {
+            j.written.remove(&page);
+        }
+        j.ahead.retain(|&(a, b)| b <= range.start || range.end <= a);
+    }
     let mut g = guards();
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
@@ -1571,9 +1697,14 @@ fn unguarded(at: usize, len: usize) {
         }
     }
     let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
-    for block in blocks {
+    for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+    }
+    // `g` now excludes any concurrent `guard_view` on `range`, so `j` can
+    // be released before `release_aliases` runs `VirtualProtect`.
+    drop(j);
+    for block in blocks {
         // Its aliases elsewhere still show the old pages, read-only by us.
         let _opened = release_aliases(&mut g, block);
         #[cfg(feature = "diagnostics")]

@@ -176,15 +176,24 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
 fi
 
 if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  # Frame generation and ray reconstruction: the release's own copies in bin/dlss when it has them,
+  # as they match its nvngx_dlss.dll (the driver's Wine copies can be older: 310.2.1 next to
+  # 310.9.16 failed every DLSS-G evaluation with 0xbad00005, invalid parameter). An earlier
+  # link to the driver's copy is replaced; one to elsewhere (the user's own) is kept.
+  release_dlss_dir="$REPO_ROOT/bin/dlss"
   nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
-  if [[ -n "$nv_wine_dir" ]]; then
-    for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ ! -e "$LARP_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
-        ln -s "$nv_wine_dir/$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-        printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
+  for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
+    link="$LARP_LINUX_DLSS_DIR/$dll"
+    if [[ -f "$release_dlss_dir/$dll" ]]; then
+      if [[ ! -e "$link" ]] || { [[ -L "$link" && -n "$nv_wine_dir" ]] && [[ "$(readlink "$link")" == "$nv_wine_dir/"* ]]; }; then
+        ln -sfn "$(larp_abspath "$release_dlss_dir/$dll")" "$link"
+        printf 'Linked %s -> %s\n' "$link" "$(larp_abspath "$release_dlss_dir/$dll")"
       fi
-    done
-  fi
+    elif [[ -n "$nv_wine_dir" && ! -e "$link" && -e "$nv_wine_dir/$dll" ]]; then
+      ln -s "$nv_wine_dir/$dll" "$link"
+      printf 'Linked %s -> %s\n' "$link" "$nv_wine_dir/$dll"
+    fi
+  done
 
   dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
   if [[ -n "$dlss_src" ]]; then

@@ -93,6 +93,9 @@ fn figure(a: &AtomicU32) -> f32 {
 /// (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
+/// The frames frame generation shows for each of the title's (1: none), as the painting last saw it.
+static SHOWN: AtomicU32 = AtomicU32::new(1);
+
 /// The usual frame time (the median of the last 30 s), as f32 bits: figured by the painting thread
 /// at each painting, read by the presents to mark a stutter.
 static USUAL: AtomicU32 = AtomicU32::new(0);
@@ -101,8 +104,9 @@ static USUAL: AtomicU32 = AtomicU32::new(0);
 struct Recorder {
     start: Instant,
     /// The last 30 s of frames: when it ended (ms since `start`), its time,
-    /// whether it was a stutter, whether it counts.
-    frames: VecDeque<(f64, f32, bool, bool)>,
+    /// whether it was a stutter, whether it counts, and the frames frame generation showed for it
+    /// (kept with it: a change of the multiplier is not applied to the frames before).
+    frames: VecDeque<(f64, f32, bool, bool, u8)>,
     /// The last minute's counted frame times, and the session's histogram.
     minute: VecDeque<(f64, f32)>,
     session: Vec<u32>,
@@ -129,6 +133,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     }
     let r = held.get_or_insert_with(|| {
         USUAL.store(0, Ordering::Relaxed);
+        SHOWN.store(1, Ordering::Relaxed);
         Recorder {
             start: Instant::now(),
             frames: VecDeque::new(),
@@ -154,7 +159,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
         let counted = now >= WARM_MS;
         let usual = f32::from_bits(USUAL.load(Ordering::Relaxed));
         let red = counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
-        r.frames.push_back((now, ms, red, counted));
+        r.frames.push_back((now, ms, red, counted, SHOWN.load(Ordering::Relaxed).max(1) as u8));
         while r.frames.front().is_some_and(|f| now - f.0 > GRAPH_MS) {
             r.frames.pop_front();
         }
@@ -362,13 +367,14 @@ impl Recorder {
         };
         let usual = self.usual();
         USUAL.store(usual.to_bits(), Ordering::Relaxed);
-        let shown = if times > 1 { times as u8 } else { 1 };
+        // (Read by the frames from now on; each one keeps the number it was noted with.)
+        SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         let rate30 = paint::rates(
             now,
             usual,
             self.frames
                 .iter()
-                .map(|&(at, ms, red, c)| (at, ms, red, c, shown)),
+                .copied(),
         );
         let (w, h) = output();
         let host = crate::host::host();
@@ -721,7 +727,7 @@ pub(crate) mod tests {
             at += f64::from(ms);
             let counted = at >= WARM_MS;
             let red = counted && ms > 33.0;
-            r.frames.push_back((at, ms, red, counted));
+            r.frames.push_back((at, ms, red, counted, 1));
             while r.frames.front().is_some_and(|f| at - f.0 > GRAPH_MS) {
                 r.frames.pop_front();
             }

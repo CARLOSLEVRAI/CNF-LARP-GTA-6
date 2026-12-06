@@ -1384,6 +1384,13 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Pipelines waiting from which a worker takes its next one on all of the
+/// process's processors, not only those `LARP_WORKERS_APART` leaves it
+/// ([`crate::host::worker_thread`]): the menu's hold of the pipelines of
+/// earlier runs (tens of thousands after a change of the translation, which
+/// the driver compiles anew) is not worth sparing the title's cores for.
+const WIDE_BACKLOG: u64 = 1000;
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1418,6 +1425,7 @@ fn workers() -> bool {
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
+                        crate::host::worker_thread(waiting() >= WIDE_BACKLOG);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();

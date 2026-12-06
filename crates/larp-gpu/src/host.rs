@@ -1718,6 +1718,24 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What each of the layer's pipeline workers calls before each pipeline it
+/// makes (`larp-hle`'s placement with `LARP_WORKERS_APART`: binds it off
+/// the title's cores, or, `true`: while many wait, on all of them).
+static ON_WORKER_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what each pipeline worker calls before each pipeline.
+pub fn on_worker_thread(start: fn(bool)) {
+    let _ = ON_WORKER_THREAD.set(start);
+}
+
+/// Called by each pipeline worker before each pipeline (`pipeline::make`);
+/// `wide`: many wait.
+pub(crate) fn worker_thread(wide: bool) {
+    if let Some(start) = ON_WORKER_THREAD.get() {
+        start(wide);
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).

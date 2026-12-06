@@ -50,6 +50,13 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! `LARP_WORKERS_APART=1` (with `fast`): the layer's pipeline workers are
+//! bound to the process's processors that the title's threads are not on
+//! (on a processor with cores of two kinds, its slower ones), so that the
+//! compiles of the pipelines met in the world do not share a core's two
+//! hardware threads with the title's threads. Unset, they run on all of
+//! them, as every other thread does.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -231,6 +238,9 @@ fn mode() -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if workers_apart().is_some() {
+            larp_gpu::on_worker_thread(worker_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
@@ -317,6 +327,79 @@ pub fn title_thread() {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// With `LARP_WORKERS_APART=1` (the module's text): the process's
+/// processors that [`bound_to`] leaves out, where there are any.
+fn workers_apart() -> Option<usize> {
+    static APART: OnceLock<Option<usize>> = OnceLock::new();
+    *APART.get_or_init(|| {
+        if !std::env::var("LARP_WORKERS_APART").is_ok_and(|v| v.trim() == "1") {
+            return None;
+        }
+        let bound = bound_to()?;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let rest = allowed & !bound;
+        if rest == 0 {
+            tracing::info!("thread placement: LARP_WORKERS_APART: no processor is left beside the title's; not bound");
+            return None;
+        }
+        tracing::info!(
+            workers = listed(rest as u64),
+            title = listed(bound as u64),
+            "thread placement: the layer's pipeline workers are bound to the processors the title's threads are not on \
+             (LARP_WORKERS_APART)"
+        );
+        Some(rest)
+    })
+}
+
+/// Workers bound apart so far, and binds refused.
+static WORKERS_BOUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The process's processors (its affinity mask), for a pipeline worker
+/// while many pipelines wait.
+fn all_processors() -> usize {
+    static ALL: OnceLock<usize> = OnceLock::new();
+    *ALL.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 { usize::MAX } else { allowed }
+    })
+}
+
+thread_local! {
+    /// How the calling pipeline worker is bound: none yet, apart, or wide.
+    static WORKER_WIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Binds the calling pipeline worker before a pipeline ([`workers_apart`]):
+/// apart from the title's processors, or on all of them while many
+/// pipelines wait (`wide`: the menu's hold after the translation changed,
+/// which would take hours on the others alone); `larp_gpu::on_worker_thread`.
+fn worker_thread(wide: bool) {
+    let Some(apart) = workers_apart() else { return };
+    if WORKER_WIDE.with(|w| w.replace(Some(wide))) == Some(wide) {
+        return;
+    }
+    let mask = if wide { all_processors() } else { apart };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(current_thread(), mask) == 0 {
+        if WORKERS_BOUND[1].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to bind a pipeline worker; it runs on all of the process's processors"
+            );
+        }
+        return;
+    }
+    WORKERS_BOUND[0].fetch_add(1, Relaxed);
 }
 
 /// The report's line, when threads were bound since the last one.

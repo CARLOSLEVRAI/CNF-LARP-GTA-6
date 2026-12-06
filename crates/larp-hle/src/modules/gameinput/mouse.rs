@@ -59,7 +59,36 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+const RAW_REGISTRATION_RETRY_US: u64 = 250_000;
+
+struct RawRegistration {
+    claimed: AtomicBool,
+    retry_at: AtomicU64,
+}
+
+impl RawRegistration {
+    const fn new() -> Self {
+        Self { claimed: AtomicBool::new(false), retry_at: AtomicU64::new(0) }
+    }
+
+    fn try_register(&self, now: u64, register: impl FnOnce() -> bool) -> Option<bool> {
+        if self.claimed.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        if now < self.retry_at.load(Ordering::Relaxed) {
+            self.claimed.store(false, Ordering::Release);
+            return None;
+        }
+        let registered = register();
+        if !registered {
+            self.retry_at.store(now.saturating_add(RAW_REGISTRATION_RETRY_US), Ordering::Relaxed);
+            self.claimed.store(false, Ordering::Release);
+        }
+        Some(registered)
+    }
+}
+
+static RAW_REGISTRATION: RawRegistration = RawRegistration::new();
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -1184,21 +1213,27 @@ pub fn look_invert_y() -> bool {
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
+    if !mnk_enabled() {
         return;
     }
-    let _ = load_config();
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
-        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-        dwFlags: 0,
-        hwndTarget: hwnd,
-    };
-    let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
-    if ok == 0 {
-        tracing::warn!("mouse: RegisterRawInputDevices failed");
-    } else {
-        tracing::info!("mouse: Raw Input registered for KB+M camera control");
+    let registered = RAW_REGISTRATION.try_register(super::now(), || {
+        let _ = load_config();
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: 0,
+            hwndTarget: hwnd,
+        };
+        // SAFETY: `rid` describes one device; the caller supplies the title window.
+        (unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) }) != 0
+    });
+    match registered {
+        Some(true) => tracing::info!("mouse: Raw Input registered for KB+M camera control"),
+        Some(false) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| tracing::warn!("mouse: RegisterRawInputDevices failed; will retry"));
+        }
+        None => {}
     }
 }
 
@@ -1253,7 +1288,7 @@ pub fn handle_window_message(
         }
         return false;
     }
-    if !REGISTERED.load(Ordering::Relaxed) {
+    if !RAW_REGISTRATION.claimed.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
     }
 
@@ -1772,6 +1807,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_registration_retries_failure_but_not_success() {
+        let state = RawRegistration::new();
+        assert_eq!(state.try_register(1, || false), Some(false));
+        assert_eq!(state.try_register(2, || panic!("retry would flood window messages")), None);
+        assert_eq!(state.try_register(1 + RAW_REGISTRATION_RETRY_US, || true), Some(true));
+        assert_eq!(state.try_register(u64::MAX, || panic!("already registered")), None);
+    }
 
     fn ks(vk: u8) -> KeyState {
         KeyState {

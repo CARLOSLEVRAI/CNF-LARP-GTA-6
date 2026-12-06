@@ -825,11 +825,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn init_translation_cache(cfg: &larp_core::Config) -> Result<PathBuf> {
+    let cache_dir = cfg.cache_subdir("shaders")?;
+    larp_hle::modules::d3d12x::use_translation_cache(cache_dir.clone());
+    Ok(cache_dir)
+}
+
 fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = larp_core::Config::load()?;
-    let cache_dir = cfg.cache_subdir("shaders")?;
-    let pipelines_dir = cfg.cache_subdir("pipelines")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone(), pipelines_dir);
+    let cache_dir = init_translation_cache(&cfg)?;
     larp_hle::modules::d3d12x::probe_shader_cache_host();
     println!("shader cache {}", cache_dir.display());
     println!(
@@ -908,4 +912,36 @@ fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_translation_cache_ignores_blocked_default_pipelines_path() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("larp-warm-cache-{}-{unique}", std::process::id()));
+        let cache = root.join("cache");
+        let data = root.join("data");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        // Block the default `<cache>/pipelines` path with a regular file.
+        let blocked_pipelines = cache.join("pipelines");
+        std::fs::write(&blocked_pipelines, b"blocked").unwrap();
+
+        let cfg = larp_core::Config {
+            game_dir: None,
+            cache_dir: cache.clone(),
+            data_dir: data,
+        };
+        let shaders_dir = init_translation_cache(&cfg).expect("must not touch pipelines dir");
+        assert_eq!(shaders_dir, cache.join("shaders"));
+        assert!(shaders_dir.is_dir());
+        assert!(blocked_pipelines.is_file());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -493,60 +493,128 @@ fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     ])
 }
 
-/// What a message says of the version of DLSS frame generation's model,
-/// `nvngx_dlssg.dll`: `loaded` is the version of the file the process has
-/// loaded by that name, `in_folder` that of the file in the model folder.
-/// NGX may load a model from elsewhere (one it downloaded, under a name of
-/// its own), so only a loaded file's version is said to be the one in use.
-fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> String {
+/// The module of DLSS frame generation's model among `modules`, the files
+/// of the modules a process has loaded: the first whose file name begins
+/// with `nvngx_dlssg`, in any case, since NGX may load the model under a
+/// name with more behind that (a version's).
+fn dlssg_among(modules: &[std::path::PathBuf]) -> Option<&std::path::PathBuf> {
+    modules.iter().find(|module| {
+        module.file_name().is_some_and(|name| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("nvngx_dlssg")
+        })
+    })
+}
+
+/// A loaded module of the model: its file's name and, where it could be
+/// read, the file's version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedDlssg {
+    name: String,
+    version: Option<[u16; 4]>,
+}
+
+/// What a message says of the version of DLSS frame generation's model:
+/// `loaded` is the module of it the process has loaded ([`dlssg_among`]),
+/// `on_disk` the version of `nvngx_dlssg.dll` in the model folder. Only a
+/// loaded module is said to be what runs: the folder's file is a candidate,
+/// as NGX may run a model from elsewhere (one it downloaded, under a name
+/// of its own).
+fn dlssg_version_said(loaded: Option<&LoadedDlssg>, on_disk: Option<[u16; 4]>) -> String {
     let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
-    match (loaded, in_folder) {
-        (Some(version), _) => format!("the nvngx_dlssg.dll loaded is version {}", dotted(version)),
+    match (loaded, on_disk) {
+        (Some(LoadedDlssg { name, version: Some(version) }), _) => {
+            format!("the loaded {name} is version {}", dotted(*version))
+        }
+        (Some(LoadedDlssg { name, version: None }), _) => {
+            format!("{name} is loaded, and its version could not be read")
+        }
         (None, Some(version)) => format!(
-            "the nvngx_dlssg.dll in the model folder is version {}; NGX may have loaded another",
+            "no nvngx_dlssg module is loaded; the nvngx_dlssg.dll on disk in the model folder is version {}, a \
+             candidate only, not necessarily what NGX runs",
             dotted(version)
         ),
         (None, None) => {
-            "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known".to_owned()
+            "no nvngx_dlssg module is loaded and no nvngx_dlssg.dll is in the model folder: its version is not known"
+                .to_owned()
         }
     }
 }
 
-/// [`dlssg_version_said`] of this process and its model folder; the
-/// folder's file is read only where none is loaded.
-fn dlssg_version() -> String {
+/// The files of the modules this process has loaded; none where they
+/// cannot be listed.
+fn loaded_modules() -> Vec<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    const FILE: &str = "nvngx_dlssg.dll";
-    let loaded = || {
-        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a terminated name.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 1024];
-        // SAFETY: a module's handle and a buffer of the length given.
-        let length =
-            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
-        // The whole buffer: a path cut short.
-        let path = path
-            .get(..length)
-            .filter(|p| !p.is_empty() && p.len() < 1024)?;
-        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
-    };
-    let in_folder = || {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
+    let size = |modules: &[HMODULE]| std::mem::size_of_val(modules) as u32;
+    let mut needed = 0u32;
+    // SAFETY: this process's own handle, and a buffer of the size given.
+    if unsafe {
+        EnumProcessModules(
+            GetCurrentProcess(),
+            modules.as_mut_ptr(),
+            size(&modules),
+            &mut needed,
+        )
+    } == 0
+    {
+        return Vec::new();
+    }
+    // More modules than the buffer holds: the first of them are listed.
+    modules.truncate(needed as usize / size_of::<HMODULE>());
+    modules
+        .into_iter()
+        .filter_map(|module| {
+            let mut path = [0u16; 1024];
+            // SAFETY: a module's handle and a buffer of the length given; a
+            // module unloaded since it was listed gives no name.
+            let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) }
+                as usize;
+            // The whole buffer: a path cut short.
+            let path = path
+                .get(..length)
+                .filter(|p| !p.is_empty() && p.len() < 1024)?;
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                path,
+            )))
+        })
+        .collect()
+}
+
+/// [`dlssg_version_said`] of this process and its model folder; the
+/// folder's file is read only where no module of the model is loaded.
+fn dlssg_version() -> String {
+    let modules = loaded_modules();
+    let loaded = dlssg_among(&modules).map(|module| LoadedDlssg {
+        name: module
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        version: std::fs::read(module)
+            .ok()
+            .and_then(|file| file_version(&file)),
+    });
+    let on_disk = || {
         let folder = crate::dlss::model_folder()?;
-        file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
+        file_version(&std::fs::read(std::path::Path::new(&folder).join("nvngx_dlssg.dll")).ok()?)
     };
-    let loaded = loaded();
-    let in_folder = if loaded.is_none() { in_folder() } else { None };
-    dlssg_version_said(loaded, in_folder)
+    let on_disk = if loaded.is_none() { on_disk() } else { None };
+    dlssg_version_said(loaded.as_ref(), on_disk)
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
+    use super::{
+        LoadedDlssg, count_note, dlssg_among, dlssg_version, dlssg_version_said, file_version,
+        loaded_modules, models_place,
+    };
+    use std::path::PathBuf;
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -592,18 +660,70 @@ mod dlssg_version_tests {
         assert_eq!(file_version(&[]), None);
     }
 
-    #[test]
-    fn the_loaded_file_is_the_one_whose_version_is_said_to_be_in_use() {
-        let said = dlssg_version_said(Some([310, 2, 1, 0]), Some([310, 9, 16, 0]));
-        assert_eq!(said, "the nvngx_dlssg.dll loaded is version 310.2.1.0");
+    fn modules(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
     }
 
     #[test]
-    fn the_folders_file_is_not_said_to_be_the_one_in_use() {
+    fn the_models_module_is_found_by_the_start_of_its_file_name() {
+        let plain = modules(&[
+            r"C:\Windows\System32\_nvngx.dll",
+            r"C:\Larp\bin\dlss\nvngx_dlssg.dll",
+        ]);
+        assert_eq!(dlssg_among(&plain), Some(&plain[1]));
+        // A name with a version behind it, in another case.
+        let suffixed = modules(&[
+            r"C:\Larp\larp.exe",
+            r"C:\ProgramData\NVIDIA\NGX\models\NVNGX_DLSSG_310_9_16.DLL",
+        ]);
+        assert_eq!(dlssg_among(&suffixed), Some(&suffixed[1]));
+    }
+
+    #[test]
+    fn the_upscalers_models_and_other_files_are_not_the_generators() {
+        let others = modules(&[
+            r"C:\Larp\bin\dlss\nvngx_dlss.dll",
+            r"C:\Larp\bin\dlss\nvngx_dlssd.dll",
+            r"C:\Windows\System32\_nvngx.dll",
+            // The name in a folder's, and not at the start of a file's.
+            r"C:\nvngx_dlssg\sl.dlss_g.dll",
+            r"C:\Larp\mods\my_nvngx_dlssg.dll",
+        ]);
+        assert_eq!(dlssg_among(&others), None);
+        assert_eq!(dlssg_among(&[]), None);
+    }
+
+    fn loaded(name: &str, version: Option<[u16; 4]>) -> LoadedDlssg {
+        LoadedDlssg {
+            name: name.to_owned(),
+            version,
+        }
+    }
+
+    #[test]
+    fn the_loaded_module_is_the_one_whose_version_is_said_to_be_in_use() {
+        let module = loaded("nvngx_dlssg_310.dll", Some([310, 2, 1, 0]));
+        let said = dlssg_version_said(Some(&module), Some([310, 9, 16, 0]));
+        assert_eq!(said, "the loaded nvngx_dlssg_310.dll is version 310.2.1.0");
+    }
+
+    #[test]
+    fn a_loaded_module_that_cannot_be_read_is_still_said_to_be_loaded() {
+        let module = loaded("nvngx_dlssg.dll", None);
+        let said = dlssg_version_said(Some(&module), Some([310, 9, 16, 0]));
+        assert_eq!(
+            said,
+            "nvngx_dlssg.dll is loaded, and its version could not be read"
+        );
+    }
+
+    #[test]
+    fn the_folders_file_is_said_to_be_a_candidate_on_disk_only() {
         let said = dlssg_version_said(None, Some([310, 9, 16, 0]));
         assert_eq!(
             said,
-            "the nvngx_dlssg.dll in the model folder is version 310.9.16.0; NGX may have loaded another"
+            "no nvngx_dlssg module is loaded; the nvngx_dlssg.dll on disk in the model folder is version 310.9.16.0, \
+             a candidate only, not necessarily what NGX runs"
         );
     }
 
@@ -612,15 +732,25 @@ mod dlssg_version_tests {
         let said = dlssg_version_said(None, None);
         assert_eq!(
             said,
-            "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known"
+            "no nvngx_dlssg module is loaded and no nvngx_dlssg.dll is in the model folder: its version is not known"
         );
     }
 
-    /// Whatever this process and its environment have, one of the three is said.
+    /// Whatever this process and its environment have, something is said of the model.
     #[test]
     fn something_is_said_of_this_process() {
         let said = dlssg_version();
-        assert!(said.contains("nvngx_dlssg.dll"), "{said}");
+        assert!(said.contains("nvngx_dlssg"), "{said}");
+    }
+
+    #[test]
+    fn this_process_lists_its_program_and_the_systems_library() {
+        let names: Vec<String> = loaded_modules()
+            .iter()
+            .filter_map(|module| Some(module.file_name()?.to_string_lossy().to_ascii_lowercase()))
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with(".exe")), "{names:?}");
+        assert!(names.iter().any(|name| name == "ntdll.dll"), "{names:?}");
     }
 
     #[test]

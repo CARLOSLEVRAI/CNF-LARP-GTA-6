@@ -110,15 +110,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 ///
 /// `LARP_SHADER_PRELOAD=0` keeps the older order, where each pipeline
 /// translates its shaders as the list queues it.
-pub(crate) fn preload_containers(bytes: &[u8]) -> (u64, u64, u64) {
+pub(crate) fn preload_containers<'a>(containers: impl Iterator<Item = &'a [u8]>) -> (u64, u64, u64) {
     if std::env::var_os("LARP_SHADER_PRELOAD").is_some_and(|v| v == "0") {
         return (0, 0, 0);
     }
     let began = std::time::Instant::now();
-    let stored = crate::pipeline::created::ListedShaders::new(bytes);
-    let (mut containers, mut translated, mut failed) = (0u64, 0u64, 0u64);
-    for container in stored.containers() {
-        containers += 1;
+    let (mut seen, mut translated, mut failed) = (0u64, 0u64, 0u64);
+    for container in containers {
+        seen += 1;
         match host_shader(container) {
             Ok(_) => translated += 1,
             Err(e) => {
@@ -130,15 +129,14 @@ pub(crate) fn preload_containers(bytes: &[u8]) -> (u64, u64, u64) {
         }
     }
     tracing::info!(
-        containers,
+        containers = seen,
         translated,
         failed,
         ms = began.elapsed().as_millis() as u64,
         "shaders: every container the list names, translated before any pipeline is queued"
     );
-    (containers, translated, failed)
+    (seen, translated, failed)
 }
-
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.

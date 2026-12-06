@@ -66,26 +66,31 @@ pub unsafe fn install(hash: &str, base: usize) {
     let disp = i32::try_from(buffer as i64 - (base + CONTEXT_POOL_LEA + 7) as i64).expect("near_data is in reach");
     let mut lea = vec![0x48, 0x8d, 0x15];
     lea.extend(disp.to_le_bytes());
-    let size = (CONTEXT * CONTEXTS).to_le_bytes();
-    // SAFETY: as below; each patch checks the bytes first. The size goes in only after the `lea`.
-    let moved = unsafe { larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_LEA, &[0x48, 0x8d, 0x15, 0x86, 0x45, 0x03, 0x05], &lea) }
-        .and_then(|()| unsafe {
-            larp_loader::callhook::patch_bytes(base + CONTEXT_POOL_SIZE, &[0x41, 0xb8, 0x00, 0x03, 0x10, 0x00], &[0x41, 0xb8, size[0], size[1], size[2], size[3]])
-        });
-    match moved {
-        Ok(()) => tracing::info!(contexts = CONTEXTS, at = format_args!("{buffer:#x}"), "title worker pool: per-thread context pool moved and raised (LARP_TITLE_WORKERS)"),
-        Err(e) => {
-            tracing::warn!(error = %e, "LARP_TITLE_WORKERS: the context pool is not as expected; thread counts left as the title has them");
+    let mut size = vec![0x41, 0xb8];
+    size.extend((CONTEXT * CONTEXTS).to_le_bytes());
+    // Every patch: where, what the build holds there, what goes in. All are checked before any is
+    // written, so a build that differs anywhere is left whole.
+    let mut patches: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![
+        (CONTEXT_POOL_LEA, vec![0x48, 0x8d, 0x15, 0x86, 0x45, 0x03, 0x05], lea),
+        (CONTEXT_POOL_SIZE, vec![0x41, 0xb8, 0x00, 0x03, 0x10, 0x00], size),
+    ];
+    patches.extend(POOLS.into_iter().zip(counts).map(|((rva, was), now)| (rva, was.to_le_bytes().to_vec(), now.to_le_bytes().to_vec())));
+    for (rva, expected, _) in &patches {
+        // SAFETY: the caller's mapped image; a read of bytes the build has at a known address.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if found != expected.as_slice() {
+            tracing::warn!(at = format_args!("{rva:#x}"), ?found, ?expected, "LARP_TITLE_WORKERS: not as expected; nothing changed");
             return;
         }
     }
-    for ((rva, was), now) in POOLS.into_iter().zip(counts) {
-        // SAFETY: the caller's image, no title thread yet; `patch_bytes` checks the bytes first.
-        match unsafe { larp_loader::callhook::patch_bytes(base + rva, &was.to_le_bytes(), &now.to_le_bytes()) } {
-            Ok(()) => tracing::info!(at = format_args!("{:#x}", rva), was, now, "title worker pool: thread count set (LARP_TITLE_WORKERS)"),
-            Err(e) => tracing::warn!(error = %e, "LARP_TITLE_WORKERS: left as the title has it"),
+    for (rva, expected, now) in &patches {
+        // SAFETY: the caller's image, no title thread yet; checked above and again by `patch_bytes`.
+        if let Err(e) = unsafe { larp_loader::callhook::patch_bytes(base + rva, expected, now) } {
+            // Only a failed write can land here (the bytes matched): the title must not run half patched.
+            panic!("LARP_TITLE_WORKERS: patch at {rva:#x} failed after the check ({e})");
         }
     }
+    tracing::info!(contexts = CONTEXTS, at = format_args!("{buffer:#x}"), pools = ?counts, "title worker pools set; per-thread context pool moved and raised (LARP_TITLE_WORKERS)");
 }
 
 #[cfg(test)]

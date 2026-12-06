@@ -289,3 +289,13 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn driver_cache_marker_names_only_the_same_tag() {
+    let tag = "a1:000000000000000a";
+    assert!(!marker_names(None, tag));
+    assert!(marker_names(Some(tag), tag));
+    assert!(marker_names(Some(&format!("  {tag}\r\n")), tag));
+    assert!(!marker_names(Some("a1:000000000000000b\n"), tag));
+    assert!(!marker_names(Some(""), tag));
+}

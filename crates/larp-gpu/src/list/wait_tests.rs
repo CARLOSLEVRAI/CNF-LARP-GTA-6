@@ -16,7 +16,7 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Plane, Releaser, release_held};
+use crate::queue::{Plane, Releaser, release_held, release_held_at_present};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
@@ -408,6 +408,35 @@ fn present_x_overrides_only_its_own_wait() {
     assert_eq!(after_present, (5, 0));
     assert_eq!(progress_at_present, 3);
     assert_eq!(after_producer, (5, 7));
+}
+
+#[test]
+fn present_x_late_pass_runs_ready_producer_first() {
+    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let gate = fence();
+    let ready = fence();
+    let consumer = queue(DIRECT);
+    let producer = queue(COMPUTE_KIND);
+
+    // Visit the consumer first. Its signal overwrites the producer's
+    // signal only if the producer was released before the consumer.
+    queue_wait(&consumer, &ready, 1);
+    queue_signal(&consumer, &ready, 2);
+    queue_wait(&producer, &gate, 1);
+    queue_signal(&producer, &ready, 1);
+    assert_eq!(completed(&ready), 0);
+
+    release_held_at_present(consumer.0, true, || crate::fence::set(gate.0, 1));
+
+    // Normally both signals complete inline. If a hardware test left
+    // flights to settle, wait for their deferred signals before reading.
+    if crate::fence::deliveries(ready.0) < 2 {
+        crate::host::settle_for_fence();
+    }
+    let observed = completed(&ready);
+    let deliveries = crate::fence::deliveries(ready.0);
+    println!("late=true: guest fence {observed} after {deliveries} deliveries");
+    assert_eq!((observed, deliveries), (2, 2));
 }
 
 #[test]

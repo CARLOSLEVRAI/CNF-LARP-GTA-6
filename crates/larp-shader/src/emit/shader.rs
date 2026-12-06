@@ -771,6 +771,14 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                // (Computed barycentrics read the vertices' clip positions
+                // with attributeAtVertex; a read the clean-up removed
+                // leaves nothing that asks for the feature, unless the
+                // signature still declares SV_Barycentrics.)
+                (
+                    flags::BARYCENTRICS,
+                    used.attribute_at_vertex || self.inputs.iter().any(|e| e.kind == 28),
+                ),
             ] {
                 if !used {
                     self.flags &= !flag;

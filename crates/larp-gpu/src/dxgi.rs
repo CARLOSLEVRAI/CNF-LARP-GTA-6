@@ -219,6 +219,16 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// A size reported to the title without the native-output path
+/// (`larp_core::NATIVE_OUTPUT`, which also drives the HUD layout and the
+/// present size): the 5120x2160 mode, whose mode entry the retail build
+/// is patched for (`hooks::ui_pool_for_resolution`).
+static DISPLAY_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Select the display mode before the title enumerates outputs.
+pub fn set_display_size(size: (u32, u32)) {
+    let _ = DISPLAY_SIZE.set(size);
+}
 /// Report the native mode selected at startup. Other profiles keep the
 /// console's default 4K display. The title enumerates one mode at 60 Hz.
 extern "system" fn modes(
@@ -240,7 +250,7 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    let (width, height) = larp_core::NATIVE_OUTPUT.get().or(DISPLAY_SIZE.get()).copied().unwrap_or((3840, 2160));
     let mode = Mode {
         width,
         height,

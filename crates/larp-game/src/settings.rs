@@ -255,6 +255,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
+            c("5120x2160", size(5120, 2160)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),

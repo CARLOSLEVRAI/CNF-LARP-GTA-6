@@ -23,6 +23,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod baryprobe;
 mod byteviews;
 mod pix;
 mod made;
@@ -130,7 +131,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_close, set_borderless};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

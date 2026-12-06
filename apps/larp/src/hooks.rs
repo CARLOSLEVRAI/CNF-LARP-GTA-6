@@ -250,6 +250,18 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if blake3_hex != RETAIL_BUILD {
         return;
     }
+    if (w, h) == (5120, 2160) {
+        // The device configuration selects from five fixed 60 Hz modes.
+        // Keep the highest entry in order and preserve its height and refresh.
+        const LAST_MODE: usize = 0x0615_C100;
+        // SAFETY: retail image hash checked above; patch verifies the original width.
+        if let Err(e) = unsafe {
+            larp_loader::patch(base + LAST_MODE, &3840u32.to_le_bytes(), &w.to_le_bytes())
+        } {
+            tracing::warn!("ultrawide display mode could not be registered: {e}");
+            return;
+        }
+    }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         return;
@@ -2607,4 +2619,45 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
     }
+}
+
+/// The route follower's two inlined constructors in the retail build
+/// (`push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx`, then a call): each
+/// new follower is handed to the autopilot (`larp_hle::autopilot`).
+const ROUTE_CTORS: [usize; 2] = [0x0076_54D0, 0x0312_04B0];
+const ROUTE_CTOR_ENTRY: [u8; 9] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE];
+static ROUTE_CTOR: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+macro_rules! route_ctor_hook {
+    ($name:ident, $i:expr) => {
+        extern "system" fn $name(this: usize, a: usize, b: usize, c: usize) -> usize {
+            // SAFETY: the original entry the detour stored, same signature.
+            let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+                unsafe { std::mem::transmute(ROUTE_CTOR[$i].load(Ordering::Acquire)) };
+            let made = original(this, a, b, c);
+            larp_hle::autopilot::route_made(this);
+            made
+        }
+    };
+}
+route_ctor_hook!(route_ctor_0, 0);
+route_ctor_hook!(route_ctor_1, 1);
+
+/// Hooks the route follower's constructors and arms the autopilot.
+pub fn autopilot_routes(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    let hooks = [route_ctor_0 as *const () as usize, route_ctor_1 as *const () as usize];
+    for (i, rva) in ROUTE_CTORS.into_iter().enumerate() {
+        // SAFETY: the retail image (its hash) is mapped at `base`; the entry
+        // is compared by `detour`, whole instructions with no relative
+        // operand, and no title code runs yet.
+        if let Err(e) = unsafe { larp_loader::detour(base + rva, &ROUTE_CTOR_ENTRY, &[], hooks[i], &ROUTE_CTOR[i]) } {
+            tracing::warn!("hook: route follower constructor at title+{rva:#x} not placed, no autopilot: {e}");
+            return;
+        }
+    }
+    larp_hle::autopilot::arm(base);
 }

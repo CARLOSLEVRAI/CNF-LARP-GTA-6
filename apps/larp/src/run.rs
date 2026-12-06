@@ -191,10 +191,14 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
+            if res == (5120, 2160) {
+                larp_hle::set_display_size(res);
+            }
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
     }
     drop(original);
+    crate::hooks::autopilot_routes(&hash, image.base());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();

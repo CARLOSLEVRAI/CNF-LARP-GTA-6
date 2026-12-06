@@ -27,6 +27,7 @@ use crate::{HleExport, HleModule};
 pub mod mouse;
 mod taps;
 mod playstation;
+mod autopilot;
 mod script;
 mod sdl;
 mod stats;
@@ -893,7 +894,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(autopilot::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

@@ -1,5 +1,5 @@
-//! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
-//! with the Windows username stripped out for safe bug reporting.
+//! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`.
+//! Known Windows profile paths are redacted; review the archive before sharing.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -21,9 +21,11 @@ fn sanitize_text(input: &str) -> String {
 }
 
 fn is_log_file(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("err")
-    })
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+        || path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("play.err"))
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -113,10 +115,12 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn includes_log_and_error_logs_case_insensitively() {
+    fn includes_logs_and_play_error_case_insensitively() {
         assert!(is_log_file(Path::new("play.log")));
+        assert!(is_log_file(Path::new("PLAY.LOG")));
         assert!(is_log_file(Path::new("play.err")));
         assert!(is_log_file(Path::new("PLAY.ERR")));
+        assert!(!is_log_file(Path::new("other.err")));
         assert!(!is_log_file(Path::new("options.ini")));
     }
 }
@@ -192,7 +196,9 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!("Logs zipped ({kb} KB; known Windows profile paths redacted). Review for personal information before sharing: {}", zip_path.display());
     Ok(())
 }

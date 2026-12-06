@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -23,27 +23,105 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ControlsMode {
-    Auto,
-    Mnk,
-    Pad,
+    Auto = 0,
+    Mnk = 1,
+    Pad = 2,
 }
 
+impl ControlsMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mnk,
+            2 => Self::Pad,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => Some(Self::Mnk),
+            "pad" | "controller" | "gamepad" => Some(Self::Pad),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mnk => "mnk",
+            Self::Pad => "pad",
+        }
+    }
+}
+
+static CONTROLS_MODE_INIT: std::sync::Once = std::sync::Once::new();
+static CONTROLS_MODE: AtomicU8 = AtomicU8::new(ControlsMode::Auto as u8);
+
 pub fn controls_mode() -> ControlsMode {
-    static MODE: OnceLock<ControlsMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    CONTROLS_MODE_INIT.call_once(|| {
         let v = std::env::var("LARP_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        match v.as_str() {
-            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-            "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-            _ => ControlsMode::Auto,
-        }
-    })
+            .unwrap_or_default();
+        let mode = ControlsMode::parse(&v).unwrap_or(ControlsMode::Auto);
+        CONTROLS_MODE.store(mode as u8, Ordering::Release);
+    });
+    ControlsMode::from_u8(CONTROLS_MODE.load(Ordering::Acquire))
+}
+
+/// Switches [`controls_mode`] live without requiring a restart. Mouse capture,
+/// direct camera look (`crate::mousehook`), and world-map mouse controls
+/// (`crate::mapmouse`) switch live; only Scaleform button icons remain
+/// restart-bound.
+pub fn set_controls_mode_live(mode: ControlsMode) {
+    let _ = controls_mode();
+    CONTROLS_MODE.store(mode as u8, Ordering::Release);
+    if STORE_INIT.load(Ordering::Acquire) {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.enabled = match mode {
+            ControlsMode::Pad => false,
+            ControlsMode::Mnk => true,
+            ControlsMode::Auto => guard.entries.get("enabled").is_none_or(|v| {
+                !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+            }),
+        };
+        sync_atomics(&guard);
+    } else {
+        MNK_LIVE_ENABLED.store(mode != ControlsMode::Pad, Ordering::Relaxed);
+    }
+    if mode == ControlsMode::Pad {
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+        crate::mapmouse::on_focus_lost();
+        discard_motion();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ControlsModeTestGuard {
+    prev: ControlsMode,
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ControlsModeTestGuard {
+    fn drop(&mut self) {
+        set_controls_mode_live(self.prev);
+    }
+}
+
+/// Serializes tests that mutate process-global [`CONTROLS_MODE`] / live MnK state
+/// and restores the previous mode when dropped.
+#[cfg(test)]
+pub(crate) fn lock_controls_mode_for_test() -> ControlsModeTestGuard {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = controls_mode();
+    ControlsModeTestGuard { prev, _lock: lock }
 }
 
 pub fn mnk_enabled() -> bool {
@@ -1032,7 +1110,7 @@ pub(crate) fn live_enabled() -> bool {
 
 pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
-        return Err("fixed by LARP_CONTROLS=pad".to_owned());
+        return Err("Input mode is Gamepad (switch Input mode to Auto or Mouse & keyboard).".to_owned());
     }
     mutate_and_save(|s| {
         s.enabled = on;
@@ -2476,6 +2554,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
+        let _guard = lock_controls_mode_for_test();
         ARMED_AIMING.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
@@ -2749,5 +2828,33 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn controls_mode_parse_round_trip() {
+        assert_eq!(ControlsMode::parse("auto"), Some(ControlsMode::Auto));
+        assert_eq!(ControlsMode::parse("mnk"), Some(ControlsMode::Mnk));
+        assert_eq!(ControlsMode::parse("keyboard"), Some(ControlsMode::Mnk));
+        assert_eq!(ControlsMode::parse("pad"), Some(ControlsMode::Pad));
+        assert_eq!(ControlsMode::parse("gamepad"), Some(ControlsMode::Pad));
+        assert_eq!(ControlsMode::parse("bogus"), None);
+        assert_eq!(ControlsMode::Auto.as_str(), "auto");
+        assert_eq!(ControlsMode::Mnk.as_str(), "mnk");
+        assert_eq!(ControlsMode::Pad.as_str(), "pad");
+    }
+
+    #[test]
+    fn set_controls_mode_live_switches_between_pad_mnk_and_auto() {
+        let _guard = lock_controls_mode_for_test();
+        set_controls_mode_live(ControlsMode::Pad);
+        assert_eq!(controls_mode(), ControlsMode::Pad);
+        assert!(!mnk_enabled());
+
+        set_controls_mode_live(ControlsMode::Mnk);
+        assert_eq!(controls_mode(), ControlsMode::Mnk);
+        assert!(mnk_enabled());
+
+        set_controls_mode_live(ControlsMode::Auto);
+        assert_eq!(controls_mode(), ControlsMode::Auto);
     }
 }

@@ -3701,21 +3701,66 @@ pub(crate) mod texture_check {
     }
 }
 
-/// A null view of the kind `view` is, for a slot whose view the host
-/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
+/// The null kind a stale static slot keeps when it is swept
+/// (`sweep_stale_kept`): a constant or buffer view's own ([`null_kind_for`]),
+/// else the default null 2D SRV.
 fn normalized_null_kind(kind: u8) -> u8 {
     match kind {
-        NULL_KIND_CBV | NULL_KIND_BUF_SRV | NULL_KIND_BUF_UAV => kind,
+        NULL_KIND_CBV
+        | NULL_KIND_BUF_SRV
+        | NULL_KIND_BUF_UAV
+        | NULL_KIND_BUF_UAV_RAW
+        | NULL_KIND_BUF_UAV_FLOAT => kind,
         _ => NULL_KIND_DEFAULT_SRV,
     }
 }
 
-/// Writes a null descriptor matching `kind` (CBV, buffer SRV, buffer UAV, or
-/// default 2D SRV) at `at` and returns the normalized `NULL_KIND_*` written.
+/// The null unordered buffer view of `kind`, as [`null_uav_buffer_desc`]
+/// makes it for a view of that kind: typed of unsigned channels, typed of
+/// float channels, or raw. `None` for the other kinds.
+fn null_uav_buffer_desc_of_kind(kind: u8) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    let typed = |format| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    match kind {
+        NULL_KIND_BUF_UAV => Some(typed(DXGI_FORMAT_R32_UINT)),
+        NULL_KIND_BUF_UAV_FLOAT => Some(typed(DXGI_FORMAT_R32_FLOAT)),
+        NULL_KIND_BUF_UAV_RAW => Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Writes a null descriptor matching `kind` (CBV, buffer SRV, unordered
+/// buffer view of unsigned or float channels or raw, or default 2D SRV) at
+/// `at` and returns the normalized `NULL_KIND_*` written.
 fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
     let kind = normalized_null_kind(kind);
     let Some(host) = host() else { return kind };
+    if let Some(desc) = null_uav_buffer_desc_of_kind(kind) {
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            )
+        };
+        crate::shows::wrote(at, None, "null");
+        return kind;
+    }
     match kind {
         NULL_KIND_CBV => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -3724,28 +3769,14 @@ fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
             crate::shows::wrote(at, None, "null");
         }
         NULL_KIND_BUF_SRV => null_buffer_view(at),
-        NULL_KIND_BUF_UAV => {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                ..Default::default()
-            };
-            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-            unsafe {
-                host.device.CreateUnorderedAccessView(
-                    None::<&ID3D12Resource>,
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    at,
-                )
-            };
-            crate::shows::wrote(at, None, "null");
-        }
         _ => null_view(at),
     }
     kind
 }
 
+/// A null view of the kind `view` is, for a slot whose view the host
+/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+/// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -4068,6 +4099,36 @@ mod tests {
         assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV), NULL_KIND_BUF_UAV);
         assert_eq!(normalized_null_kind(NULL_KIND_DEFAULT_SRV), NULL_KIND_DEFAULT_SRV);
         assert_eq!(normalized_null_kind(NULL_KIND_OTHER), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_RAW), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV_FLOAT), NULL_KIND_BUF_UAV_FLOAT);
+    }
+
+    /// A swept slot's null unordered buffer view is the one `null_for` makes
+    /// for a view of its kind: raw, typed of float channels or typed of
+    /// unsigned channels (dfd23d1).
+    #[test]
+    fn swept_null_uav_is_null_for_of_every_buffer_view_kind() {
+        for format in 0..=300 {
+            for (stride, flags) in [(0, 0), (0, 1), (16, 0)] {
+                let view = View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+                let at = format!("format {format}, stride {stride}, flags {flags}");
+                let want = null_uav_buffer_desc(&view);
+                let got = null_uav_buffer_desc_of_kind(normalized_null_kind(null_kind_for(&view)))
+                    .unwrap_or_else(|| panic!("no unordered buffer null kept: {at}"));
+                assert_eq!(got.Format, want.Format, "{at}");
+                assert_eq!(got.ViewDimension, want.ViewDimension, "{at}");
+                // SAFETY: both are buffer views (`D3D12_UAV_DIMENSION_BUFFER`).
+                let (g, w) = unsafe { (got.Anonymous.Buffer, want.Anonymous.Buffer) };
+                assert_eq!(
+                    (g.FirstElement, g.NumElements, g.StructureByteStride, g.CounterOffsetInBytes, g.Flags),
+                    (w.FirstElement, w.NumElements, w.StructureByteStride, w.CounterOffsetInBytes, w.Flags),
+                    "{at}"
+                );
+            }
+        }
+        for kind in [NULL_KIND_OTHER, NULL_KIND_CBV, NULL_KIND_BUF_SRV, NULL_KIND_DEFAULT_SRV] {
+            assert!(null_uav_buffer_desc_of_kind(kind).is_none(), "kind {kind}");
+        }
     }
 
     /// Typed buffer views of integer formats are marked in the table of

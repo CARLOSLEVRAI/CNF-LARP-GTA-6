@@ -189,6 +189,9 @@ $w = Get-Window; [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle)
 if ($Steps) { Invoke-Steps $Steps }
 if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $false) }
 Start-Sleep $SettleSec
+# A force-killed PresentMon leaves its ETW session running and the next capture gets nothing; stop it first.
+# Needs an elevated shell (PresentMon does too); when there is no such session this does nothing.
+& logman stop PresentMon -ets *> $null
 $pm = Start-Process -FilePath $PresentMon -PassThru -WindowStyle Hidden -ArgumentList @(
     '--process_id', "$($script:proc.Id)", '--output_file', "`"$csv`"", '--timed', "$MeasureSec", '--terminate_after_timed', '--no_console_stats')
 $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue

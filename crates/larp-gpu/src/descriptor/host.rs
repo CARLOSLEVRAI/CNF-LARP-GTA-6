@@ -1808,6 +1808,7 @@ impl HostHeap {
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                let _zone = larp_tracy::zone_fine!("views: make a null slot");
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1958,6 +1959,7 @@ impl HostHeap {
                 {
                     skip_keep_none = true;
                 } else {
+                    let _zone = larp_tracy::zone_fine!("views: make a null descriptor");
                     null_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2294,6 +2296,7 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+    let _zone = larp_tracy::zone_fine!("views: find a watched buffer copy");
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -2303,15 +2306,36 @@ pub(crate) fn buffer_copy_watched(
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });
+    // This path can run tens of thousands of times during a heap mirror;
+    // keep the per-view byte and copy plots behind the existing fine-trace switch.
+    if larp_tracy::fine() {
+        match view {
+            View::Shader(..) => larp_tracy::plot!("views: buffer SRV bytes", len),
+            View::Unordered(..) => larp_tracy::plot!("views: buffer UAV bytes", len),
+            View::Placed(false, ..) => larp_tracy::plot!("views: placed buffer SRV bytes", len),
+            View::Placed(true, ..) => larp_tracy::plot!("views: placed buffer UAV bytes", len),
+            _ => {}
+        }
+        if let Some((_, width)) = extent {
+            larp_tracy::plot!("views: buffer extent bytes", width);
+        }
+        larp_tracy::plot!("views: buffer watched bytes", watch.1.saturating_sub(watch.0));
+    }
     if let Some((base, width)) = extent
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::found(base, width)
     {
+        if larp_tracy::fine() {
+            larp_tracy::plot!("views: buffer copy found", 1u32);
+        }
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    if larp_tracy::fine() {
+        larp_tracy::plot!("views: buffer copy found", u32::from(found.is_some()));
+    }
     Some((found, watch))
 }
 
@@ -3202,6 +3226,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            let _zone = larp_tracy::zone_fine!("views: make constant buffer view");
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -3223,6 +3248,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
+                let _zone = larp_tracy::zone_fine!("views: make texture SRV");
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -3270,8 +3296,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
+                let _zone = larp_tracy::zone_fine!("views: make buffer SRV");
                 buffer_srv(data as u64, len, srv_desc(desc), at)
             } else {
+                let _zone = if resource.is_null() {
+                    larp_tracy::zone_fine!("views: make null SRV")
+                } else {
+                    larp_tracy::zone_fine!("views: refuse SRV")
+                };
                 None
             }
         }
@@ -3280,11 +3312,20 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
+                        let _zone = larp_tracy::zone_fine!("views: make buffer UAV");
                         buffer_uav(data as u64, len, uav_desc(desc), at)
                     }
-                    _ => None,
+                    _ => {
+                        let _zone = if resource.is_null() {
+                            larp_tracy::zone_fine!("views: make null UAV")
+                        } else {
+                            larp_tracy::zone_fine!("views: refuse UAV")
+                        };
+                        None
+                    }
                 };
             };
+            let _zone = larp_tracy::zone_fine!("views: make texture UAV");
             // The first such views of depth textures are logged as the
             // title describes them (format, dimension, then mip, slices and
             // plane): they say which planes shaders write, and as what.
@@ -3337,6 +3378,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
+            let _zone = larp_tracy::zone_fine!("views: make sampler");
             // SAFETY: 13 words in the host's layout.
             let desc = unsafe {
                 std::ptr::from_ref(words)
@@ -3348,12 +3390,19 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
+            let _zone = larp_tracy::zone_fine!("views: make console sampler");
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {
+            let _zone = match (*unordered, resource[0] == 1) {
+                (true, true) => larp_tracy::zone_fine!("views: make placed buffer UAV"),
+                (true, false) => larp_tracy::zone_fine!("views: make placed texture UAV"),
+                (false, true) => larp_tracy::zone_fine!("views: make placed buffer SRV"),
+                (false, false) => larp_tracy::zone_fine!("views: make placed texture SRV"),
+            };
             if crate::texevents::takes(view) {
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }

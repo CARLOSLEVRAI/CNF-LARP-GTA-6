@@ -708,14 +708,14 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// resource view's description (word 3, the alignment gap before a union
 /// that holds a `u64`), and the union's words past the member of the
 /// view's dimension. The title leaves them as its stack held them, so
-/// nearly every view of placed memory was a shape of its own. Run leak1
-/// filled the 4,194,304 shapes the records can name in 20 minutes on the
-/// water, then made 5.6 million table entries that nothing lets go
-/// (3.3 GB), and the frame time doubled: the slowdown and the stuttering
-/// sound after long play. Those bytes are cleared.
+/// nearly every view of placed memory was a shape of its own. On the water
+/// the 4,194,304 shapes the records can name fill in about 20 minutes, and
+/// the table then holds 5.6 million entries that nothing lets go (3.3 GB).
+/// The frame time doubles: the slowdown and the stuttering sound after long
+/// play. Those bytes are cleared.
 ///
-/// The buffer-offset fold Darner can do on top of this (`DARNER_PLACED_FOLD`)
-/// is not done. It made characters wear another outfit for single frames.
+/// Folding a buffer's byte offset into the shape is not done. It made
+/// characters wear another outfit for single frames.
 /// `LARP_PLACED_NORMAL=0` keeps the bytes as the title gave them.
 pub(crate) fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

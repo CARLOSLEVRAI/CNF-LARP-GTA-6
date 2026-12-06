@@ -1832,6 +1832,17 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
 
 #[cfg(test)]
 #[test]
+fn d3d12_debug_zero_leaves_the_layer_off() {
+    use std::ffi::OsStr;
+    assert!(!debug_switch(None));
+    assert!(!debug_switch(Some(OsStr::new(""))));
+    assert!(!debug_switch(Some(OsStr::new("0"))));
+    assert!(!debug_switch(Some(OsStr::new("OFF"))));
+    assert!(debug_switch(Some(OsStr::new("1"))));
+}
+
+#[cfg(test)]
+#[test]
 fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
     let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
@@ -1860,7 +1871,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2676,6 +2687,19 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+}
+
+/// Whether the D3D12 debug layer is asked for (`LARP_D3D12_DEBUG=1`).
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| debug_switch(std::env::var_os("LARP_D3D12_DEBUG").as_deref()))
+}
+
+/// The documented values of `LARP_D3D12_DEBUG` are `0` and `1`: `0`, `off`
+/// and an empty value leave the layer off, as unset does, and anything
+/// else turns it on.
+fn debug_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

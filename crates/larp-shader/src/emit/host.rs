@@ -67,9 +67,11 @@ impl Host {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+            // `LARP_D3D12_DEBUG=1`: the debug layer, whose messages a
+            // refused pipeline's error then carries (`0` leaves it off).
+            if std::env::var_os("LARP_D3D12_DEBUG")
+                .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+            {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug

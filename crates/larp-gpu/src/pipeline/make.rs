@@ -352,7 +352,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
+            if p.made.get().is_none() && rewait_in_full() {
                 // This pipeline has now lost a draw to the budget once;
                 // the next ask waits in full (below), so an unknown
                 // one-time draw can only be lost once, never forever.
@@ -368,6 +368,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a pipeline that lost a draw to the frame's budget
+/// (`LARP_PIPELINE_WAIT_MS`) is waited for in full at its next ask (#335;
+/// on unless `LARP_PIPELINE_REWAIT=0`). Off, it keeps the budget at every
+/// ask, as before #335: a pipeline met for the first time in the world
+/// costs a few frames without its draws, not a stop of the picture for as
+/// long as the driver compiles it (seen: 1.5 s while driving). The
+/// pipelines of one-time work that [`Pending::lasting`] knows (the LUTs and
+/// decorations of #335) are waited for in full either way.
+fn rewait_in_full() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIPELINE_REWAIT").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!(
+                "pipelines: one that lost a draw to the budget keeps the budget at its next asks (LARP_PIPELINE_REWAIT=0)"
+            );
+        }
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

@@ -49,6 +49,14 @@ fn wanted() -> bool {
     std::env::var("LARP_PRESENT_QUEUE").map_or(true, |v| v.trim() != "0")
 }
 
+/// `LARP_PRESENT_QUEUE=fallback`: the swap chain on this queue, frame
+/// generation's lists on the graphics queue, as when the fence of frame
+/// generation's side here cannot be made (to test that fallback).
+pub(crate) fn fallback_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("LARP_PRESENT_QUEUE").is_ok_and(|v| v.trim() == "fallback"))
+}
+
 /// The present queue, made the first time (`None`: not wanted, or the host
 /// refused it; the swap chain is then made on the graphics queue).
 pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {

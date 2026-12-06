@@ -9459,6 +9459,12 @@ impl Host {
         Ok(())
     }
 
+    /// The graphics queue (frame generation's lists when they cannot run
+    /// on `crate::present_queue`'s: what its presents wait for).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     /// The graphics queue's next work waits until `fence` has reached
     /// `value` (frame generation's lists on the present queue,
     /// `crate::present_queue`, that read what it is about to write).

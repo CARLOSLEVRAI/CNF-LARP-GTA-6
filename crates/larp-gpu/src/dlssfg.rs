@@ -1229,6 +1229,9 @@ struct Waiting {
 
 impl OnPresentQueue {
     fn new(host: &Host) -> Option<OnPresentQueue> {
+        if crate::present_queue::fallback_forced() {
+            return None;
+        }
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(OnPresentQueue {
@@ -1360,10 +1363,18 @@ impl Presenting {
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         // SAFETY: plain auto-reset event creation.
         let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
-        let on_queue = match crate::present_queue::get() {
-            Some(_) => Some(OnPresentQueue::new(host)?),
-            None => None,
-        };
+        // Without a fence for its side on the present queue, frame
+        // generation's lists run on the graphics queue as they did before
+        // that queue, and only its presents wait across ([`Self::present`]).
+        let on_queue = crate::present_queue::get().and_then(|_| {
+            let side = OnPresentQueue::new(host);
+            if side.is_none() {
+                tracing::warn!(
+                    "frame generation: its pictures are put into the swap chain on the graphics queue, not on the present queue (no fence for it)"
+                );
+            }
+            side
+        });
         Some(Presenting {
             on_queue,
             swap_chain: swap_chain.clone(),
@@ -1528,7 +1539,16 @@ impl Presenting {
             }
         };
         let ran = match on_queue {
-            None => self.run(host, record),
+            None => {
+                // Our list on the graphics queue, the swap chain on the
+                // present queue: the list waits until that buffer is free.
+                if self.on_queue.is_none()
+                    && let Some(own) = crate::present_queue::get()
+                {
+                    own.before_copy(host.graphics_queue());
+                }
+                self.run(host, record)
+            }
             Some((made_by, _)) => self.run_on_present_queue(host, made_by, record),
         };
         match (on_queue, self.on_queue.as_mut()) {
@@ -1551,7 +1571,7 @@ impl Presenting {
             }
         }
         if ran {
-            self.present();
+            self.present(host);
         }
     }
 
@@ -1615,13 +1635,18 @@ impl Presenting {
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        let own = crate::present_queue::get();
+        // Our list ran on the graphics queue: the present waits for it.
+        if self.on_queue.is_none()
+            && let Some(own) = own
+        {
+            own.behind(host.graphics_queue());
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        if self.on_queue.is_some()
-            && let Some(own) = crate::present_queue::get()
-        {
+        if let Some(own) = own {
             own.presented();
         }
         PRESENTED.fetch_add(1, Relaxed);

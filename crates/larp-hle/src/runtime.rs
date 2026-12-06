@@ -215,15 +215,37 @@ pub fn use_console_timers() {
 /// The title's streaming thread runs below normal priority (on the console
 /// nobody else wants its core) and does all of the title's loading: a
 /// program that keeps the processors busy at normal priority (a build, a
-/// virus scan) starves it. The process runs above normal, as long as it
-/// runs. `LARP_PROCESS_PRIORITY=normal`: as it was started.
+/// virus scan) starves it. Opt-in, `LARP_PROCESS_PRIORITY=above_normal`: the
+/// process runs above normal, as long as it runs. That lifts every thread of
+/// it by two levels, the pipeline workers too (lowest becomes 8, level with
+/// other programs' normal threads), so it is a choice for a PC that does
+/// little else while the title runs. Otherwise as it was started.
 #[cfg(windows)]
 fn ahead_of_other_programs() {
     use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    if std::env::var_os("LARP_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+    if !above_normal_asked(std::env::var("LARP_PROCESS_PRIORITY").ok().as_deref()) {
         return;
     }
     // SAFETY: a plain process setting.
     let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs above normal priority (LARP_PROCESS_PRIORITY=normal: not)");
+    tracing::info!(set, "the process runs above normal priority (LARP_PROCESS_PRIORITY=above_normal)");
+}
+
+/// `LARP_PROCESS_PRIORITY` as given: above normal only for `above_normal` or `1`.
+#[cfg(any(windows, test))]
+fn above_normal_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "above_normal" | "1"))
+}
+
+#[cfg(test)]
+mod priority_tests {
+    #[test]
+    fn above_normal_is_opt_in() {
+        assert!(super::above_normal_asked(Some("above_normal")));
+        assert!(super::above_normal_asked(Some("ABOVE_NORMAL ")));
+        assert!(super::above_normal_asked(Some("1")));
+        for off in [None, Some(""), Some("0"), Some("normal"), Some("high")] {
+            assert!(!super::above_normal_asked(off), "{off:?}");
+        }
+    }
 }

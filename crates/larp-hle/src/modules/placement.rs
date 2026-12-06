@@ -418,6 +418,39 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     }
 }
 
+/// The title's thread priorities, but for the lowest two, which become
+/// "below normal". Six of the title's threads run at "idle", the streaming
+/// pager's among them; on the console they have what the rest of the title
+/// leaves of its cores. A PC's processors are also wanted by other programs
+/// and by the layer's own workers (up to 24 when pipelines are made): with
+/// every processor busy such a thread runs once in a few seconds, when the
+/// host's scheduler takes pity, and the loading that waits for it with it.
+/// Opt-in, `LARP_TITLE_PRIORITIES=1`; otherwise as the title sets them. In the
+/// normal priority class that is base 7: still behind other programs' normal
+/// threads (8), ahead of the pipeline workers, which go to lowest (6) with it.
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+/// [`title_priority`].
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| !title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()));
+    let priority = if as_set { priority } else { title_priority(priority) };
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
+}
+
+/// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
+fn title_priorities_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+}
+
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     // (efficiency class, the core's processors)
     let found = classed_cores()?;
@@ -540,7 +573,34 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadPriority),
+            hle_export!(CreateThread),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+
+    /// The title's idle and lowest threads run below normal; the others as it sets them.
+    #[test]
+    fn no_title_thread_waits_for_idle_processors() {
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+    }
+
+    /// Off unless asked; `cmd`'s `set X=1 && ...` leaves a trailing space.
+    #[test]
+    fn title_priorities_are_opt_in() {
+        assert!(title_priorities_on(Some("1 ")));
+        assert!(title_priorities_on(Some("On")));
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!title_priorities_on(off), "{off:?}");
+        }
     }
 }
 

@@ -1615,8 +1615,13 @@ fn workers() -> bool {
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority =
-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let priority = if raise {
+                                    THREAD_PRIORITY_NORMAL
+                                } else if pipelines_lowest() {
+                                    THREAD_PRIORITY_LOWEST
+                                } else {
+                                    THREAD_PRIORITY_BELOW_NORMAL
+                                };
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
@@ -1658,6 +1663,20 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 }
 
 const RAISE_IN_HOLD_DEFAULT: bool = false;
+
+/// Whether the workers wait at lowest priority: with `LARP_TITLE_PRIORITIES=1`
+/// (opt-in), where the module `placement` raises the title's idle and lowest
+/// threads (the streaming pager among them) to below normal, the workers stay
+/// one level under them. Otherwise below normal, as before.
+fn pipelines_lowest() -> bool {
+    static LOWEST: OnceLock<bool> = OnceLock::new();
+    *LOWEST.get_or_init(|| title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()))
+}
+
+/// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
+fn title_priorities_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+}
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -1914,6 +1933,16 @@ mod tests {
         assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
         assert!(!parse_raise_in_hold(Some("Below")));
         assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+    }
+
+    #[test]
+    fn workers_go_lowest_only_with_title_priorities_asked() {
+        for on in ["1", "on", " 1 ", "ON"] {
+            assert!(title_priorities_on(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!title_priorities_on(off), "{off:?}");
+        }
     }
 
     #[test]

@@ -43,6 +43,8 @@ const SESS_BINS: usize = 2500;
 /// After the panel opens, frames are not counted for this long (the first
 /// frames after a load or a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
+/// The shortest while a rate is figured over.
+const MIN_RATE_MS: f64 = 100.0;
 /// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
 /// a low; the medium panel waits for as many).
 const LOWS_LEAST: usize = 100;
@@ -113,6 +115,11 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// One of the title's frames, `ms` after the last, while the large panel shows.
 pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    // The size is read again under the lock that hiding the panel takes: a present that read it
+    // before F9 turned the panel off must not make a record (and a thread) anew.
+    if super::perf::size() != size {
+        return;
+    }
     let r = held.get_or_insert_with(|| {
         USUAL.store(0, Ordering::Relaxed);
         Recorder {
@@ -153,7 +160,8 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             r.worst = r.worst.max(ms);
         }
     }
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 {
+    // (Not at the first frames: a rate over a few milliseconds is not one.)
+    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.2 < MIN_RATE_MS {
         return;
     }
     r.last_paint = now;

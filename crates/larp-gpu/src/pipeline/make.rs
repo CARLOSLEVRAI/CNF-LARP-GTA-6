@@ -362,6 +362,43 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// A quad mask variant's host pipeline if it is made; else it is queued and
+/// `None` is returned at once, so the draw runs with its pipeline whole
+/// (`draw::State::quad_pipeline`, as while any variant is being made) instead
+/// of the title's thread waiting for the variant's compile: one to two seconds
+/// for a mesh variant met first in play, a whole-frame hitch each. The
+/// variant is listed for the next start either way (`super::created::note_quad`).
+/// Opt-in (`LARP_QUAD_NO_WAIT=1`); otherwise [`ready`].
+pub(crate) fn ready_or_queue(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !quad_no_wait() {
+        return ready(p);
+    }
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    if p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, crate::frame::current(), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some(base) = &p.base
+    {
+        super::created::note_quad(&base.key);
+    }
+    start(p, REQUESTED);
+    p.made.get()?.as_ref()
+}
+
+/// `LARP_QUAD_NO_WAIT=1`: a quad mask variant still being made is not waited
+/// for; its draws run whole meanwhile, as without the mask ([`ready_or_queue`]).
+fn quad_no_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_NO_WAIT").is_ok_and(|v| !v.is_empty() && v != "0");
+        if on {
+            tracing::info!("pipelines: quad mask variants being made are not waited for (LARP_QUAD_NO_WAIT)");
+        }
+        on
+    })
+}
+
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))

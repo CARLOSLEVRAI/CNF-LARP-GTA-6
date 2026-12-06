@@ -1605,10 +1605,11 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
-                } else {
+                let xinput_lists_a_pad = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                self.ps_cache = if super::playstation::reads_hid(super::playstation::mode(), xinput_lists_a_pad) {
                     super::playstation::pads()
+                } else {
+                    Vec::new()
                 };
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {

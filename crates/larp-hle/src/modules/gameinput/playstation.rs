@@ -810,6 +810,19 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
+/// Whether PlayStation pads are read beside the pads XInput lists. XInput
+/// does not say which HID device a pad is, so in `Auto` a pad a remapper
+/// (DS4Windows, Steam Input) also shows through XInput would be read twice:
+/// there they are read only while XInput lists none.
+#[cfg(any(windows, test))]
+pub(super) fn reads_hid(mode: Mode, xinput_lists_a_pad: bool) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Auto => !xinput_lists_a_pad,
+        Mode::Both => true,
+    }
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the runner draws PlayStation prompts at the start when it is (unless
@@ -1444,6 +1457,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn automatic_mode_reads_hid_pads_only_while_xinput_lists_none() {
+        assert!(reads_hid(Mode::Auto, false));
+        assert!(!reads_hid(Mode::Auto, true));
+        assert!(reads_hid(Mode::Both, true));
+        assert!(reads_hid(Mode::Both, false));
+        assert!(!reads_hid(Mode::Off, false));
+        assert!(!reads_hid(Mode::Off, true));
+    }
 
     #[test]
     fn the_pairing_report_holds_the_address() {

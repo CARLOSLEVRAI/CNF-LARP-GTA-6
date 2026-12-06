@@ -861,6 +861,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
+    if PHASES_DONE.load(Ordering::Relaxed) && title_jobs() && !p.computes() && p.made.get().is_none() && on_title_pso_job() {
+        made_for_title_job(&p);
+    }
     p
 }
 
@@ -919,6 +922,131 @@ fn listed() {
     progress();
 }
 
+/// `LARP_PSO_TITLE_JOBS=1`: a pipeline the title creates in play on its own
+/// pipeline job (`shd_pso` job, below) is made before the creation returns
+/// (within `LARP_PSO_TITLE_JOB_WAIT_MS`). The title's pipeline
+/// object is set ready (+0x1D bit 0x80, +0x38 the pipeline) only when the
+/// creation returns, and its draw code skips a pipeline that is not ready
+/// (title 0x140EB40F3), as on the console while a job runs. Without this the
+/// creation returned at once, the object was ready, and the first draw waited
+/// for the compile (one run: 5 waits, the longest 115 ms). With it, the
+/// job thread waits instead of a draw. The title's synchronous path (no job)
+/// is not touched.
+fn title_jobs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PSO_TITLE_JOBS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The title's pipeline job (build b99f876b, image base 0x140000000):
+/// `shd_pso_job_run` at RVA 0x2479F10 calls `shd_pso_create` (0x2479760)
+/// from 0x2479F1C, so a creation on a job has 0x2479F21 among its return
+/// addresses; `shd_pso_get_or_create` (0x140B5ABFF) queues that job. The
+/// call's bytes are checked once (E8 to 0x2479760); another build turns the
+/// switch off with a warning.
+const JOB_RETURN: usize = 0x247_9F21;
+const JOB_CALL_AT: usize = 0x247_9F1C;
+const CREATE_AT: usize = 0x247_9760;
+
+#[inline(never)]
+fn on_title_pso_job() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        GetModuleHandleW,
+    };
+    static CHECKED: OnceLock<bool> = OnceLock::new();
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    // SAFETY: our own executable's handle.
+    let ours = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    for &f in &frames[..n as usize] {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: a lookup by address that takes no reference.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                f as *const u16,
+                &mut module,
+            )
+        };
+        let base = module as usize;
+        if found == 0 || base == ours || f as usize - base != JOB_RETURN {
+            continue;
+        }
+        return *CHECKED.get_or_init(|| {
+            // SAFETY: inside the title's mapped text: five bytes of the call
+            // just before this return address.
+            let (op, rel) = unsafe { (*((base + JOB_CALL_AT) as *const u8), ((base + JOB_CALL_AT + 1) as *const i32).read_unaligned()) };
+            let target = (base + JOB_RETURN).wrapping_add_signed(rel as isize);
+            let ok = op == 0xE8 && target == base + CREATE_AT;
+            if ok {
+                tracing::info!("pipelines (LARP_PSO_TITLE_JOBS): in-play creations on the title's pipeline jobs are made before they return");
+            } else {
+                tracing::warn!(op, target = target.wrapping_sub(base), "pipelines (LARP_PSO_TITLE_JOBS): the title's pipeline job is not where this build expects it; off");
+            }
+            ok
+        });
+    }
+    false
+}
+
+
+/// Waits for a pipeline created on the title's pipeline job ([`title_jobs`]):
+/// the workers make it at the queue's front, this job waits for it at most
+/// [`title_job_wait`]. Made here, and waited for without a limit, a start
+/// with no blobs and an empty driver cache held the title's jobs for
+/// 1-3.7 s per pipeline through its world's load: no frame began for 20 s and
+/// the title's job system crashed (a write to 0). One not made in time is
+/// still queued; its first draw waits for what is left.
+fn made_for_title_job(p: &Arc<Pending>) {
+    let began = Instant::now();
+    start(p, REQUESTED);
+    let deadline = began + title_job_wait();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    let ms = began.elapsed().as_millis() as u64;
+    if p.made.get().is_some() {
+        tracing::debug!(pipeline = %p.key, ms, "pipelines (LARP_PSO_TITLE_JOBS): made on the title's pipeline job before it returned");
+    } else {
+        let late = TITLE_JOB_LATE.fetch_add(1, Ordering::Relaxed) + 1;
+        if late <= 50 || late % 100 == 0 {
+            tracing::info!(pipeline = %p.key, ms, late, "pipelines (LARP_PSO_TITLE_JOBS): not made within the title job's wait; left to the workers");
+        }
+    }
+}
+
+/// Title pipeline jobs that returned before their pipeline was made.
+static TITLE_JOB_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// The wait of a title pipeline job in ms: `LARP_PSO_TITLE_JOB_WAIT_MS`
+/// (default 100; a create from the driver's cache takes a few ms, one from
+/// nothing 0.3-3.7 s); a value that is not a number gives the default, and
+/// one above [`TITLE_JOB_WAIT_MAX_MS`] is cut to it, so the deadline
+/// (`Instant + Duration`) cannot overflow and a job never waits near the
+/// title's 20 s watchdog.
+fn parse_title_job_wait(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(100).min(TITLE_JOB_WAIT_MAX_MS)
+}
+
+/// The longest wait `LARP_PSO_TITLE_JOB_WAIT_MS` can set.
+const TITLE_JOB_WAIT_MAX_MS: u64 = 2_000;
+
+/// How long a title pipeline job waits for its pipeline ([`parse_title_job_wait`]).
+fn title_job_wait() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| parse_title_job_wait(std::env::var("LARP_PSO_TITLE_JOB_WAIT_MS").ok().as_deref())))
+}
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -939,6 +1067,10 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// The title's render phases are built ([`wait_until_all_made`] returned):
+/// its creations from then are in play.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -965,6 +1097,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1554,6 +1687,22 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_title_job_wait_defaults_to_100_ms() {
+        assert_eq!(parse_title_job_wait(None), 100);
+        assert_eq!(parse_title_job_wait(Some("")), 100);
+        assert_eq!(parse_title_job_wait(Some("x")), 100);
+        assert_eq!(parse_title_job_wait(Some("-5")), 100);
+        assert_eq!(parse_title_job_wait(Some("250")), 250);
+        assert_eq!(parse_title_job_wait(Some(" 0 ")), 0);
+        // Oversized values are cut to the maximum (no `Instant` overflow).
+        assert_eq!(parse_title_job_wait(Some("2000")), 2_000);
+        assert_eq!(parse_title_job_wait(Some("2001")), TITLE_JOB_WAIT_MAX_MS);
+        assert_eq!(parse_title_job_wait(Some("18446744073709551615")), TITLE_JOB_WAIT_MAX_MS);
+        let deadline = std::time::Instant::now().checked_add(Duration::from_millis(parse_title_job_wait(Some("18446744073709551615"))));
+        assert!(deadline.is_some());
     }
 
     #[test]

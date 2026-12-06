@@ -12606,6 +12606,7 @@ impl<'a> Lower<'a> {
         }
         let name = inst.name();
         // A load or sample with no channel enabled returns the first.
+        let no_channel = *dmask == 0;
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
         let guard = self.guard(b, i)?;
@@ -12681,7 +12682,9 @@ impl<'a> Lower<'a> {
             let Fields::Image { cache, .. } = &inst.fields else {
                 unreachable!()
             };
-            if *d16 || *a16 {
+            // a16 packs the coordinates two to a VGPR (`addr_val` unpacks them); the data
+            // stays 32 bits. Only d16 data would be a 16-bit atomic.
+            if *d16 {
                 return Err("a 16-bit image atomic");
             }
             // Compare-exchange consumes a replacement followed by a comparand.
@@ -12770,8 +12773,12 @@ impl<'a> Lower<'a> {
                 return Err("an image store to a mip level");
             }
             // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            if *dmask != 0xF {
+            // float format (the console converts by the view's format). With
+            // some channels the data VGPRs hold the enabled ones in order; DXIL
+            // writes all four, so the others are taken as 0 (1 for alpha), which
+            // a format without them drops: a one-channel counter cleared by a
+            // store of channel x alone, say.
+            if no_channel {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -12784,6 +12791,12 @@ impl<'a> Lower<'a> {
             };
             let mut vals = Vec::new();
             for k in 0..4u8 {
+                if *dmask & (1 << k) == 0 {
+                    vals.push(self.s.m.f32(if k == 3 { 1f32.to_bits() } else { 0 }));
+                    continue;
+                }
+                // the place among the enabled channels (`k` for all four)
+                let k = (*dmask & ((1 << k) - 1)).count_ones() as u8;
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;

@@ -15,8 +15,9 @@
   screen). The luma is read from a screen capture of the window; no image is kept.
 
   Run it from Windows PowerShell 5.1 (`powershell -File ...`), which has System.Drawing. The title must not run
-  as administrator: from an elevated shell pass -Restricted, which starts larp with the Administrators group
-  deny-only, no privileges and medium integrity (RestrictedToken.cs), and checks that before measuring.
+  as administrator: from an elevated shell pass -Restricted, which uses the same user's unelevated
+  explorer.exe token (medium integrity, Administrators deny-only) via RestrictedToken.cs, and checks that
+  before measuring.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\measure\Measure-Scene.ps1 -Tag main-1 `
@@ -66,6 +67,12 @@ if (-not $PresentMon) {
     if ($found) { $PresentMon = $found.Source }
 }
 if (-not $PresentMon -or -not (Test-Path $PresentMon)) { throw 'PresentMon not found: pass -PresentMon <path to PresentMon.exe>' }
+$pmVersion = $null
+try {
+    $pmInfo = (Get-Item -LiteralPath $PresentMon).VersionInfo
+    $pmVersion = if ($pmInfo.FileVersion) { $pmInfo.FileVersion } else { $pmInfo.ProductVersion }
+}
+catch { }
 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -133,7 +140,10 @@ $vars = @{}
 if ($DataDir) { $vars.LARP_DATA_DIR = $DataDir }
 if ($CacheDir) { $vars.LARP_CACHE_DIR = $CacheDir }
 foreach ($k in $Env.Keys) { $vars[$k] = [string]$Env[$k] }
+if (-not $vars.ContainsKey('LARP_LOG')) { $vars.LARP_LOG = 'info' }
+$inherited = @(Get-ChildItem Env:LARP_* -ErrorAction SilentlyContinue | Where-Object { -not $vars.ContainsKey($_.Name) })
 $lines = @('@echo off')
+foreach ($entry in $inherited) { $lines += "set `"$($entry.Name)=`"" }
 foreach ($k in $vars.Keys) {
     if ($vars[$k] -eq '') { $lines += "set $k=" } else { $lines += "set `"$k=$($vars[$k])`"" }
 }
@@ -150,7 +160,7 @@ for ($i = 0; $i -lt 60 -and -not $script:proc; $i++) {
     $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$cmdPid AND Name='larp.exe'" | Select-Object -First 1
     if ($child) { $script:proc = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue }
 }
-$summary = [ordered]@{ tag = $Tag; larp = $Larp; console = $Console; env = $vars; extra_args = $ExtraArgs; valid = $false; reason = '' }
+$summary = [ordered]@{ tag = $Tag; larp = $Larp; console = $Console; env = $vars; extra_args = $ExtraArgs; measure_sec = $MeasureSec; presentmon_version = $pmVersion; valid = $false; reason = '' }
 function Save-Summary { $summary | ConvertTo-Json -Depth 4 | Set-Content $summaryFile -Encoding utf8 }
 if (-not $script:proc) { $summary.reason = 'larp.exe did not start'; Save-Summary; throw $summary.reason }
 if ($Restricted) {
@@ -180,7 +190,7 @@ if ($Steps) { Invoke-Steps $Steps }
 if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $false) }
 Start-Sleep $SettleSec
 $pm = Start-Process -FilePath $PresentMon -PassThru -WindowStyle Hidden -ArgumentList @(
-    '--process_id', $script:proc.Id, '--output_file', $csv, '--timed', $MeasureSec, '--terminate_after_timed', '--no_console_stats')
+    '--process_id', "$($script:proc.Id)", '--output_file', "`"$csv`"", '--timed', "$MeasureSec", '--terminate_after_timed', '--no_console_stats')
 $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 $samples = @()
 $cpu0 = $script:proc.TotalProcessorTime.TotalSeconds; $c0 = Get-Date
@@ -205,27 +215,39 @@ while ((Get-Date) -lt $end -and -not $script:proc.HasExited) {
 }
 if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $true) }
 $pm | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+$pmExit = $null
+if ($pm.HasExited) { $pmExit = $pm.ExitCode } else { try { $pm.Kill() } catch { } }
+$titleExit = if ($script:proc.HasExited) { $script:proc.ExitCode } else { $null }
 $exitedEarly = $script:proc.HasExited
 Stop-Larp
 $samples | Export-Csv $samplesFile -NoTypeInformation
+$summary.presentmon_exit = $pmExit
+$summary.title_exit_code = $titleExit
 
 # The summary.
 function Get-Percentile($sorted, $p) { $sorted[[math]::Min($sorted.Count - 1, [int][math]::Round($p / 100 * ($sorted.Count - 1)))] }
+$gaps = @()
+$seconds = 0
 if (Test-Path $csv) {
     $rows = Import-Csv $csv
-    $times = $rows | ForEach-Object { [double]$_.TimeInMs }
-    $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' } | ForEach-Object { [double]$_.MsBetweenPresents } | Sort-Object)
-    $seconds = ($times[-1] - $times[0]) / 1000
+    $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' -and $_.MsBetweenPresents -ne '' } |
+        ForEach-Object { [double]$_.MsBetweenPresents } | Sort-Object)
+    # PresentMon versions differ (1.x TimeInSeconds; 2.x TimeInMs,
+    # CPUStartTimeInMs or CPUStartTime), but the frame gaps are common and
+    # their sum is the measured duration.
+    $seconds = if ($gaps.Count) { ($gaps | Measure-Object -Sum).Sum / 1000 } else { 0 }
     $summary.presents = $rows.Count
     $summary.seconds = [math]::Round($seconds, 1)
-    $summary.fps = [math]::Round(($rows.Count - 1) / $seconds, 2)
-    $summary.median_ms = [math]::Round((Get-Percentile $gaps 50), 1)
-    $summary.p95_ms = [math]::Round((Get-Percentile $gaps 95), 1)
-    $summary.p99_ms = [math]::Round((Get-Percentile $gaps 99), 1)
-    $summary.max_ms = [math]::Round($gaps[-1], 1)
-    $summary.frames_over_250ms = @($gaps | Where-Object { $_ -gt 250 }).Count
-    $summary.frames_over_500ms = @($gaps | Where-Object { $_ -gt 500 }).Count
-    $summary.frames_over_1000ms = @($gaps | Where-Object { $_ -gt 1000 }).Count
+    $summary.fps = if ($seconds -gt 0) { [math]::Round($gaps.Count / $seconds, 2) } else { $null }
+    if ($gaps.Count) {
+        $summary.median_ms = [math]::Round((Get-Percentile $gaps 50), 1)
+        $summary.p95_ms = [math]::Round((Get-Percentile $gaps 95), 1)
+        $summary.p99_ms = [math]::Round((Get-Percentile $gaps 99), 1)
+        $summary.max_ms = [math]::Round($gaps[-1], 1)
+        $summary.frames_over_250ms = @($gaps | Where-Object { $_ -gt 250 }).Count
+        $summary.frames_over_500ms = @($gaps | Where-Object { $_ -gt 500 }).Count
+        $summary.frames_over_1000ms = @($gaps | Where-Object { $_ -gt 1000 }).Count
+    }
 }
 $withPicture = @($samples | Where-Object { $_.luma_sd -ge $MinLumaSd -and $_.draws -ge $SceneDraws }).Count
 $summary.samples = $samples.Count
@@ -237,6 +259,7 @@ foreach ($k in 'card_vram_mb', 'process_vram_mb', 'working_set_mb', 'busy_thread
 $summary.reason = ''
 if ($exitedEarly) { $summary.reason = 'larp.exe exited during the measurement' }
 elseif (-not (Test-Path $csv)) { $summary.reason = 'no PresentMon capture' }
+elseif (-not $gaps.Count -or $seconds -le 0) { $summary.reason = 'no usable frames in the PresentMon capture' }
 elseif ($samples.Count -eq 0 -or $withPicture * 2 -le $samples.Count) {
     $summary.reason = "a picture in $withPicture of $($samples.Count) samples (black, flat, menu or loading)"
 }

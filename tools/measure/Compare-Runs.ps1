@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $runs = Get-ChildItem $OutDir -Filter '*.summary.json' | ForEach-Object {
     $s = Get-Content $_.FullName -Raw | ConvertFrom-Json
     $arm, $round = $s.tag -split '-(?=[^-]+$)'
+    $round = if ($round -match '^\d+$') { [int]$round } else { 0 }
     [pscustomobject]@{ arm = $arm; round = $round; valid = $s.valid; reason = $s.reason; fps = $s.fps; median = $s.median_ms
         p99 = $s.p99_ms; over500 = $s.frames_over_500ms; over1000 = $s.frames_over_1000ms; max = $s.max_ms }
 }
@@ -26,12 +27,13 @@ $runs | Sort-Object arm, round | Format-Table arm, round, valid, fps, median, p9
 $metrics = 'fps', 'median', 'p99', 'over500', 'over1000', 'max'
 $means = [ordered]@{}
 foreach ($arm in $Arms) {
-    $valid = @($runs | Where-Object { $_.arm -eq $arm -and $_.valid })
-    $m = [ordered]@{ arm = $arm; runs = $valid.Count }
+    $all = @($runs | Where-Object { $_.arm -eq $arm })
+    $valid = @($all | Where-Object { $_.valid })
+    $m = [ordered]@{ arm = $arm; runs = "$($valid.Count)/$($all.Count)" }
     foreach ($k in $metrics) { $m[$k] = if ($valid.Count) { [math]::Round(($valid | Measure-Object $k -Average).Average, 2) } else { $null } }
     $means[$arm] = [pscustomobject]$m
 }
-'Means of the valid runs:'
+'Means of the valid runs (valid/total):'
 $means.Values | Format-Table -AutoSize | Out-String -Width 200
 
 $base = $means[$Arms[0]]
@@ -44,5 +46,5 @@ foreach ($arm in $Arms | Select-Object -Skip 1) {
         $note = if ([math]::Abs($d) -lt 5) { ' (noise)' } else { '' }
         '{0} {1} -> {2} ({3:+0.0;-0.0} %{4})' -f $k, $a, $b, $d, $note
     }
-    "$arm vs $($Arms[0]): " + ($parts -join '; ')
+    "$arm (n=$($means[$arm].runs)) vs $($Arms[0]) (n=$($base.runs)): " + ($parts -join '; ')
 }

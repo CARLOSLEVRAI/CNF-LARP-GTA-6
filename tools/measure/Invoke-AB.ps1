@@ -44,18 +44,29 @@ $rounds = if ($cfg.Rounds) { [int]$cfg.Rounds } else { 3 }
 $cache = $cfg.Common.CacheDir
 $snapshot = Join-Path $OutDir 'cache-snapshot'
 $lists = 'created-pipelines.bin', 'created-shaders.bin', 'quad-pipelines.txt'
+$baseline = @{}
 if ($cfg.ResetCache) {
     if (-not $cache) { throw 'ResetCache needs Common.CacheDir' }
     New-Item -ItemType Directory -Force -Path $snapshot | Out-Null
     foreach ($f in $lists) { $p = Join-Path $cache "pipelines\$f"; if (Test-Path $p) { Copy-Item $p $snapshot -Force } }
+    foreach ($item in @(Get-ChildItem (Join-Path $cache 'pipelines'), (Join-Path $cache 'shaders') -Recurse -File -ErrorAction SilentlyContinue)) {
+        $baseline[$item.FullName] = $true
+    }
     $since = Get-Date
 }
 function Reset-Cache {
-    foreach ($f in $lists) { $p = Join-Path $snapshot $f; if (Test-Path $p) { Copy-Item $p (Join-Path $cache 'pipelines') -Force } }
-    $newer = Get-ChildItem (Join-Path $cache 'pipelines'), (Join-Path $cache 'shaders') -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -gt $since -and $lists -notcontains $_.Name }
+    foreach ($f in $lists) {
+        $p = Join-Path $snapshot $f
+        $cur = Join-Path $cache "pipelines\$f"
+        if (Test-Path $p) { Copy-Item $p $cur -Force }
+        elseif (Test-Path $cur) { Remove-Item $cur -Force }
+    }
+    $all = @(Get-ChildItem (Join-Path $cache 'pipelines'), (Join-Path $cache 'shaders') -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $lists -notcontains $_.Name })
+    $newer = @($all | Where-Object { -not $baseline.ContainsKey($_.FullName) })
     $newer | Remove-Item -Force
-    Write-Output "cache: lists restored, $(@($newer).Count) newer files removed"
+    $changed = @($all | Where-Object { $baseline.ContainsKey($_.FullName) -and $_.LastWriteTime -gt $since })
+    Write-Output "cache: lists restored, $($newer.Count) new files removed, $($changed.Count) baseline files changed (left in place)"
 }
 
 for ($round = 1; $round -le $rounds; $round++) {

@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -884,6 +884,9 @@ fn listed() {
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut seen_shaders: HashSet<usize> = HashSet::new();
+        let mut unique_shaders: Vec<Arc<Shader>> = Vec::new();
+        let mut pendings: Vec<(Arc<Pending>, Option<Arc<Pending>>)> = Vec::with_capacity(list.len());
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -895,16 +898,35 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            let quad = (p.graphics.is_some() && with_variant.contains(p.key()))
+                .then(|| shared(Pending::quad_of(&p)));
+            if needs_pretranslation(&p, quad.as_deref(), super::blobs::is_cached) {
+                for shader in &p.shaders {
+                    if seen_shaders.insert(Arc::as_ptr(shader) as usize) {
+                        unique_shaders.push(Arc::clone(shader));
+                    }
+                }
+            }
+            pendings.push((p, quad));
+        }
+        let pretranslate_count = unique_shaders.len();
+        if !unique_shaders.is_empty() && workers() {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push_pretranslate(unique_shaders);
+            AVAILABLE.notify_all();
+        }
+        for (p, quad) in pendings {
             queue(&p);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+            if let Some(q) = quad {
+                queue(&q);
                 variants += 1;
             }
         }
         tracing::info!(
             listed = list.len(),
             queued,
+            pretranslate_shaders = pretranslate_count,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1151,6 +1173,11 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+enum Work {
+    Pipeline(Arc<Pending>),
+    Shader(Arc<Shader>),
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1159,6 +1186,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    pretranslate: VecDeque<Arc<Shader>>,
 }
 
 impl Queue {
@@ -1167,7 +1195,13 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            pretranslate: VecDeque::new(),
         }
+    }
+
+    fn push_pretranslate(&mut self, shaders: Vec<Arc<Shader>>) {
+        self.pretranslate
+            .extend(shaders.into_iter().filter(|s| s.translated.get().is_none()));
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1188,22 +1222,28 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self) -> Option<Work> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some(Work::Pipeline(p));
+        }
+        if let Some(shader) = std::iter::from_fn(|| self.pretranslate.pop_front())
+            .find(|s| s.translated.get().is_none())
+        {
+            return Some(Work::Shader(shader));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
+        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             .or_else(|| {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some(Work::Pipeline(p))
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1232,14 +1272,26 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next_work() -> Work {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some(work) = queue.pop() {
+            return work;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Whether `p`'s shaders need translation during startup warmup: compute
+/// pipelines always read their translated shaders for root-signature layout,
+/// while unrequested graphics pipelines skip `HostPipeline::new` whenever all
+/// of their blobs (base and quad variant) are already cached on disk.
+fn needs_pretranslation(
+    p: &Pending,
+    quad: Option<&Pending>,
+    is_cached: impl Fn(&str) -> bool,
+) -> bool {
+    p.computes() || !is_cached(p.key()) || quad.is_some_and(|q| !is_cached(q.key()))
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1374,7 +1426,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let work = next_work();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
@@ -1389,14 +1441,21 @@ fn workers() -> bool {
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        match work {
+                            Work::Shader(shader) => {
+                                let _ = shader.translated();
+                            }
+                            Work::Pipeline(p) => {
+                                let began = Instant::now();
+                                BUSY.fetch_add(1, Ordering::Relaxed);
+                                p.make();
+                                BUSY.fetch_sub(1, Ordering::Relaxed);
+                                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                                finished();
+                            }
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -1587,7 +1646,12 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
-        std::iter::from_fn(|| queue.pop()).map(|p| p.shaders[0].hash.clone()).collect()
+        std::iter::from_fn(|| queue.pop())
+            .map(|work| match work {
+                Work::Pipeline(p) => p.shaders[0].hash.clone(),
+                Work::Shader(s) => format!("pre:{}", s.hash),
+            })
+            .collect()
     }
 
     #[test]
@@ -1603,6 +1667,46 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn queue_runs_pretranslate_after_requested_and_before_compute_and_graphics() {
+        let mut queue = Queue::new();
+        let [v1, c1, v2] =
+            [pending("vertex", "v1"), pending("compute", "c1"), pending("vertex", "v2")];
+        let s_todo = Arc::clone(&v1.shaders[0]);
+        let s_done = Arc::new(Shader {
+            stage: "pixel",
+            hash: "done".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::from(None),
+            quad: OnceLock::new(),
+        });
+        assert_eq!(queue.push(&v1, QUEUED), Some(true));
+        assert_eq!(queue.push(&c1, QUEUED), Some(true));
+        assert_eq!(queue.push(&v2, REQUESTED), Some(true));
+        queue.push_pretranslate(vec![s_done, s_todo]);
+        assert_eq!(drained(&mut queue), ["v2", "pre:v1", "c1", "v1"]);
+    }
+
+    #[test]
+    fn cached_graphics_pipelines_skip_pretranslation_while_compute_and_uncached_keep_it() {
+        let g = Arc::new(Pending::new(
+            vec![pending("vertex", "v_cached").shaders[0].clone()],
+            Some(Box::new(GraphicsState::default())),
+        ));
+        let q = Pending::quad_of(&g);
+        let c = Pending::new(
+            vec![pending("compute", "c_cached").shaders[0].clone()],
+            None,
+        );
+        // Both base & quad cached -> graphics skips pretranslation; compute still needs it.
+        assert!(!needs_pretranslation(&g, None, |_| true));
+        assert!(!needs_pretranslation(&g, Some(&q), |_| true));
+        assert!(needs_pretranslation(&c, None, |_| true));
+        // Base cached, quad uncached -> still needs pretranslation for the quad variant.
+        let base_key = g.key().to_owned();
+        assert!(needs_pretranslation(&g, Some(&q), |k| k == base_key));
     }
 
     #[test]

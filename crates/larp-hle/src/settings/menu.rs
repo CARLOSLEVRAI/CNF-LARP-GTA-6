@@ -120,6 +120,8 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
+    /// The performance panel's size as the menu last showed it (F9 changes it as well).
+    panel_size: u32,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -375,6 +377,12 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         }
         s.menu.swallow = false;
         return false;
+    }
+    // F9 changed the panel's size with the menu open: the row of it is shown again.
+    let size = larp_gpu::overlay::perf::size() as u32;
+    if size != s.menu.panel_size {
+        s.menu.panel_size = size;
+        show(s);
     }
     let now = Instant::now();
     let mut act = pressed;

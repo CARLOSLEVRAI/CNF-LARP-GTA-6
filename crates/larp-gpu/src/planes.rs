@@ -18,8 +18,13 @@
 //! interface elements into a cleared target leaves in it.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! same picture. Under an HDR output mode (`LARP_HDR=1`, which the layer now
+//! reports through `XDisplayTryEnableHdrMode`), `frame_end` gives the
+//! interface first: an 8-bit plane ahead of the 10-bit scene. Drawn in that
+//! order the swap chain took the interface's 8-bit format (no HDR10), and
+//! the opaque scene covered the interface, black on the start screens
+//! (#58, #350: HDR with an output below 4K, where the title draws its
+//! interface as a plane of its own). [`hdr_scene_first`] picks the scene.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -326,6 +331,24 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// Under an HDR output mode, the index of the plane to draw first, given
+/// the planes' formats in the order the title passed them: the first plane
+/// whose format is presented as 10-bit or 16-bit float (the scene) when the
+/// title's first plane is not one, else 0 (the title's order is kept). The
+/// others are blended over it in their order, as SDR interface planes.
+pub(crate) fn hdr_scene_first(formats: &[DXGI_FORMAT]) -> usize {
+    let wide = |format: DXGI_FORMAT| {
+        matches!(
+            crate::host::swap_format(format),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+        )
+    };
+    match formats.first() {
+        Some(&first) if !wide(first) => formats.iter().position(|&format| wide(format)).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -413,6 +436,22 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_hdr_the_scene_plane_is_drawn_first() {
+        let ui = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let scene = DXGI_FORMAT_R10G10B10A2_UNORM;
+        // The title's HDR order: the interface, then the scene.
+        assert_eq!(hdr_scene_first(&[ui, scene]), 1);
+        // Already the scene first, or a 16-bit float scene first: kept.
+        assert_eq!(hdr_scene_first(&[scene, ui]), 0);
+        assert_eq!(hdr_scene_first(&[DXGI_FORMAT_R16G16B16A16_FLOAT, ui]), 0);
+        assert_eq!(hdr_scene_first(&[ui, DXGI_FORMAT_R16G16B16A16_FLOAT]), 1);
+        // No wide plane (an SDR picture), or one plane: the title's order.
+        assert_eq!(hdr_scene_first(&[ui, DXGI_FORMAT_B8G8R8A8_UNORM]), 0);
+        assert_eq!(hdr_scene_first(&[ui]), 0);
+        assert_eq!(hdr_scene_first(&[]), 0);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

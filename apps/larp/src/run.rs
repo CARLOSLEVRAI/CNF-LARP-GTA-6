@@ -145,6 +145,10 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPT_ICONS=native: the pad icons keep the pad's pictures
+    //     (Xbox, or PlayStation when that style is picked) and the movie gets a key
+    //     cap / mouse picture for every KEY_* / MOUSE_* source; `prompticons`
+    //     has the title pick the action's key while the keyboard is in use.
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
@@ -154,13 +158,20 @@ pub fn run(
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
             _ => auto_prompt_style(),
         };
+        let native_icons = larp_game::prompts::native_requested();
+        let style = match style {
+            Some(larp_game::prompts::Style::PlayStation) => Some(larp_game::prompts::Style::PlayStation),
+            _ if native_icons => Some(larp_game::prompts::Style::Stock),
+            other => other,
+        };
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                larp_game::prompts::Style::Stock => "pad pictures + native key icons",
             };
             
-            if style == larp_game::prompts::Style::KeyCaps
+            if (style == larp_game::prompts::Style::KeyCaps || native_icons)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
@@ -248,6 +259,104 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The mapper's mouse/cursor sources (`LARP_CURSOR_PROBE`, `LARP_MENU_CURSOR`;
+    // both off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menucursor::install(image.base()) };
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
+    // default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::contextprobe::install(image.base()) };
+    // The native mouse look (`LARP_NATIVE_MOUSE_LOOK=1`; off by default; build
+    // 1.0.2.1 only), before the menu mappings (which add its look mappings).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mouselook::install(image.base()) };
+    // The menu cursor actions' mouse mappings and events (`LARP_MENU_MAPPINGS=1`;
+    // off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menumappings::install(image.base()) };
+    // The engine's keyboard+mouse device attached to the input mapper
+    // (`LARP_NATIVE_KBM=1`; off by default; build 1.0.2.1 only), before the
+    // title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The prompt probe (`LARP_PROMPT_PROBE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only), before the prompt icons and the title run.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptprobe::install(image.base()) };
+    // The action probe (`LARP_ACTION_PROBE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only): per watched action, its value and
+    // bindings when they change, read in the mapper's tick.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::actionprobe::install(image.base()) };
+    // The prompts show the key of their action with the keyboard in use
+    // (`LARP_PROMPT_ICONS=native`; off by default; build 1.0.2.1 only), after
+    // the native kbm, before the last input and the title run (the same
+    // order as the probes of a later change, which compare its bytes).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::prompticons::install(image.base()) };
+    // The title's device in use follows the last device with real input
+    // again, starting on the keyboard without a host pad (with
+    // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
+    // after the menu mappings and the native kbm (they compare 0x41c94d0's
+    // bytes), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::lastinput::install(image.base()) };
+    // The UI behaviour probe (`LARP_UI_CURSOR_PROBE=1`, log only; off by
+    // default; 1.0.2.1's vtables only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::uicursorprobe::install(image.base()) };
+    // The mouse on the menus' items (`LARP_MENU_POINTER`; on by default with
+    // `LARP_MENU_CURSOR=1`; build 1.0.2.1 only), after the UI probe (its
+    // thunks stay underneath), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menupointer::install(image.base()) };
+    // The keyboard picture of the Controls screen: drawn in place of the
+    // pad's texture `CONTROLLER` while the title's device in use is the
+    // keyboard+mouse, with the keys (`larp_hle::keymap`'s bindings) of the
+    // preview selected on the tab (build 1.0.2.1). Only with the keys by
+    // action (`LARP_NATIVE_KEYMAP=1`) or `LARP_KEYBOARD_ART=on`; before the
+    // title runs.
+    let keyboard_art = std::env::var("LARP_KEYBOARD_ART").map(|v| v.trim().to_ascii_lowercase());
+    if matches!(keyboard_art.as_deref(), Ok("on" | "1" | "keyboard"))
+        || (larp_hle::keymap::requested() && !matches!(keyboard_art.as_deref(), Ok("off" | "0" | "pad")))
+    {
+        larp_gpu::texswap::arm();
+        // SAFETY: the mapped title image, mapped for the process's life; no
+        // title thread runs yet.
+        unsafe {
+            larp_game::keyboard_art::watch(
+                image.base(),
+                || {
+                    larp_hle::keymap::bindings()
+                        .into_iter()
+                        .map(|b| (b.id, b.keys.map(|k| k.map(larp_hle::keymap::key_name))))
+                        .collect()
+                },
+                larp_gpu::texswap::set_controller_art,
+            )
+        };
+    }
+    // The keyboard in the title's settings: the Controls tab's cells with the
+    // keys and a key-mapping page (`LARP_KEYMAP_SCREEN=log|1`; off by default;
+    // experimental; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::keymapscreen::install(image.base()) };
+    // The key-mapping row probe (`LARP_KEYMAP_ROW_PROBE=1`, log only;
+    // `diagnostics` builds; build 1.0.2.1 only): the list's type -> prefab
+    // lookup `0x230eaa0` and the prefab registry `0x18e4f70`.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::rowprobe::install(image.base()) };
+    // The live UI tracer (`LARP_UI_TRACE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only): entry hooks on the menus' message
+    // dispatch, focus, scroll and script events, F11 records. After the
+    // modules that compare or detour the same functions.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::uitrace::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -613,7 +722,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Stock) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );

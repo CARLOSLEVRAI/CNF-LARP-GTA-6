@@ -28,15 +28,41 @@ macro_rules! assert_layout {
     }};
 }
 
+#[cfg(feature = "diagnostics")]
+pub mod actionprobe;
+pub mod contextprobe;
 pub mod firstperson;
 mod host;
+pub mod input_gates;
+mod inputnames;
+pub mod inputrules;
+#[cfg(feature = "diagnostics")]
+pub mod keyautotest;
+pub mod keymap;
+pub mod keymapscreen;
+pub mod lastinput;
 pub mod mousehook;
+pub mod mouselook;
+pub mod mousesens;
 pub mod modules;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod memcheck;
+pub mod menucursor;
+pub mod menumappings;
+pub mod menupointer;
+pub mod nativekbm;
+pub mod prompticons;
+#[cfg(feature = "diagnostics")]
+pub mod promptprobe;
+#[cfg(feature = "diagnostics")]
+pub mod rowprobe;
 pub mod settings;
+pub mod uicursorprobe;
+#[cfg(feature = "diagnostics")]
+pub mod uitrace;
 pub mod vehicle;
 
 pub use host::HostPolicy;

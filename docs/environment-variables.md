@@ -91,3 +91,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
 | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
 | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+
+### Memory, Threading, Shaders & Caching
+| Option / Variable | Values | Default | Description |
+|---|---|---|---|
+| `--card-budget <MB>` *(CLI flag on `larp.exe run`)* | `<MB>` | system VRAM budget | Caps the VRAM budget (in MiB) the layer targets, using the lower of this value and the system's reported budget (also configurable as `card_budget` in the `F10` menu). |
+| `LARP_ALIAS_SHARE` | `0`, `1` | auto (`1` if budget < 10 GiB) | Forces alias pool host copies to share memory (`1`) or stay separate per resource (`0`), overriding the automatic 10 GiB budget threshold. |
+| `LARP_CORES` | `fast`, `title`, `free` | `fast` | Thread CPU affinity policy: `fast` binds title/frame threads to the fastest core class / largest L3 cache while leaving background workers unbound; `title` maps the 14 console processors onto host cores; `free` leaves all threads unbound. |
+| `LARP_DSTORAGE_CACHE_GB` | `<GB>` | `256` | Size limit in GiB for the persistent DirectStorage decoded-result cache (`dstorage\data.bin` in the cache directory). |
+| `LARP_RT_WHOLE` | set / unset | unset | Allocates ray-tracing acceleration structure memory and the positions pool as whole buffers instead of reserved (tiled) buffers even when tiled resources are supported (useful for frame captures/replays). |
+| `LARP_SHADER_OPT` | `0` or decimal/`0x` hex bitmask | `0x7f` (all passes) | Bitmask of DXIL clean-up passes run during shader translation (`1` dead code, `2` constants/identities, `4` value reuse, `8` branch facts, `16` local loads, `32` wave-half first-lane, `64` cross-block read-only loads); part of the shader cache key. |
+| `LARP_SKIP_PIPELINES` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines are not queued and whose draws/dispatches are skipped. |

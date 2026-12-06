@@ -420,6 +420,9 @@ impl Recorder {
         };
         let usual = self.usual();
         USUAL.store(usual.to_bits(), Ordering::Relaxed);
+        // The stutters, marked against the usual time now (a frame noted before there was one, as
+        // while the small panel showed, is marked too).
+        let is_red = |ms: f32, counted: bool| counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
         // (Read by the frames from now on; each one keeps the number it was noted with.)
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         let rate30 = paint::rates(
@@ -427,7 +430,7 @@ impl Recorder {
             usual,
             self.frames
                 .iter()
-                .copied(),
+                .map(|&(at, ms, _, c, sh)| (at, ms, is_red(ms, c), c, sh)),
         );
         let (w, h) = output();
         let host = crate::host::host();
@@ -483,7 +486,7 @@ impl Recorder {
             upscaler,
             hw: sensors::Reading::default(),
             hist30: self.frames.iter().map(|f| f.1).collect(),
-            hist30_red: self.frames.iter().map(|f| f.2).collect(),
+            hist30_red: self.frames.iter().map(|f| is_red(f.1, f.3)).collect(),
             hist30_at: self.frames.iter().map(|f| f.0).collect(),
             graph_ms: now,
             hist30_counted: self.frames.iter().map(|f| f.3).collect(),
@@ -545,6 +548,19 @@ fn paint_loop(from: Receiver<Ask>) {
         // (The small panel shows the rate alone: none of the sensors and queries of the others.)
         if size != Size::Small {
             extra = frozen.extra();
+        }
+        // The processor's and the memory's figures only where a part that shows them does (the
+        // medium panel with those parts hidden asks for none); the others keep them.
+        let system = size != Size::Small
+            && (size != Size::Medium
+                || [
+                    super::panels::Part::System,
+                    super::panels::Part::Hardware,
+                    super::panels::Part::MiniGraphs,
+                ]
+                    .into_iter()
+                    .any(super::panels::shows));
+        if system {
             s.hw = sensors.read();
             meter.sample();
             s.cpu_pct = meter.total_pct;
@@ -580,6 +596,9 @@ fn paint_loop(from: Receiver<Ask>) {
             extra.ram_history = histories[1].iter().copied().collect();
             extra.vram_history = histories[2].iter().copied().collect();
             extra.fps_history = histories[3].iter().copied().collect();
+        } else {
+            // (Samples from before a pause are not drawn beside the new ones.)
+            histories.iter_mut().for_each(VecDeque::clear);
         }
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
         match size {

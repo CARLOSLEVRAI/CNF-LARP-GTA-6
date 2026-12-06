@@ -107,6 +107,24 @@ Once configured, you can start the game simply with:
 
 ---
 
+## MAKO Frame Generation (optional)
+
+[MAKO Renderer](https://github.com/eugeniosegala/MAKO) is a Vulkan layer that generates frames outside `larp`, between vkd3d-proton and the screen, from the finished frames (no depth or motion vectors from the title; any card; needs no upscaler). `larp` loads nothing of it: it only sets MAKO's rate, from the `F10` menu's **Frame generator: mako** and **Frame generation: off / 2x / 3x / 4x**, and MAKO takes a change within a quarter of a second. While `mako` is chosen none of `larp`'s own generators (DLSS, FSR, MVFG, DittoSR) runs.
+
+1. Install MAKO Renderer (its standalone Linux archive; `mako-launch` ends up in `~/.local/bin`).
+2. Give it a settings file for `larp`:
+
+   ```bash
+   mkdir -p ~/.config/larp
+   cp linux/mako.example.toml ~/.config/larp/mako.toml
+   ```
+
+3. Start the game with `./linux/run.sh` as usual. With that file there, `run.sh` starts the game through `mako-launch` with it (`MAKO_CONFIG`, profile `Larp`, matching `larp.exe`) and tells `larp.exe` where it is (`LARP_MAKO_CONFIG`). `./linux/run.sh --print-env` shows whether MAKO is used; `LARP_MAKO=0` leaves it out.
+
+The performance panel (`F9`) counts the title's own frames, which MAKO's are not: while MAKO generates, the rate in brackets is the title's rate times the rate MAKO reports in its own state record (`runtime-state/` beside the settings file), and a `MAKO` row says that rate, or why MAKO generates nothing. MAKO's other settings (its frame generation mode, its own overlay) are edited in the file, or with `MAKO_CONFIG=~/.config/larp/mako.toml mako-ui`.
+
+---
+
 ## First-Run Shader Pre-Warming & Controls
 
 - **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.

@@ -94,6 +94,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
     ),
     (
+        "look.tab.audio",
+        &[("look.section.output", &["+loudness_eq"])],
+    ),
+    (
         "look.tab.memory",
         &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
     ),

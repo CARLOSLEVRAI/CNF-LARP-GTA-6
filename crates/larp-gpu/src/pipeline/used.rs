@@ -1,5 +1,5 @@
 //! The graphics pipelines draws have asked for, across runs, made and kept
-//! at the start (`LARP_KEEP_USED`, on unless `0`).
+//! at the start (`LARP_KEEP_USED=1`; off unless asked for).
 //!
 //! A graphics pipeline made at the menu with nothing asking for it is
 //! released, its blob on disk (`super::make`, [`super::make::Pending`]'s
@@ -15,7 +15,8 @@
 //! `used-pipelines.txt` in the pipelines' folder, a line each, written as
 //! it is asked. At the next start the workers make those at the menu, with
 //! the others, and they are kept: the few thousand a session draws with,
-//! not the 95,000 whose keeping took 11.7 GB.
+//! not the 95,000 whose keeping took 11.7 GB. What those kept ones take of
+//! the PC's and the card's memory is not measured yet, so it is asked for.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -24,10 +25,10 @@ use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "used-pipelines.txt";
 
-/// `LARP_KEEP_USED`: on unless it is `0`.
+/// `LARP_KEEP_USED=1`: off unless asked for.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_KEEP_USED").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LARP_KEEP_USED").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The keys in the file's text: its whole lines of a key's form (a line cut
@@ -41,11 +42,12 @@ fn earlier(dir: Option<&Path>) -> &'static HashSet<String> {
     static EARLIER: OnceLock<HashSet<String>> = OnceLock::new();
     EARLIER.get_or_init(|| {
         let keys = dir.map(|d| parse(&std::fs::read_to_string(d.join(FILE)).unwrap_or_default())).unwrap_or_default();
-        tracing::info!(
-            keys = keys.len(),
-            on = on(),
-            "pipelines: the graphics pipelines draws of earlier runs asked for are made at the start and kept (LARP_KEEP_USED)"
-        );
+        if on() {
+            tracing::info!(
+                keys = keys.len(),
+                "pipelines: the graphics pipelines draws of earlier runs asked for are made at the start and kept (LARP_KEEP_USED)"
+            );
+        }
         keys
     })
 }
@@ -62,8 +64,15 @@ static FRESH: Mutex<(Option<HashSet<String>>, Option<std::fs::File>)> = Mutex::n
 /// A draw asked for the graphics pipeline with `key` for the first time in
 /// this run: written down if no run has before.
 pub(crate) fn note(key: &str, dir: Option<&Path>) {
+    if on() {
+        write_down(key, dir);
+    }
+}
+
+/// [`note`], whatever the switch says.
+fn write_down(key: &str, dir: Option<&Path>) {
     let Some(dir) = dir else { return };
-    if !on() || earlier(Some(dir)).contains(key) {
+    if earlier(Some(dir)).contains(key) {
         return;
     }
     let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,9 +109,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-used-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = "00112233445566778899aabbccddeeff";
-        assert!(!wanted(key, Some(&dir)));
-        note(key, Some(&dir));
-        note(key, Some(&dir));
+        assert!(!earlier(Some(&dir)).contains(key));
+        write_down(key, Some(&dir));
+        write_down(key, Some(&dir));
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert_eq!(parse(&text).len(), 1);
         assert_eq!(text.matches(key).count(), 1);

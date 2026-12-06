@@ -1974,10 +1974,39 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host D3D12 adapter's `dx.op.legacyF32ToF16` rounds toward zero
+/// (NVIDIA, AMD and WARP); see [`set_host_hw_f16_rtz`].
+static HOST_HW_F16_RTZ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records whether the host D3D12 driver's `dx.op.legacyF32ToF16` rounds
+/// toward zero (NVIDIA and AMD), letting RTZ f32-to-f16 conversions lower to
+/// a single hardware instruction instead of ~30 bitwise instructions.
+pub fn set_host_hw_f16_rtz(on: bool) {
+    HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HW_F16_RTZ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_host_hw_f16_rtz<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HW_F16_RTZ.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HW_F16_RTZ.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
 }
 
 thread_local! {
@@ -2166,6 +2195,26 @@ pub fn host_uses_wave32() -> bool {
         return false;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Whether RTZ f32-to-f16 conversions lower to hardware `dx.op.legacyF32ToF16`.
+/// Controlled by [`set_host_hw_f16_rtz`] and overridable with `LARP_HW_F16_RTZ` (`0`/`1`).
+pub fn host_uses_hw_f16_rtz() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HW_F16_RTZ.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("LARP_HW_F16_RTZ")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+    });
+    env.unwrap_or_else(|| HOST_HW_F16_RTZ.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -4796,6 +4845,18 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        // On NVIDIA and AMD, D3D12 `dx.op.legacyF32ToF16` rounds toward zero
+        // (single hardware `F2F.F16.F32.RZ` / `v_cvt_pkrtz_f16_f32`).
+        if rtz && host_uses_hw_f16_rtz() {
+            return self.s.op(
+                c,
+                "legacyF32ToF16",
+                Attr::ReadNone,
+                self.s.t.i32,
+                130,
+                &[f],
+            );
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

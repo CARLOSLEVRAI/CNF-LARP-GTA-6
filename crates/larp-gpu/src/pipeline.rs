@@ -598,6 +598,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines made and the title's waits for them since the last call
+/// (`make::since_report`): `[made, waits, waited_us, longest_us]`.
+pub(crate) fn since_report() -> [u64; 4] {
+    make::since_report()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

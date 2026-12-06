@@ -1707,6 +1707,22 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
     )
 }
 
+/// The line after the frame line, indented as its continuation, while
+/// there were any: the host pipelines made (loaded or compiled) since the
+/// last line, and the waits of title threads for one, their milliseconds
+/// and the longest (`crate::pipeline::since_report`). A long frame beside a
+/// wait says the pipeline is why; none beside it says it is not.
+fn pipelines_line([made, waits, waited_us, longest_us]: [u64; 4]) -> Option<String> {
+    (made != 0 || waits != 0).then(|| {
+        format!(
+            "  pipelines since the last line: {made} made, {waits} waits for one, {:.1} ms waited, \
+             the longest {:.1} ms",
+            waited_us as f64 / 1e3,
+            longest_us as f64 / 1e3,
+        )
+    })
+}
+
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
@@ -13437,6 +13453,9 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                tracing::info!("{line}");
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -13764,6 +13783,25 @@ mod meter_tests {
             card_memory_line([[mb(10_300), mb(9_012), 1, 2], [mb(15_000), mb(312), 3, 4]]),
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
+        );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
+        assert_eq!(pipelines_line([0; 4]), None);
+        assert_eq!(
+            pipelines_line([99, 107, 19_267_000, 2_437_000]).as_deref(),
+            Some(
+                "  pipelines since the last line: 99 made, 107 waits for one, 19267.0 ms waited, \
+                 the longest 2437.0 ms"
+            )
+        );
+        assert_eq!(
+            pipelines_line([3, 0, 0, 0]).as_deref(),
+            Some(
+                "  pipelines since the last line: 3 made, 0 waits for one, 0.0 ms waited, \
+                 the longest 0.0 ms"
+            )
         );
     }
 

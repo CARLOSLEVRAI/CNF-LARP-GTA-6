@@ -915,24 +915,38 @@ fn extra_generated(num_frames_actually_presented: u32) -> u32 {
     num_frames_actually_presented.saturating_sub(1)
 }
 
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn generated_each_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if !is_live {
+        return 0;
+    }
+    extra_generated(fg_per.load(Relaxed))
+}
+
 /// Generated frames Streamline actually presented per title frame on the
 /// last present (`0` when Streamline DLSS-G is not live or inactive).
 pub(crate) fn generated_each() -> u32 {
-    if !live() {
-        return 0;
-    }
-    FG_PER.load(Relaxed).saturating_sub(1)
+    generated_each_from(live(), &FG_PER)
 }
 
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
-        FG_PER.store(1, Relaxed);
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -940,12 +954,12 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let presented = state.num_frames_actually_presented.max(1);
-    FG_PER.store(presented, Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
-    crate::overlay::perf::presented_more(u64::from(extra_generated(presented)));
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1054,5 +1068,20 @@ mod tests {
         assert_eq!(extra_generated(3), 2);
         assert_eq!(extra_generated(4), 3);
         assert_eq!(generated_each(), 0);
+    }
+
+    #[test]
+    fn generated_each_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(generated_each_from(true, &fg_per), 0);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(generated_each_from(true, &fg_per), 2);
+        assert_eq!(generated_each_from(false, &fg_per), 0);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(generated_each_from(true, &fg_per), 0);
     }
 }

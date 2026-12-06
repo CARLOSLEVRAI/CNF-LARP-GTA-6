@@ -104,6 +104,77 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lock-free cache for pipelines drawing into a presented texture:
+/// - `composite` / `non_composite` cache ONLY the [`INTERFACE_COMPOSITE`] hash
+///   predicate (independent of `triangle`), so a non-triangle draw of the
+///   composite pipeline never poisons later one-triangle draws.
+/// - `logged` deduplicates the one-time log line on `!composite` draws
+///   (logging only, matching `main`).
+struct PipelineCache {
+    composite: [AtomicUsize; 4],
+    composite_len: AtomicU32,
+    non_composite: [AtomicUsize; 24],
+    non_composite_len: AtomicU32,
+    logged: [AtomicUsize; 24],
+    logged_len: AtomicU32,
+    write_lock: Mutex<()>,
+}
+
+impl PipelineCache {
+    const fn new() -> Self {
+        Self {
+            composite: [const { AtomicUsize::new(0) }; 4],
+            composite_len: AtomicU32::new(0),
+            non_composite: [const { AtomicUsize::new(0) }; 24],
+            non_composite_len: AtomicU32::new(0),
+            logged: [const { AtomicUsize::new(0) }; 24],
+            logged_len: AtomicU32::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn contains<const N: usize>(slots: &[AtomicUsize; N], len: &AtomicU32, key: usize) -> bool {
+        let n = (len.load(Ordering::Acquire) as usize).min(N);
+        slots[..n].iter().any(|s| s.load(Ordering::Relaxed) == key)
+    }
+
+    fn insert_once<const N: usize>(&self, slots: &[AtomicUsize; N], len: &AtomicU32, key: usize) -> bool {
+        let n = (len.load(Ordering::Acquire) as usize).min(N);
+        if n >= N || slots[..n].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+            return false;
+        }
+        let _guard = lock(&self.write_lock);
+        let n = (len.load(Ordering::Relaxed) as usize).min(N);
+        if n >= N || slots[..n].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+            return false;
+        }
+        slots[n].store(key, Ordering::Relaxed);
+        len.store((n + 1) as u32, Ordering::Release);
+        true
+    }
+
+    fn is_composite(&self, key: usize, check_hashes: impl FnOnce() -> bool) -> bool {
+        if Self::contains(&self.composite, &self.composite_len, key) {
+            return true;
+        }
+        if Self::contains(&self.non_composite, &self.non_composite_len, key) {
+            return false;
+        }
+        let matched = check_hashes();
+        if matched {
+            self.insert_once(&self.composite, &self.composite_len, key);
+        } else {
+            self.insert_once(&self.non_composite, &self.non_composite_len, key);
+        }
+        matched
+    }
+
+    fn should_log(&self, key: usize) -> bool {
+        self.insert_once(&self.logged, &self.logged_len, key)
+    }
+}
+
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents and the draw is
 /// the title's interface composite ([`INTERFACE_COMPOSITE`]; `triangle`:
@@ -121,65 +192,26 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
+    static CACHE: PipelineCache = PipelineCache::new();
     let key = std::ptr::from_ref(pipeline) as usize;
-    // Lock-free caches for the handful of pipelines that ever draw into a
-    // presented texture: avoids global mutex contention and per-draw shader
-    // hash string scans on every backbuffer draw while FG is active.
-    static COMPOSITE_SEEN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-    static COMPOSITE_LEN: AtomicU32 = AtomicU32::new(0);
-    static SEEN: [AtomicUsize; 24] = [const { AtomicUsize::new(0) }; 24];
-    static SEEN_LEN: AtomicU32 = AtomicU32::new(0);
-    static SEEN_LOCK: Mutex<()> = Mutex::new(());
-
-    let composite = if !triangle {
-        false
-    } else {
-        let cn = (COMPOSITE_LEN.load(Ordering::Acquire) as usize).min(COMPOSITE_SEEN.len());
-        if COMPOSITE_SEEN[..cn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
-            true
-        } else {
-            let sn = (SEEN_LEN.load(Ordering::Acquire) as usize).min(SEEN.len());
-            if SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
-                false
-            } else {
-                let matched = INTERFACE_COMPOSITE
-                    .iter()
-                    .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
-                if matched {
-                    let _guard = lock(&SEEN_LOCK);
-                    let cn = (COMPOSITE_LEN.load(Ordering::Relaxed) as usize).min(COMPOSITE_SEEN.len());
-                    if cn < COMPOSITE_SEEN.len()
-                        && !COMPOSITE_SEEN[..cn].iter().any(|s| s.load(Ordering::Relaxed) == key)
-                    {
-                        COMPOSITE_SEEN[cn].store(key, Ordering::Relaxed);
-                        COMPOSITE_LEN.store((cn + 1) as u32, Ordering::Release);
-                    }
-                }
-                matched
-            }
-        }
-    };
+    let composite = triangle
+        && CACHE.is_composite(key, || {
+            INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+        });
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        let sn = (SEEN_LEN.load(Ordering::Acquire) as usize).min(SEEN.len());
-        if sn < SEEN.len() && !SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
-            let _guard = lock(&SEEN_LOCK);
-            let sn = (SEEN_LEN.load(Ordering::Relaxed) as usize).min(SEEN.len());
-            if sn < SEEN.len() && !SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
-                SEEN[sn].store(key, Ordering::Relaxed);
-                SEEN_LEN.store((sn + 1) as u32, Ordering::Release);
-                let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
-                tracing::info!(
-                    pipeline = %pipeline.name,
-                    state = %pipeline.state,
-                    triangle,
-                    hashes = ?hashes,
-                    after_the_copy_in_its_list = list.hudless() != 0,
-                    "frame generation: this pipeline draws into the texture the title presents (the scene's \
-                     composite does; an interface drawn here before the interface composite would be in the \
-                     colour without the interface)"
-                );
-            }
+        if CACHE.should_log(key) {
+            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+            tracing::info!(
+                pipeline = %pipeline.name,
+                state = %pipeline.state,
+                triangle,
+                hashes = ?hashes,
+                after_the_copy_in_its_list = list.hudless() != 0,
+                "frame generation: this pipeline draws into the texture the title presents (the scene's \
+                 composite does; an interface drawn here before the interface composite would be in the \
+                 colour without the interface)"
+            );
         }
         return;
     }
@@ -354,4 +386,62 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_triangle_draw_does_not_poison_composite_pipeline() {
+        let cache = PipelineCache::new();
+        let composite_key = 0x1000;
+
+        // First draw into the presented texture has `triangle = false`:
+        // should not be treated as composite and should log once, without
+        // marking the pipeline as non-composite for later `triangle = true` draws.
+        let mut hash_checks = 0usize;
+        let first = false
+            && cache.is_composite(composite_key, || {
+                hash_checks += 1;
+                true
+            });
+        assert!(!first);
+        assert_eq!(hash_checks, 0);
+        assert!(cache.should_log(composite_key));
+        assert!(!cache.should_log(composite_key));
+
+        // Later draw of the same pipeline with `triangle = true` must still check
+        // the hashes, match, and cache as composite.
+        let second = true
+            && cache.is_composite(composite_key, || {
+                hash_checks += 1;
+                true
+            });
+        assert!(second);
+        assert_eq!(hash_checks, 1);
+
+        // Subsequent `triangle = true` draws hit the cache without re-checking hashes.
+        let third = true && cache.is_composite(composite_key, || panic!("expected cached composite hit"));
+        assert!(third);
+    }
+
+    #[test]
+    fn non_composite_pipeline_cached_after_hash_check() {
+        let cache = PipelineCache::new();
+        let other_key = 0x2000;
+
+        let mut hash_checks = 0usize;
+        let first = cache.is_composite(other_key, || {
+            hash_checks += 1;
+            false
+        });
+        assert!(!first);
+        assert_eq!(hash_checks, 1);
+        assert!(cache.should_log(other_key));
+        assert!(!cache.should_log(other_key));
+
+        let second = cache.is_composite(other_key, || panic!("expected cached non-composite hit"));
+        assert!(!second);
+    }
 }

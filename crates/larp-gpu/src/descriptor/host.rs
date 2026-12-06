@@ -89,19 +89,15 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// (`larp_shader::emit::SLOT_STRIDES`): backed by VRAM (`VramTable`).
+    strides: Option<std::sync::Arc<crate::vram_table::VramTable>>,
     /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
-    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
+    /// GPU/staging memory (avoiding PCIe WC flushes and dirty-page marking).
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
-    /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
-    /// at each host slot begins before the console's view it was made from
-    /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
-    /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
-    /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
-    /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    /// View heaps: raw-view byte shifts (`SLOT_SHIFTS` 8 MiB for precompiled
+    /// replacement shaders, plus `SLOT_SHIFTS_PACKED` 512 KiB 2-bit-per-slot
+    /// table for translated shaders), both backed by VRAM (`VramTable`).
+    shifts: Option<std::sync::Arc<Shifts>>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -468,30 +464,29 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let table = |what: &'static str| {
-            (!sampler)
-                .then(|| {
-                    let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                    // Read by shaders, only written by the CPU: in the card's
-                    // memory, as the lists' scratch memory.
-                    let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
-                    let (buffer, data) = match made {
-                        Some(made) => made,
-                        None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
-                    };
-                    // SAFETY: the buffer's whole mapping; a live buffer.
-                    let gpu = unsafe {
-                        std::ptr::write_bytes(data, 0, bytes as usize);
-                        buffer.GetGPUVirtualAddress()
-                    };
-                    crate::host::name(&buffer, || what.to_owned());
-                    Some((buffer, gpu, data as usize))
-                })
-                .flatten()
-        };
-        let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+        let strides = (!sampler)
+            .then(|| {
+                let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                crate::vram_table::VramTable::new(host, bytes, "element strides by view heap slot")
+            })
+            .flatten();
+        let shifts = (!sampler)
+            .then(|| {
+                let wide_bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let packed_bytes = u64::from(larp_shader::emit::SLOT_SHIFTS_PACKED_COUNT) * 4;
+                let wide = crate::vram_table::VramTable::new(
+                    host,
+                    wide_bytes,
+                    "raw view shifts by view heap slot",
+                )?;
+                let packed = crate::vram_table::VramTable::new(
+                    host,
+                    packed_bytes,
+                    "raw view shifts packed (2-bit) by view heap slot",
+                )?;
+                Some(std::sync::Arc::new(Shifts::new(wide, packed)))
+            })
+            .flatten();
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -555,7 +550,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.clone();
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -1129,18 +1124,29 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.gpu())
     }
 
-    /// The GPU address of the table of raw view shifts by host slot (view
-    /// heaps; see the field).
+    /// The GPU address of the 8 MiB table of raw view shifts (`SLOT_SHIFTS`,
+    /// used by precompiled replacement shaders).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        self.shifts.as_ref().map(|s| s.wide.gpu())
     }
 
-    /// The table of raw view shifts by host slot (see the field).
+    /// The 8 MiB table's buffer, for a list to hold.
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref().map(|s| s.wide.resource())
+    }
+
+    /// The GPU address of the 512 KiB 2-bit-per-slot packed raw-view shift
+    /// table (`SLOT_SHIFTS_PACKED`, used by translated shaders).
+    pub(crate) fn shifts_packed_gpu(&self) -> Option<u64> {
+        self.shifts.as_ref().map(|s| s.packed.gpu())
+    }
+
+    /// The 512 KiB packed shift table's buffer, for a list to hold.
+    pub(crate) fn shifts_packed_buffer(&self) -> Option<&ID3D12Resource> {
+        self.shifts.as_ref().map(|s| s.packed.resource())
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1148,12 +1154,12 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        write_shift(self.shifts.as_deref(), index, shift);
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| s.resource())
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -1316,7 +1322,7 @@ impl HostHeap {
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
+        if let Some(strides) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
             let write_wc = if opt
@@ -1327,9 +1333,7 @@ impl HostHeap {
                 true
             };
             if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                strides.write_u32(index, stride_val);
             }
         }
         let word = (index as usize) >> 6;
@@ -2364,15 +2368,14 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
 pub(crate) struct Shifts {
-    card: *mut u32,
+    wide: std::sync::Arc<crate::vram_table::VramTable>,
+    packed: std::sync::Arc<crate::vram_table::VramTable>,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// Shadow copy of the packed 2-bit-per-slot words (16 slots per u32) so
+    /// concurrent writers to adjacent slots update `packed` atomically.
+    packed_held: Box<[std::sync::atomic::AtomicU32]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
-// time ([`write_shift`]).
-unsafe impl Send for Shifts {}
-// SAFETY: as above.
-unsafe impl Sync for Shifts {}
 
 /// Shifts stored to a table, and those its slot held already (diagnostics
 /// builds).
@@ -2380,10 +2383,24 @@ unsafe impl Sync for Shifts {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Shifts {
-    /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(card: *mut u32) -> Self {
-        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+    /// Over the wide (`SLOT_SHIFTS`) and 2-bit packed (`SLOT_SHIFTS_PACKED`)
+    /// tables: `SLOT_STRIDES_COUNT` zero-initialized slots.
+    fn new(
+        wide: std::sync::Arc<crate::vram_table::VramTable>,
+        packed: std::sync::Arc<crate::vram_table::VramTable>,
+    ) -> Self {
+        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT)
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect();
+        let packed_held = (0..larp_shader::emit::SLOT_SHIFTS_PACKED_COUNT)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+        Self {
+            wide,
+            packed,
+            held,
+            packed_held,
+        }
     }
 }
 
@@ -2404,10 +2421,22 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
         return;
     }
     held.store(shift as u8, Relaxed);
-    // SAFETY: inside the mapping; shaders read it while we write (a
-    // dword, written with the slot's descriptor, which they read at the
-    // same time likewise).
-    unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    shifts.wide.write_u32(index, shift);
+    let word_idx = (index >> 4) as usize;
+    if let Some(slot_word) = shifts.packed_held.get(word_idx) {
+        let bit = (index & 15) * 2;
+        let mask = 3u32 << bit;
+        let two_bits = ((shift >> 2) & 3) << bit;
+        let mut cur = slot_word.load(Relaxed);
+        let next = loop {
+            let updated = (cur & !mask) | two_bits;
+            match slot_word.compare_exchange_weak(cur, updated, Relaxed, Relaxed) {
+                Ok(_) => break updated,
+                Err(actual) => cur = actual,
+            }
+        };
+        shifts.packed.write_u32(word_idx as u32, next);
+    }
 }
 
 /// The report's line (diagnostics builds).

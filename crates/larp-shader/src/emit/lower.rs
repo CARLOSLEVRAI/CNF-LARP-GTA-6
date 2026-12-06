@@ -219,6 +219,8 @@ struct Readers {
     phis: HashMap<Value, Vec<Value>>,
     /// The instructions that read a value.
     insts: HashMap<Value, Vec<Site>>,
+    /// The instruction that defines each non-phi SSA value.
+    defs: HashMap<Value, Site>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
 }
@@ -228,6 +230,7 @@ impl Readers {
         let mut r = Readers {
             phis: HashMap::new(),
             insts: HashMap::new(),
+            defs: HashMap::new(),
             taken: HashMap::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
@@ -239,6 +242,9 @@ impl Readers {
             for (i, at) in block.insts.iter().enumerate() {
                 for &(_, v) in &at.reads {
                     r.insts.entry(v).or_default().push((b, i));
+                }
+                for &(_, v) in &at.writes {
+                    r.defs.insert(v, (b, i));
                 }
             }
         }
@@ -8007,16 +8013,22 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let mut raw = Vec::with_capacity(count as usize);
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(4);
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if k == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * k);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8026,9 +8038,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for j in 0..n {
+                    let x = self.s.m.extract(b, r, j);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                k += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8052,14 +8067,20 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(4);
+                let a = if k == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * k);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8069,9 +8090,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for j in 0..n {
+                    let x = self.s.m.extract(c, r, j);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                }
+                k += n;
             }
             return Ok(());
         }
@@ -8087,29 +8111,27 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
-                    }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
-                    }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+            if let Some(base) = constant {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, at, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                let vals = self.constants_dwords(h, at, addr, count);
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -8679,141 +8701,37 @@ impl<'a> Lower<'a> {
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    /// `0 <= a <= d` and `1 <= w <= 16`: what the console's buffer unit gives
+    /// for a normalized code.
     ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
-    /// which take [`Self::exact_norm`]. The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
+    /// Replaces 24–60 op integer / `UDiv` emulation with bit-exact split-
+    /// reciprocal float math (`UiToFp` + 2–3 `FMul` + 1–2 `FAdd`): `hi` (and
+    /// `mid` for `w >= 13`) keep at most `24 - w` significant bits so `f * hi`
+    /// and `f * mid` are 100% exact in IEEE-754 `f32`, making the final sum
+    /// bit-identical to `(a as f64 / d as f64) as f32` on every GPU whether
+    /// or not the driver contracts `Mul`+`Add` into FMA (exhaustively verified
+    /// across all `w in 1..=16` and all `0 <= a <= 2^w - 1` in unit tests).
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
-        }
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
+        let f = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+        if w <= 1 {
+            return self.as_int(f);
         }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let (hi, second, third) = split_reciprocal(w);
+        let k_hi = self.s.m.f32(hi.to_bits());
+        let p_hi = self.s.m.bin(c, Bin::Mul, f, k_hi);
+        let k_second = self.s.m.f32(second.to_bits());
+        let p_second = self.s.m.bin(c, Bin::Mul, f, k_second);
+        let q = match third {
+            None => self.s.m.bin(c, Bin::Add, p_hi, p_second),
+            Some(lo) => {
+                let k_lo = self.s.m.f32(lo.to_bits());
+                let p_lo = self.s.m.bin(c, Bin::Mul, f, k_lo);
+                let tail = self.s.m.bin(c, Bin::Add, p_second, p_lo);
+                self.s.m.bin(c, Bin::Add, p_hi, tail)
+            }
+        };
+        self.as_int(q)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -9220,7 +9138,8 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
+        // Both `at` (multiple of 16) and `row << 4` are 16-byte aligned.
+        let align = self.s.m.i32(16);
         self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -9231,27 +9150,43 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// `count` contiguous dwords starting at the computed byte `a` (taken
+    /// down to a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]),
+    /// batched into up to 4-dword `rawBufferLoad` calls.
+    fn constants_dwords(&mut self, h: V, at: V, a: V, count: u32) -> Vec<V> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
-        let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
+        let base = self.s.m.bin(c, Bin::And, a, whole);
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0;
+        while k < count {
+            let n = (count - k).min(4);
+            let off = if k == 0 {
+                base
+            } else {
+                let dk = self.s.m.i32(4 * k);
+                self.s.m.bin(c, Bin::Add, base, dk)
+            };
+            let byte = self.s.m.bin(c, Bin::Add, at, off);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            for j in 0..n {
+                let x = self.s.m.extract(c, r, j);
+                out.push(self.as_int(x));
+            }
+            k += n;
+        }
+        out
     }
 
     /// A read of the table's constant view `src` names, for
@@ -9496,8 +9431,9 @@ impl<'a> Lower<'a> {
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
-    /// The dword of the host's table of view shifts at heap slot `index`
-    /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
+    /// The raw-view byte shift (0, 4, 8 or 12) at host heap slot `index`,
+    /// unpacked from the 512 KiB 2-bit-per-slot table (`SLOT_SHIFTS_PACKED`),
+    /// in the current block.
     fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
         // Inside the table whatever the index: a root view has no bounds of
@@ -9505,10 +9441,15 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
-        let iu = self.s.m.undef(self.s.t.i32);
+        let k4 = self.s.m.i32(4);
+        let k2 = self.s.m.i32(2);
+        let k15 = self.s.m.i32(15);
+        let k1 = self.s.m.i32(1);
+        let k3 = self.s.m.i32(3);
+        let word_idx = self.s.m.bin(c, Bin::LShr, slot, k4);
+        let byte = self.s.m.bin(c, Bin::Shl, word_idx, k2);
+        let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS_PACKED);
+        let iu = self.s.m.undef(i32t);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
         let r = self.s.op(
@@ -9519,8 +9460,13 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
-        let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let raw_packed = self.s.m.extract(c, r, 0);
+        let packed = self.as_int(raw_packed);
+        let lane = self.s.m.bin(c, Bin::And, slot, k15);
+        let bit = self.s.m.bin(c, Bin::Shl, lane, k1);
+        let shifted = self.s.m.bin(c, Bin::LShr, packed, bit);
+        let two_bits = self.s.m.bin(c, Bin::And, shifted, k3);
+        self.s.m.bin(c, Bin::Shl, two_bits, k2)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -10253,6 +10199,15 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_div_fixup_f32" => {
+                // Standard RDNA2 software fdiv (`v_div_scale_f32` -> `v_rcp_f32`
+                // -> Newton-Raphson `v_fma_f32` -> `v_div_fmas_f32` -> `v_div_fixup_f32`)
+                // collapses to a single native DXIL `fdiv`; `bitcode::opt::DEAD`
+                // eliminates the ~150 intermediate emulation ops.
+                if is_std_fdiv_chain(self.x.p, &self.readers.defs, inst) {
+                    let (den, num) = (f(self, 1)?, f(self, 2)?);
+                    let rf = self.s.m.bin(c, Bin::SDiv, num, den);
+                    return float(self, rf);
+                }
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
@@ -13487,18 +13442,22 @@ impl<'a> Lower<'a> {
             if placed.is_some() {
                 self.note_constants(src, None);
             }
-            let h = match placed {
-                Some((h, _)) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
-            };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            match placed {
+                Some((h, at)) => {
+                    let vals = self.constants_dwords(h, at, byte, count);
+                    for (k, x) in vals.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                }
+                None => {
+                    let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                    for k in 0..count {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        let x = self.cbuffer_dword(h, a);
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                }
             }
             return Ok(());
         }
@@ -14721,4 +14680,502 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// Truncates a positive finite `f64` to an `f32` keeping at most `keep_bits`
+/// significant mantissa bits (including the implicit leading 1 bit, so
+/// `1 <= keep_bits <= 24`).
+fn trunc_f64_to_f32(x: f64, keep_bits: u32) -> f32 {
+    let drop = 53 - keep_bits;
+    let bits = x.to_bits() & !((1u64 << drop) - 1);
+    f64::from_bits(bits) as f32
+}
+
+/// Error-free split of `1.0 / (2^w - 1)` for `2 <= w <= 16`.
+///
+/// `hi` (and `mid` for `w >= 13`) retain at most `24 - w` significant bits, so
+/// `f * hi` (and `f * mid`) are 100% exact in IEEE-754 `f32` for every integer
+/// `0 <= a <= 2^w - 1`. Consequently both separate `Mul`+`Add` and FMA-fused
+/// evaluation yield the exact nearest-even `f32` bits of `a / (2^w - 1)`.
+fn split_reciprocal(w: u32) -> (f32, f32, Option<f32>) {
+    let d = ((1u64 << w) - 1) as f64;
+    let inv = 1.0 / d;
+    let keep = 24 - w;
+    let hi = trunc_f64_to_f32(inv, keep);
+    let rem1 = inv - f64::from(hi);
+    if w <= 12 {
+        (hi, rem1 as f32, None)
+    } else {
+        let mid = trunc_f64_to_f32(rem1, keep);
+        let lo = (rem1 - f64::from(mid)) as f32;
+        (hi, mid, Some(lo))
+    }
+}
+
+/// Canonical identity of a 32-bit operand after unwrapping unmodified
+/// register-to-register copies (`v_mov_b32`, `s_mov_b32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrigOperand {
+    Val(Value),
+    Const(u8),
+    Literal(u32),
+}
+
+fn resolve_operand(
+    p: &Program,
+    defs: &HashMap<Value, Site>,
+    inst: &Inst,
+    op: Operand,
+) -> Option<OrigOperand> {
+    let mut cur = match op {
+        Operand::Const(c) => return Some(OrigOperand::Const(c)),
+        Operand::Literal(l) => return Some(OrigOperand::Literal(l)),
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg))?,
+        Operand::Scalar { code, .. } => inst.read(Reg::S(code))?,
+        Operand::Attr { .. } => return None,
+    };
+    for _ in 0..4 {
+        let &(b, i) = match defs.get(&cur) {
+            Some(site) => site,
+            None => break,
+        };
+        let def = &p.blocks[b].insts[i];
+        let src_op = match (def.name(), &def.fields) {
+            ("v_mov_b32", Fields::Valu(v))
+                if v.abs == 0
+                    && v.neg == 0
+                    && !v.clamp
+                    && v.omod == 0
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && v.src.len() == 1 =>
+            {
+                v.src[0]
+            }
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => src[0],
+            _ => break,
+        };
+        match src_op {
+            Operand::Const(c) => return Some(OrigOperand::Const(c)),
+            Operand::Literal(l) => return Some(OrigOperand::Literal(l)),
+            Operand::Vector { reg, .. } => cur = def.read(Reg::V(reg))?,
+            Operand::Scalar { code, .. } => cur = def.read(Reg::S(code))?,
+            Operand::Attr { .. } => break,
+        }
+    }
+    Some(OrigOperand::Val(cur))
+}
+
+fn resolve_vcc_scale(
+    p: &Program,
+    defs: &HashMap<Value, Site>,
+    mut vcc: Value,
+) -> Option<Site> {
+    for _ in 0..4 {
+        let &(b, i) = defs.get(&vcc)?;
+        let def = &p.blocks[b].insts[i];
+        if def.name() == "v_div_scale_f32" {
+            return Some((b, i));
+        }
+        if matches!(def.name(), "s_mov_b32" | "s_mov_b64")
+            && let Fields::Sop { src, .. } = &def.fields
+            && let [Operand::Scalar { code, .. }] = src.as_slice()
+        {
+            vcc = def.read(Reg::S(*code))?;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Recognizes the standard AMD RDNA2 software IEEE-754 `fdiv(num, den)` chain:
+/// `v_div_scale_f32` -> `v_rcp_f32` / `v_rcp_iflag_f32` -> Newton-Raphson
+/// `v_fma_f32`/`v_mul_f32` -> `v_div_fmas_f32` -> `v_div_fixup_f32`.
+///
+/// Only returns `true` when `fixup` consumes `v_div_fmas_f32` whose `VCC`
+/// comes from `v_div_scale_f32` with the exact same `(den, num)` operands,
+/// and the arithmetic chain reaches `v_rcp_f32` / `v_rcp_iflag_f32` of `den`
+/// (or of `v_div_scale_f32(den, den, num)`).
+fn is_std_fdiv_chain(p: &Program, defs: &HashMap<Value, Site>, fixup: &Inst) -> bool {
+    let Fields::Valu(vf) = &fixup.fields else {
+        return false;
+    };
+    if vf.dpp.is_some()
+        || vf.sdwa.is_some()
+        || (vf.abs & 1) != 0
+        || (vf.neg & 1) != 0
+        || vf.src.len() < 3
+    {
+        return false;
+    }
+    let Some(OrigOperand::Val(q_val)) = resolve_operand(p, defs, fixup, vf.src[0]) else {
+        return false;
+    };
+    let Some(&(fb, fi)) = defs.get(&q_val) else {
+        return false;
+    };
+    let fmas = &p.blocks[fb].insts[fi];
+    if fmas.name() != "v_div_fmas_f32" {
+        return false;
+    }
+    let Fields::Valu(vm) = &fmas.fields else {
+        return false;
+    };
+    if vm.clamp || vm.omod != 0 || vm.dpp.is_some() || vm.sdwa.is_some() {
+        return false;
+    }
+    let Some(vcc_val) = fmas.read(Reg::S(crate::ir::VCC)) else {
+        return false;
+    };
+    let Some((sb, si)) = resolve_vcc_scale(p, defs, vcc_val) else {
+        return false;
+    };
+    let scale = &p.blocks[sb].insts[si];
+    let Fields::Valu(vs) = &scale.fields else {
+        return false;
+    };
+    if vs.abs != 0
+        || vs.neg != 0
+        || vs.clamp
+        || vs.omod != 0
+        || vs.dpp.is_some()
+        || vs.sdwa.is_some()
+        || vs.src.len() < 3
+    {
+        return false;
+    }
+    let (Some(fix_den), Some(fix_num), Some(scl_den), Some(scl_num)) = (
+        resolve_operand(p, defs, fixup, vf.src[1]),
+        resolve_operand(p, defs, fixup, vf.src[2]),
+        resolve_operand(p, defs, scale, vs.src[1]),
+        resolve_operand(p, defs, scale, vs.src[2]),
+    ) else {
+        return false;
+    };
+    if fix_den != scl_den || fix_num != scl_num {
+        return false;
+    }
+
+    // Walk backward through the Newton-Raphson FMA/mul chain from `v_div_fmas_f32`
+    // to confirm it originates from `v_rcp_f32` / `v_rcp_iflag_f32` of `den`
+    // (or of a `v_div_scale_f32(den, den, num)`).
+    let mut stack = Vec::new();
+    let mut seen = HashSet::new();
+    for &op in &vm.src {
+        if let Some(OrigOperand::Val(v)) = resolve_operand(p, defs, fmas, op) {
+            if seen.insert(v) {
+                stack.push(v);
+            }
+        }
+    }
+    let mut steps = 0usize;
+    while let Some(v) = stack.pop() {
+        steps += 1;
+        if steps > 24 {
+            break;
+        }
+        let Some(&(b, i)) = defs.get(&v) else {
+            continue;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(vi) = &inst.fields else {
+            continue;
+        };
+        if vi.dpp.is_some() || vi.sdwa.is_some() || vi.clamp || vi.omod != 0 {
+            continue;
+        }
+        match inst.name() {
+            "v_rcp_f32" | "v_rcp_iflag_f32" => {
+                let Some(&rcp_op) = vi.src.first() else {
+                    continue;
+                };
+                let Some(rcp_in) = resolve_operand(p, defs, inst, rcp_op) else {
+                    continue;
+                };
+                if rcp_in == fix_den {
+                    return true;
+                }
+                if let OrigOperand::Val(rv) = rcp_in
+                    && let Some(&(rb, ri)) = defs.get(&rv)
+                {
+                    let rdef = &p.blocks[rb].insts[ri];
+                    if rdef.name() == "v_div_scale_f32"
+                        && let Fields::Valu(rs) = &rdef.fields
+                        && rs.abs == 0
+                        && rs.neg == 0
+                        && !rs.clamp
+                        && rs.omod == 0
+                        && rs.dpp.is_none()
+                        && rs.sdwa.is_none()
+                        && rs.src.len() >= 3
+                        && resolve_operand(p, defs, rdef, rs.src[0]) == Some(fix_den)
+                        && resolve_operand(p, defs, rdef, rs.src[1]) == Some(fix_den)
+                        && resolve_operand(p, defs, rdef, rs.src[2]) == Some(fix_num)
+                    {
+                        return true;
+                    }
+                }
+            }
+            "v_fma_f32" | "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" | "v_mul_f32"
+            | "v_mov_b32" => {
+                for &op in &vi.src {
+                    if let Some(OrigOperand::Val(next)) = resolve_operand(p, defs, inst, op)
+                        && seen.insert(next)
+                    {
+                        stack.push(next);
+                    }
+                }
+                if inst.name() == "v_fmac_f32"
+                    && let Some(Operand::Vector { reg, .. }) = vi.dst
+                    && let Some(acc) = inst.read(Reg::V(reg))
+                    && seen.insert(acc)
+                {
+                    stack.push(acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod pack_a_tests {
+    use super::*;
+    use crate::gfx10::{Encoding, Instruction, Valu};
+    use crate::ir::{Block, Exit, VCC};
+
+    #[test]
+    fn split_reciprocal_is_bit_exact_for_all_widths_2_to_16() {
+        for w in 2..=16u32 {
+            let d = (1u64 << w) - 1;
+            let (hi, second, third) = split_reciprocal(w);
+            for a in 0..=d {
+                let f = a as f32;
+                let expected = ((a as f64) / (d as f64)) as f32;
+                let non_fma = match third {
+                    None => (f * hi) + (f * second),
+                    Some(lo) => (f * hi) + ((f * second) + (f * lo)),
+                };
+                let fma = match third {
+                    None => f.mul_add(hi, f * second),
+                    Some(lo) => f.mul_add(hi, f.mul_add(second, f * lo)),
+                };
+                assert_eq!(
+                    non_fma.to_bits(),
+                    expected.to_bits(),
+                    "non-FMA mismatch for w={w} a={a}/{d}: got {non_fma} ({:#010x}) expected {expected} ({:#010x})",
+                    non_fma.to_bits(),
+                    expected.to_bits()
+                );
+                assert_eq!(
+                    fma.to_bits(),
+                    expected.to_bits(),
+                    "FMA mismatch for w={w} a={a}/{d}: got {fma} ({:#010x}) expected {expected} ({:#010x})",
+                    fma.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+
+    fn mk_valu(
+        encoding: Encoding,
+        opcode: u16,
+        dst: Operand,
+        carry: Option<Operand>,
+        src: Vec<Operand>,
+        reads: Vec<(Reg, Value)>,
+        writes: Vec<(Reg, Value)>,
+    ) -> Inst {
+        Inst {
+            machine: Instruction {
+                offset: 0,
+                encoding,
+                opcode,
+                words: vec![0],
+            },
+            fields: Fields::Valu(Valu {
+                dst: Some(dst),
+                carry,
+                src,
+                ..Valu::default()
+            }),
+            reads,
+            writes,
+        }
+    }
+
+    fn build_std_fdiv_program() -> (Program, HashMap<Value, Site>) {
+        // v0 = num (Value 1), v1 = den (Value 2)
+        let v_num = Value(1);
+        let v_den = Value(2);
+        let v_sden = Value(3);
+        let s_vcc = Value(4);
+        let v_snum = Value(5);
+        let s_tmp = Value(6);
+        let v_rcp = Value(7);
+        let v_err = Value(8);
+        let v_rcp1 = Value(9);
+        let v_q0 = Value(10);
+        let v_rem = Value(11);
+        let v_q1 = Value(12);
+        let v_den_copy = Value(13);
+        let v_out = Value(14);
+
+        let v = |r: u8| Operand::Vector { reg: r, dwords: 1 };
+        let s = |c: u8| Operand::Scalar { code: c, dwords: 1 };
+
+        let insts = vec![
+            // v_div_scale_f32 v2, vcc, v1, v1, v0
+            mk_valu(
+                Encoding::Vop3,
+                0x16d,
+                v(2),
+                Some(s(VCC)),
+                vec![v(1), v(1), v(0)],
+                vec![(Reg::V(1), v_den), (Reg::V(0), v_num)],
+                vec![(Reg::V(2), v_sden), (Reg::S(VCC), s_vcc)],
+            ),
+            // v_div_scale_f32 v3, s4, v0, v1, v0
+            mk_valu(
+                Encoding::Vop3,
+                0x16d,
+                v(3),
+                Some(s(4)),
+                vec![v(0), v(1), v(0)],
+                vec![(Reg::V(0), v_num), (Reg::V(1), v_den)],
+                vec![(Reg::V(3), v_snum), (Reg::S(4), s_tmp)],
+            ),
+            // v_rcp_f32 v4, v2
+            mk_valu(
+                Encoding::Vop1,
+                0x02a,
+                v(4),
+                None,
+                vec![v(2)],
+                vec![(Reg::V(2), v_sden)],
+                vec![(Reg::V(4), v_rcp)],
+            ),
+            // v_fma_f32 v5, -v2, v4, 1.0
+            mk_valu(
+                Encoding::Vop3,
+                0x14b,
+                v(5),
+                None,
+                vec![v(2), v(4), Operand::Const(242)],
+                vec![(Reg::V(2), v_sden), (Reg::V(4), v_rcp)],
+                vec![(Reg::V(5), v_err)],
+            ),
+            // v_fma_f32 v4, v5, v4, v4
+            mk_valu(
+                Encoding::Vop3,
+                0x14b,
+                v(4),
+                None,
+                vec![v(5), v(4), v(4)],
+                vec![(Reg::V(5), v_err), (Reg::V(4), v_rcp)],
+                vec![(Reg::V(4), v_rcp1)],
+            ),
+            // v_mul_f32 v6, v3, v4
+            mk_valu(
+                Encoding::Vop2,
+                0x008,
+                v(6),
+                None,
+                vec![v(3), v(4)],
+                vec![(Reg::V(3), v_snum), (Reg::V(4), v_rcp1)],
+                vec![(Reg::V(6), v_q0)],
+            ),
+            // v_fma_f32 v7, -v2, v6, v3
+            mk_valu(
+                Encoding::Vop3,
+                0x14b,
+                v(7),
+                None,
+                vec![v(2), v(6), v(3)],
+                vec![(Reg::V(2), v_sden), (Reg::V(6), v_q0), (Reg::V(3), v_snum)],
+                vec![(Reg::V(7), v_rem)],
+            ),
+            // v_div_fmas_f32 v8, v7, v4, v6  (reads VCC)
+            mk_valu(
+                Encoding::Vop3,
+                0x16f,
+                v(8),
+                None,
+                vec![v(7), v(4), v(6)],
+                vec![
+                    (Reg::V(7), v_rem),
+                    (Reg::V(4), v_rcp1),
+                    (Reg::V(6), v_q0),
+                    (Reg::S(VCC), s_vcc),
+                ],
+                vec![(Reg::V(8), v_q1)],
+            ),
+            // v_mov_b32 v9, v1  (copy of den to test move-unwrapping)
+            mk_valu(
+                Encoding::Vop1,
+                0x001,
+                v(9),
+                None,
+                vec![v(1)],
+                vec![(Reg::V(1), v_den)],
+                vec![(Reg::V(9), v_den_copy)],
+            ),
+            // v_div_fixup_f32 v10, v8, v9, v0
+            mk_valu(
+                Encoding::Vop3,
+                0x15f,
+                v(10),
+                None,
+                vec![v(8), v(9), v(0)],
+                vec![(Reg::V(8), v_q1), (Reg::V(9), v_den_copy), (Reg::V(0), v_num)],
+                vec![(Reg::V(10), v_out)],
+            ),
+        ];
+
+        let mut defs = HashMap::new();
+        for (i, inst) in insts.iter().enumerate() {
+            for &(_, val) in &inst.writes {
+                defs.insert(val, (0, i));
+            }
+        }
+        let p = Program {
+            wave64: false,
+            vgprs: 16,
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts,
+                exit: Exit::End,
+            }],
+            inputs: vec![(Reg::V(0), v_num), (Reg::V(1), v_den)],
+        };
+        (p, defs)
+    }
+
+    #[test]
+    fn recognizes_standard_rdna2_fdiv_chain() {
+        let (p, defs) = build_std_fdiv_program();
+        let fixup = p.blocks[0].insts.last().unwrap();
+        assert!(is_std_fdiv_chain(&p, &defs, fixup));
+    }
+
+    #[test]
+    fn rejects_mismatched_or_clamped_fdiv_chain() {
+        // Mismatched numerator in fixup
+        let (mut p, defs) = build_std_fdiv_program();
+        let fixup = p.blocks[0].insts.last_mut().unwrap();
+        fixup.reads[2] = (Reg::V(0), Value(99));
+        assert!(!is_std_fdiv_chain(&p, &defs, p.blocks[0].insts.last().unwrap()));
+
+        // Clamped v_div_fmas_f32
+        let (mut p, defs) = build_std_fdiv_program();
+        if let Fields::Valu(ref mut vm) = p.blocks[0].insts[7].fields {
+            vm.clamp = true;
+        }
+        assert!(!is_std_fdiv_chain(&p, &defs, p.blocks[0].insts.last().unwrap()));
+    }
 }

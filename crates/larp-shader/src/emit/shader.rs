@@ -2,8 +2,24 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use std::sync::OnceLock;
+
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
+
+/// Whether the vkd3d-proton 2 GiB buffer-offset clamp is enabled.
+/// Default: `true`. Set `LARP_OFFSET_CLAMP=0` (or `off`/`false`/`no`) on native
+/// Windows D3D12 drivers to omit the `UMin` clamp on raw/typed buffer offsets.
+pub fn offset_clamp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("LARP_OFFSET_CLAMP") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    })
+}
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -53,6 +69,16 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// it from the bytes a size query reports. Root views have their own
 /// dword for it ([`USER_VIEW_BIAS`]).
 pub const SLOT_SHIFTS: u8 = 253;
+
+/// Compact 2-bit-per-slot packed form of [`SLOT_SHIFTS`] (`t<SLOT_SHIFTS_PACKED>`
+/// in [`ROOT_CBV_SPACE`]): 16 slots per dword (`shift >> 2` in bits
+/// `2 * (slot & 15) .. +2`), [`SLOT_SHIFTS_PACKED_COUNT`] dwords = 512 KiB
+/// (16x smaller than [`SLOT_SHIFTS`], fitting inside GPU L2 cache). Translated
+/// shaders read this table; precompiled replacement DXIL shaders continue to
+/// bind [`SLOT_SHIFTS`].
+pub const SLOT_SHIFTS_PACKED: u8 = 247;
+/// Dwords of the [`SLOT_SHIFTS_PACKED`] buffer (16 slots per dword).
+pub const SLOT_SHIFTS_PACKED_COUNT: u32 = SLOT_STRIDES_COUNT / 16;
 
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
@@ -461,17 +487,45 @@ impl Shader {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if offset_clamp_enabled() => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if self.m.max_u32(args[at], 8) <= most {
+                        // Provably within [0, most]: clamp is a no-op.
+                        args
+                    } else {
+                        // If offset is `base + k` for a small positive constant `k`
+                        // and `base` cannot wrap past `u32::MAX`, clamp `base` to
+                        // `most - k` and keep `+ k` outside so GPU drivers fold `k`
+                        // into the load/store immediate offset.
+                        let v = if let Some((base, k)) = self.m.add_const_u32(args[at])
+                            && k > 0
+                            && k <= 4096
+                            && k < most
+                            && self.m.max_u32(base, 8) <= u32::MAX - k
+                        {
+                            let base_limit = self.m.i32(most - k);
+                            let clamped = self.op(
+                                block,
+                                "binary.i32",
+                                Attr::ReadNone,
+                                i32t,
+                                40,
+                                &[base, base_limit],
+                            );
+                            let kk = self.m.i32(k);
+                            self.m.bin(block, super::bitcode::Bin::Add, clamped, kk)
+                        } else {
+                            let last = self.m.i32(most);
+                            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                        };
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded = all;
+                        &bounded[..]
+                    }
                 } else {
                     args
                 }
@@ -1215,5 +1269,55 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod pack_a_clamp_tests {
+    use super::*;
+    use crate::emit::bitcode::Bin;
+
+    #[test]
+    fn raw_load_skips_clamp_on_provably_bounded_offset_and_splits_non_wrapping_base() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let h = s.root_srv_handle(0);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(15);
+        let align = s.m.i32(4);
+
+        // Opaque lane-dependent i32
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+
+        // Case 1: provably <= 0x7fff_ffc0 (`tid & 0xFFFF`): no UMin emitted.
+        let m_ffff = s.m.i32(0xFFFF);
+        let small = s.m.bin(b, Bin::And, tid, m_ffff);
+        let before = s.m.inst_count_in(b);
+        s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, small, iu, mask, align]);
+        let added_small = s.m.inst_count_in(b) - before;
+        assert_eq!(added_small, 1, "bounded offset should emit only rawBufferLoad without UMin");
+
+        // Case 2: non-wrapping `base + 16` where `base = tid & 0x8000_FFFF` (max = 0x8000_FFFF <= u32::MAX - 16, > 0x7fff_ffc0):
+        // should split into UMin(base, most - 16) + 16 -> rawBufferLoad(Add(...), ...).
+        let m_safe = s.m.i32(0x8000_FFFF);
+        let k16 = s.m.i32(16);
+        let safe_base = s.m.bin(b, Bin::And, tid, m_safe);
+        let off_safe = s.m.bin(b, Bin::Add, safe_base, k16);
+        let load_safe = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off_safe, iu, mask, align]);
+        assert!(
+            s.m.raw_load_offset_is_add_const(load_safe, 16),
+            "non-wrapping base + 16 should keep +16 outside the UMin clamp"
+        );
+
+        // Case 3: potentially-wrapping `tid + 16` (unbounded `tid` could be 0xFFFF_FFF0 -> wraps to 0):
+        // must NOT split the clamp before the addition!
+        let off_wrap = s.m.bin(b, Bin::Add, tid, k16);
+        let load_wrap = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off_wrap, iu, mask, align]);
+        assert!(
+            !s.m.raw_load_offset_is_add_const(load_wrap, 16),
+            "potentially-wrapping tid + 16 must NOT split UMin before Add"
+        );
     }
 }

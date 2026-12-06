@@ -417,7 +417,8 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
-    heap_tables: [(u64, [usize; 2], u64); 2],
+    /// Cached `(list_id, heaps, gpu)` for `[strides, shifts, shifts_packed]`.
+    heap_tables: [(u64, [usize; 2], u64); 3],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2109,7 +2110,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, [0; 2], 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 3];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3141,8 +3142,18 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
-                        // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
+                        // title's view (8 MiB table for precompiled replacement shaders).
+                        match self.view_shifts(list, false) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == larp_shader::emit::SLOT_SHIFTS_PACKED {
+                        // Ours, not the title's: 512 KiB 2-bit-per-slot packed
+                        // shift table for translated shaders.
+                        match self.view_shifts(list, true) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
@@ -3390,16 +3401,17 @@ impl State {
 
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
-    /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
-    /// by `list`.
-    fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+    /// view shifts (`SLOT_SHIFTS` when `packed == false`, `SLOT_SHIFTS_PACKED`
+    /// when `packed == true`), held by `list`.
+    fn view_shifts(&mut self, list: &HostList, packed: bool) -> Option<u64> {
+        let slot = if packed { 2 } else { 1 };
         let id = list.id();
         if Self::fast_heap_tables()
-            && self.heap_tables[1].0 == id
-            && self.heap_tables[1].1 == self.heaps
-            && self.heap_tables[1].2 != 0
+            && self.heap_tables[slot].0 == id
+            && self.heap_tables[slot].1 == self.heaps
+            && self.heap_tables[slot].2 != 0
         {
-            return Some(self.heap_tables[1].2);
+            return Some(self.heap_tables[slot].2);
         }
         let heap = self
             .heaps
@@ -3408,14 +3420,23 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let gpu = host.shifts_gpu()?;
+        let gpu = if packed {
+            host.shifts_packed_gpu()?
+        } else {
+            host.shifts_gpu()?
+        };
         let asked = (id, self.heaps, gpu);
-        if self.heap_tables[1] == asked {
+        if self.heap_tables[slot] == asked {
             return Some(gpu);
         }
-        self.heap_tables[1] = asked;
+        self.heap_tables[slot] = asked;
         // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.shifts_buffer()
+        let buffer = if packed {
+            host.shifts_packed_buffer()
+        } else {
+            host.shifts_buffer()
+        };
+        if let Some(buffer) = buffer
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);

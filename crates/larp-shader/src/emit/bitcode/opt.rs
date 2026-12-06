@@ -46,7 +46,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_SHIFTS_PACKED, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -146,6 +146,17 @@ struct Learned {
 
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
+}
+
+/// Smallest all-ones bitmask `>= x` (`0 -> 0`, `4 -> 7`).
+/// Sound upper bound helper for bitwise `Or`: any `a <= ma, b <= mb`
+/// satisfies `a | b <= fill_ones(ma) | fill_ones(mb)`.
+fn fill_ones(x: u32) -> u32 {
+    if x == 0 {
+        0
+    } else {
+        u32::MAX >> x.leading_zeros()
+    }
 }
 
 /// `x` of `bits` bits as a signed number.
@@ -614,8 +625,140 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                let (a, b) = self.is_umin_i32(f, args)?;
+                if a == b {
+                    return Some(a);
+                }
+                let ka = self.int_k(a).map(|(_, k)| k as u32);
+                let kb = self.int_k(b).map(|(_, k)| k as u32);
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    return Some(self.k(ty, 32, u64::from(x.min(y))));
+                }
+                if let Some(limit) = kb
+                    && self.max_u32(a, 8) <= limit
+                {
+                    return Some(a);
+                }
+                if let Some(limit) = ka
+                    && self.max_u32(b, 8) <= limit
+                {
+                    return Some(b);
+                }
+                if ka.is_some() && kb.is_none() {
+                    if let Op::Call(_, ref mut args_mut) = self.insts[i as usize].op {
+                        args_mut.swap(1, 2);
+                        *changed = true;
+                    }
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    /// If `Call(f, args)` is `dx.op.binary.i32(40, a, b)` (`UMin`), returns
+    /// `Some((a, b))`.
+    fn is_umin_i32(&self, f: u32, args: &[V]) -> Option<(V, V)> {
+        if self.funcs[f as usize].name == "dx.op.binary.i32"
+            && args.len() == 3
+            && self.int_k(args[0]).is_some_and(|(_, op)| op == 40)
+        {
+            Some((args[1], args[2]))
+        } else {
+            None
+        }
+    }
+
+    /// Sound upper bound on the unsigned 32-bit value `v` (returns `u32::MAX`
+    /// whenever the bound cannot be proven tighter within `depth` steps).
+    pub(crate) fn max_u32(&self, v: V, depth: u32) -> u32 {
+        if depth == 0 {
+            return u32::MAX;
+        }
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits <= 32 {
+                (k & mask(bits)) as u32
+            } else {
+                u32::MAX
+            };
+        }
+        let V::Inst(idx) = v else {
+            return u32::MAX;
+        };
+        if self.int_bits(self.insts[idx as usize].ty) != Some(32) {
+            return u32::MAX;
+        }
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                self.max_u32(*a, depth - 1).min(self.max_u32(*b, depth - 1))
+            }
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, shift)) if shift < 32 => self.max_u32(*a, depth - 1) >> (shift as u32),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((_, 0)) => self.max_u32(*a, depth - 1),
+                Some((_, shift)) if shift < 32 => {
+                    let s = shift as u32;
+                    let ma = self.max_u32(*a, depth - 1);
+                    if ma <= (u32::MAX >> s) {
+                        ma << s
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Add, a, b) => self
+                .max_u32(*a, depth - 1)
+                .checked_add(self.max_u32(*b, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Bin(Bin::Or, a, b) => {
+                fill_ones(self.max_u32(*a, depth - 1)) | fill_ones(self.max_u32(*b, depth - 1))
+            }
+            Op::Bin(Bin::UDiv, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 && d <= u64::from(u32::MAX) => {
+                    self.max_u32(*a, depth - 1) / (d as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::URem, _, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 && d <= u64::from(u32::MAX) => (d as u32) - 1,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self.max_u32(*t, depth - 1).max(self.max_u32(*f, depth - 1)),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => ((1u64 << bits) - 1) as u32,
+                _ => u32::MAX,
+            },
+            Op::Call(f, args) => match self.is_umin_i32(*f, args) {
+                Some((a, b)) => self.max_u32(a, depth - 1).min(self.max_u32(b, depth - 1)),
+                None => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
+    }
+
+    /// If `v` is an i32 `Add(base, k)` or `Add(k, base)` for a constant `k`,
+    /// returns `Some((base, k))`.
+    pub(crate) fn add_const_u32(&self, v: V) -> Option<(V, u32)> {
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        if self.int_bits(self.insts[idx as usize].ty) != Some(32) {
+            return None;
+        }
+        let Op::Bin(Bin::Add, a, b) = self.insts[idx as usize].op else {
+            return None;
+        };
+        if let Some((32, k)) = self.int_k(b) {
+            return Some((a, k as u32));
+        }
+        if let Some((32, k)) = self.int_k(a) {
+            return Some((b, k as u32));
+        }
+        None
     }
 
     /// What kind of instruction `i` is for merging.
@@ -697,7 +840,7 @@ impl Module {
                 Const::Int(x) => Some(x as u64 & 0xffff_ffff),
                 _ => None,
             };
-            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
+            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_SHIFTS_PACKED, SLOT_STRIDES].map(u64::from);
             Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
         };
         binding().unwrap_or(false)
@@ -1191,5 +1334,117 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    pub(crate) fn inst_count_in(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    pub(crate) fn raw_load_offset_is_add_const(&self, load: V, expected_k: u32) -> bool {
+        let V::Inst(idx) = load else { return false };
+        let Op::Call(_, ref args) = self.insts[idx as usize].op else {
+            return false;
+        };
+        let Some(&offset) = args.get(2) else {
+            return false;
+        };
+        self.add_const_u32(offset).is_some_and(|(_, k)| k == expected_k)
+    }
+}
+
+#[cfg(test)]
+mod pack_a_opt_tests {
+    use super::*;
+
+    fn setup_module() -> (Module, Ty, usize, V) {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        // Opaque i32 input via a dummy ReadNone intrinsic.
+        let src_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(src_ty);
+        let src_fn = m.function("dx.op.threadId.i32", src_ty, Some(Attr::ReadNone), false);
+        let op = m.i32(93);
+        let x = m.call(entry, src_fn, vec![op]);
+        (m, i32t, entry, x)
+    }
+
+    fn emit_umin(m: &mut Module, i32t: Ty, block: usize, a: V, b: V) -> V {
+        let umin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(umin_ty);
+        let f = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let op = m.i32(40);
+        m.call(block, f, vec![op, a, b])
+    }
+
+    #[test]
+    fn max_u32_sound_bounds_including_or() {
+        let (mut m, i32t, b, x) = setup_module();
+        let c4 = m.i32(4);
+        let c3 = m.i32(3);
+        let c2 = m.i32(2);
+        let c16 = m.i32(16);
+        let m_ff = m.i32(0xFF);
+        let c_hi = m.i32(0x8000_0000);
+
+        // Masked & shifted bounds
+        let masked = m.bin(b, Bin::And, x, m_ff);
+        assert_eq!(m.max_u32(masked, 8), 0xFF);
+        let shifted = m.bin(b, Bin::Shl, masked, c2);
+        assert_eq!(m.max_u32(shifted, 8), 0x3FC);
+        let shr = m.bin(b, Bin::LShr, x, c16);
+        assert_eq!(m.max_u32(shr, 8), 0xFFFF);
+
+        // Sound Or bound: a <= 4, b <= 4 -> 3 | 4 = 7 (must NOT return 4!)
+        let a = emit_umin(&mut m, i32t, b, x, c4);
+        let y = emit_umin(&mut m, i32t, b, x, c4);
+        let ored = m.bin(b, Bin::Or, a, y);
+        assert_eq!(m.max_u32(ored, 8), 7);
+
+        // Non-overflowing Add vs overflowing Add
+        let safe_add = m.bin(b, Bin::Add, masked, c3);
+        assert_eq!(m.max_u32(safe_add, 8), 0x102);
+        let wrap_add = m.bin(b, Bin::Add, x, c_hi);
+        assert_eq!(m.max_u32(wrap_add, 8), u32::MAX);
+    }
+
+    #[test]
+    fn simplify_elides_redundant_umin_clamps() {
+        let (mut m, i32t, b, x) = setup_module();
+        let mask = m.i32(0xFFFF);
+        let masked = m.bin(b, Bin::And, x, mask);
+        let limit = m.i32(0x7FFF_FFC0);
+        let u1 = emit_umin(&mut m, i32t, b, masked, limit);
+        // Nested double clamp: umin(umin(x, 100), 200) -> umin(x, 100)
+        let k100 = m.i32(100);
+        let k200 = m.i32(200);
+        let inner = emit_umin(&mut m, i32t, b, x, k100);
+        let outer = emit_umin(&mut m, i32t, b, inner, k200);
+        // Keep both alive via a side-effecting store-like call.
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.storeOutput.i32", sink_ty, Some(Attr::NoUnwind), false);
+        m.call(b, sink, vec![u1, outer]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+
+        // Count remaining dx.op.binary.i32 calls: only `inner = umin(x, 100)` should survive.
+        let umin_count = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&idx| {
+                matches!(&m.insts[idx as usize].op, Op::Call(f, args) if m.is_umin_i32(*f, args).is_some())
+            })
+            .count();
+        assert_eq!(umin_count, 1, "both masked umin and outer double-clamp should fold away");
     }
 }

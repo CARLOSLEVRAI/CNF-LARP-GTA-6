@@ -9575,6 +9575,11 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Flush any dirty 4 KiB pages of VRAM-resident metadata tables
+        // (`Memory::directory`, `SLOT_STRIDES`, `SLOT_SHIFTS`, `SLOT_SHIFTS_PACKED`)
+        // onto the copy queue before `self.behind_copies(queue)`.
+        crate::memory::flush_directory(self, this_submission);
+        crate::vram_table::flush_all(self, this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.

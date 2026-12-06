@@ -87,6 +87,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. Keep Output Resolution at default (`3840x2160` on Series X, `1920x1080` on Series S) and use **`Upscaler Scale`** in the `F10` menu (`DLSS Quality` / `Balanced` / `Performance`) to adjust internal rendering resolution!
   3. For **21:9 / 32:9 Ultrawide**, install the [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) mod rather than editing `settings.ini` alone.
 
+### `+0x2279daa` — `unordered buffer view` Followed by `0x80000003` During Play
+- **Symptoms:** `play.log` contains `unordered buffer view: the host would refuse it` or `buffer view: not on an element of its host copy`, then the run ends with an engine breakpoint at `+0x2279daa`. This can occur after the title has entered the world, especially on 6 GB laptop GPUs when the tile heap is close to its streaming budget.
+- **Workaround:** Launch `series-s.cmd`, set `stream_budget = 1200` to `1500`, and set `LARP_BYTE_VIEWS=0` before starting. This uses the by-element buffer-view path instead of byte-offset views. Keep `LARP_D3D12_DRED=1` enabled while collecting a log.
+- **NVIDIA 6GB laptop GPUs:** The opt-in `docs/launchers/6-Play-SeriesS-NVIDIA-6GB.bat` applies these settings with a 1300 MiB stream budget, borderless output, DLSS Performance, frame generation off, and texture detail -2. This is a compatibility workaround for the reported descriptor path. It does not claim to replace a descriptor-level fix in the runtime.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).

@@ -775,6 +775,9 @@ mod dlssg_version_tests {
         assert_eq!(dlssg_among(&plain), Some(&plain[1]));
         let upper = modules(&[r"C:\Larp\larp.exe", r"C:\LARP\BIN\DLSS\NVNGX_DLSSG.DLL"]);
         assert_eq!(dlssg_among(&upper), Some(&upper[1]));
+        // The rule is the start of the name: more may follow it (no such name was seen from NGX).
+        let longer = modules(&[r"C:\Larp\bin\dlss\nvngx_dlssg_2.dll"]);
+        assert_eq!(dlssg_among(&longer), Some(&longer[0]));
     }
 
     #[test]

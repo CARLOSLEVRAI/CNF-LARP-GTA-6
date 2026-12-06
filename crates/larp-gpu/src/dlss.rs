@@ -282,7 +282,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -799,9 +799,14 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 }
 
 /// The model folder (`LARP_DLSS_PATH`), where one is named: NGX looks for
-/// its models there after the program's own folder.
+/// its models there after the program's own folder. Else `dlss\` beside
+/// `larp.exe`, where the release keeps it.
 pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("LARP_DLSS_PATH").ok())
+    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        let folder = exe.parent()?.join("dlss");
+        folder.is_dir().then(|| folder.display().to_string())
+    })
 }
 
 /// The folder a variable of the value `value` names: none where it is not

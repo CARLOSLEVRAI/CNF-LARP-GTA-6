@@ -332,11 +332,17 @@ fn vibration(level: f32) -> Trigger {
 /// vtable slot that holds it (also the base vtable's slot 22).
 #[cfg(windows)]
 const APPLY_RVA: usize = 0xc16250;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const APPLY_SLOT_RVA: usize = 0x65f1cf0;
 /// Upper bound on the mapped image, for validating pointers the title passes.
 #[cfg(windows)]
 const IMAGE_MAX: usize = 0xb06c200;
+
+/// A title must match the fingerprint and contain the entire pointer slot.
+#[cfg(any(windows, test))]
+fn adaptive_hook_supported(size: usize, known_build: bool) -> bool {
+    known_build && size >= APPLY_SLOT_RVA + std::mem::size_of::<usize>()
+}
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
 /// it builds and then runs the original. Only with `LARP_DS_TRIGGERS=1`,
@@ -353,13 +359,13 @@ pub(super) fn install_hook(size: usize, known_build: bool) {
     if !enabled() {
         return;
     }
-    let Some(base) = crate::runtime::main_image() else {
-        return;
-    };
-    if !known_build || size < APPLY_SLOT_RVA + std::mem::size_of::<usize>() {
+    if !adaptive_hook_supported(size, known_build) {
         tracing::warn!("adaptive triggers: unsupported title image; no hook installed");
         return;
     }
+    let Some(base) = crate::runtime::main_image() else {
+        return;
+    };
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
     let original = base + APPLY_RVA;
     // SAFETY: the slot is in the mapped image's read-only data.
@@ -1390,6 +1396,15 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adaptive_hook_rejects_unknown_title_and_incomplete_slot() {
+        let minimum = APPLY_SLOT_RVA + std::mem::size_of::<usize>();
+        assert!(!adaptive_hook_supported(usize::MAX, false));
+        assert!(!adaptive_hook_supported(minimum - 1, true));
+        assert!(!adaptive_hook_supported(0, true));
+        assert!(adaptive_hook_supported(minimum, true));
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};

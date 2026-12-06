@@ -222,6 +222,12 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether it is a 3D mesh-shader graphics pipeline (recurring world
+    /// geometry, never a one-time 2D LUT or decoration bake pass).
+    fn is_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -490,9 +496,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let is_mesh = p.is_mesh();
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
+            is_mesh,
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
         ) {
@@ -504,10 +512,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
+                if !is_mesh && p.made.get().is_none() {
+                    // Non-mesh graphics pipeline lost a draw to the budget once;
+                    // the next ask waits in full (below), so an unknown one-time
+                    // 2D bake can only be lost once, never forever (#335).
+                    // Mesh pipelines are recurring 3D geometry and stay budgeted
+                    // so driving into new areas never stalls title threads.
                     p.dropped_once.store(true, Ordering::Relaxed);
                 }
             }
@@ -536,12 +546,13 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
+    is_mesh: bool,
     dropped_once: bool,
     budget: Option<Duration>,
 ) -> BudgetedWait {
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && (is_mesh || !dropped_once) => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -572,6 +583,10 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// being made. On where the title's watchdog can be fed
 /// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
 /// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
+///
+/// Applies on [`BudgetedWait::DefaultPath`]: an explicit opt-in
+/// `LARP_PIPELINE_WAIT_MS` budget takes precedence for eligible non-lasting
+/// graphics pipelines (see [`budgeted_wait`]).
 ///
 /// Two cold runs dropped the first frames of work the title
 /// sets up once and then carries from frame to frame (hair strands, the
@@ -1987,22 +2002,73 @@ mod tests {
         // Unset budget always keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None), BudgetedWait::DefaultPath);
+                for is_mesh in [false, true] {
+                    for dropped_once in [false, true] {
+                        assert_eq!(
+                            budgeted_wait(lasting, is_quad, is_mesh, dropped_once, None),
+                            BudgetedWait::DefaultPath
+                        );
+                    }
                 }
             }
         }
-        // Lasting pipelines always keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b), BudgetedWait::DefaultPath);
+        // Lasting pipelines always keep the default wait path (even if mesh).
+        assert_eq!(budgeted_wait(true, false, false, false, b), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, false, false, b), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, true, false, b), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(budgeted_wait(false, true, false, false, b), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, false, true, b), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, true, true, b), BudgetedWait::SkipQuadVariant);
+        // Non-mesh 2D pipelines spend budget once, then fall back to DefaultPath (#335).
         assert_eq!(
-            budgeted_wait(false, false, false, b),
+            budgeted_wait(false, false, false, false, b),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, true, b), BudgetedWait::DefaultPath);
+        // Recurring 3D mesh pipelines stay budgeted even across repeated drops.
+        assert_eq!(
+            budgeted_wait(false, false, true, false, b),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(
+            budgeted_wait(false, false, true, true, b),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+    }
+
+    #[test]
+    fn mesh_pipeline_classification_separates_3d_geometry_from_2d_and_lasting_passes() {
+        let mk = |stages: &[(&'static str, &str)]| {
+            let shaders = stages
+                .iter()
+                .map(|&(stage, hash)| {
+                    Arc::new(Shader {
+                        stage,
+                        hash: hash.to_owned(),
+                        container: Default::default(),
+                        translated: OnceLock::new(),
+                        quad: OnceLock::new(),
+                    })
+                })
+                .collect();
+            Pending::new(shaders, None)
+        };
+
+        let mesh_ps = mk(&[("mesh", "8f690b0f5dbbce02"), ("pixel", "271a87c54ac648a5")]);
+        let amp_mesh_ps = mk(&[
+            ("amplification", "1111111111111111"),
+            ("mesh", "2222222222222222"),
+            ("pixel", "3333333333333333"),
+        ]);
+        let vert_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")]);
+        let bake_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])]);
+        let compute = mk(&[("compute", "cccccccccccccccc")]);
+
+        assert!(mesh_ps.is_mesh() && !mesh_ps.lasting());
+        assert!(amp_mesh_ps.is_mesh() && !amp_mesh_ps.lasting());
+        assert!(!vert_ps.is_mesh() && !vert_ps.lasting());
+        assert!(!bake_ps.is_mesh() && bake_ps.lasting());
+        assert!(!compute.is_mesh() && compute.lasting());
     }
 }

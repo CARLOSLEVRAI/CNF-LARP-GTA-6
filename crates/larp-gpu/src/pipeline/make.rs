@@ -344,12 +344,13 @@ struct SystemCommit {
 impl SystemCommit {
     fn sample() -> Option<Self> {
         use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
         let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+            cb: size,
             ..Default::default()
         };
         // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
             return None;
         }
         Some(Self {

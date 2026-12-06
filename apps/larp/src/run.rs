@@ -45,10 +45,12 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines = pipelines_dir(&cfg, &settings)?;
+    let game_dir = exe.parent().map(Path::to_path_buf).or_else(|| cfg.game_dir.clone());
     larp_hle::modules::d3d12x::cache_clean::configure_runtime_dirs(
         shaders_dir.clone(),
         pipelines.clone(),
         cfg.data_dir.clone(),
+        game_dir,
     );
     larp_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines);
     // Our replacement shaders, before the title starts.

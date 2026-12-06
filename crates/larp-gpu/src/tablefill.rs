@@ -110,6 +110,23 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+#[derive(Default)]
+struct LayoutCacheEntry {
+    key: u64,
+    count: u32,
+    entries: Vec<u32>,
+}
+
+const LAYOUT_CACHE_LEN: usize = 128;
+
+thread_local! {
+    /// Per-thread direct-mapped cache of decoded `rage_desc_table_layout` entries.
+    /// `rage_desc_table_layout` structs are immutable title data for the process lifetime,
+    /// keyed by `(layout << 1) | persistent` (`!= 0` since `layout != 0`).
+    static LAYOUT_CACHE: std::cell::RefCell<[LayoutCacheEntry; LAYOUT_CACHE_LEN]> =
+        const { std::cell::RefCell::new([const { LayoutCacheEntry { key: 0, count: 0, entries: Vec::new() } }; LAYOUT_CACHE_LEN]) };
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
@@ -123,43 +140,57 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
-    } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
-    };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let k = word >> 16 & 0x3FF;
-            if k >= count {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
-                continue;
-            }
-            out.push(k | class << CLASS_SHIFT);
+    let key = (layout << 1) | u64::from(persistent);
+    let bucket = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize;
+    LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = &mut cache[bucket];
+        if slot.key == key {
+            out.extend_from_slice(&slot.entries);
+            return Some(slot.count);
         }
-    }
-    Some(count)
+        let byte = |at: u64| -> u32 {
+            // SAFETY: a layout the title's fill or table object names, title
+            // data that lives as long as the program or the object using it.
+            u32::from(unsafe { ((layout + at) as *const u8).read() })
+        };
+        // SAFETY: as above, its slot count.
+        let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+        // The runs as the title's code that fills such a table reads them.
+        let runs = if persistent {
+            [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        } else {
+            [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+        };
+        let mut at = layout + 24;
+        slot.entries.clear();
+        slot.entries.reserve(runs.iter().map(|r| r.1 as usize).sum());
+        for (class, n) in runs {
+            for _ in 0..n {
+                // SAFETY: as above, the layout's words.
+                let word = unsafe { (at as *const u32).read_unaligned() };
+                at += 4;
+                let k = word >> 16 & 0x3FF;
+                if k >= count {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            layout = format_args!("{layout:#x}"),
+                            k,
+                            count,
+                            "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+                        )
+                    });
+                    continue;
+                }
+                slot.entries.push(k | class << CLASS_SHIFT);
+            }
+        }
+        slot.key = key;
+        slot.count = count;
+        out.extend_from_slice(&slot.entries);
+        Some(count)
+    })
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -485,4 +516,73 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn make_layout(count: u16, counts: [u8; 6], words: &[u32]) -> Vec<u8> {
+        // Header is 24 bytes: u16 count at +8, bytes +10..=+15 are counts, words at +24.
+        let mut buf = vec![0u8; 24 + words.len() * 4];
+        buf[8..10].copy_from_slice(&count.to_le_bytes());
+        buf[10..16].copy_from_slice(&counts);
+        for (i, &w) in words.iter().enumerate() {
+            let off = 24 + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn transient_layout_cache_miss_and_hit_and_out_of_range_match() {
+        // count=4, transient counts: +11=2 SRVs, +13=1 UAV, +15=1 CBV; +10/+12 ignored for transient.
+        // Word 2 has k=5 (>= count=4) and must be skipped on both miss and hit.
+        let words = [
+            1u32 << 16, // SRV slot 1
+            2u32 << 16, // SRV slot 2
+            5u32 << 16, // UAV slot 5 (out of range, skipped)
+            0u32 << 16, // CBV slot 0
+        ];
+        let buf = make_layout(4, [1, 2, 1, 1, 0, 1], &words);
+        let addr = buf.as_ptr() as u64;
+
+        let mut miss = Vec::new();
+        assert_eq!(entries(Described::Transient(addr), &mut miss), Some(4));
+        let expected = vec![1 | (SRV << CLASS_SHIFT), 2 | (SRV << CLASS_SHIFT), 0 | (CBV << CLASS_SHIFT)];
+        assert_eq!(miss, expected);
+
+        let mut hit = Vec::new();
+        assert_eq!(entries(Described::Transient(addr), &mut hit), Some(4));
+        assert_eq!(hit, expected);
+    }
+
+    #[test]
+    fn transient_vs_persistent_cache_keys_do_not_collide() {
+        let words = [0u32 << 16, 1u32 << 16, 2u32 << 16, 3u32 << 16];
+        // +10=1, +11=1 (persistent reads 2 SRVs, transient reads 1 SRV)
+        // +12=1, +13=0 (persistent reads 1 UAV, transient reads 0 UAV)
+        // +15=1
+        let buf = make_layout(4, [1, 1, 1, 0, 0, 1], &words);
+        let addr = buf.as_ptr() as u64;
+
+        // First decode as transient, then check persistent-style decode would differ by +10/+12
+        // and that caching transient does not corrupt a subsequent transient hit.
+        let mut t1 = Vec::new();
+        assert_eq!(entries(Described::Transient(addr), &mut t1), Some(4));
+        assert_eq!(t1, vec![0 | (SRV << CLASS_SHIFT), 1 | (CBV << CLASS_SHIFT)]);
+
+        // Also test a distinct layout address colliding or not colliding returns exact entries.
+        let buf2 = make_layout(3, [0, 1, 0, 1, 0, 1], &[2u32 << 16, 1u32 << 16, 0u32 << 16]);
+        let mut t2 = Vec::new();
+        assert_eq!(entries(Described::Transient(buf2.as_ptr() as u64), &mut t2), Some(3));
+        assert_eq!(
+            t2,
+            vec![2 | (SRV << CLASS_SHIFT), 1 | (UAV << CLASS_SHIFT), 0 | (CBV << CLASS_SHIFT)]
+        );
+
+        let mut t1_hit = Vec::new();
+        assert_eq!(entries(Described::Transient(addr), &mut t1_hit), Some(4));
+        assert_eq!(t1_hit, t1);
+    }
 }

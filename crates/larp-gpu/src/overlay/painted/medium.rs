@@ -89,16 +89,19 @@ fn grouped(n: u64) -> String {
     out
 }
 
+/// The time between two measures of the box's full height.
+const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The box painted for `s`, on a transparent picture the box's size: at the screen's scale, or
 /// smaller where it would not fit the screen's height.
 pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     // The tallest the box has been with every part shown, at the screen's own scale, since the
     // screen last changed: the figures' rows come and go, and the size must not follow them (nor
     // the parts that show). It only grows, and the box fits the room down at that height.
-    static TALLEST: std::sync::Mutex<(u32, f32)> = std::sync::Mutex::new((0, 0.0));
+    static TALLEST: std::sync::Mutex<(u32, f32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, 0.0, None));
     let mut tallest = TALLEST.lock().unwrap_or_else(|e| e.into_inner());
     if tallest.0 != height {
-        *tallest = (height, 0.0);
+        *tallest = (height, 0.0, None);
     }
     // The room down: the screen's height, less the margins; where the window is not 16:9 the
     // panel is drawn squeezed down as the picture is (`overlay::squeeze_of`), and that much
@@ -107,8 +110,13 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     let (_, down) = super::super::squeeze_of(s.width, height);
     let most =
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
-    let full = panels::with_all(|| paint_at(s, e, k));
-    tallest.1 = tallest.1.max(full.h as f32);
+    // (Measured with a picture of its own, so only now and then: once a second, and while the
+    // parts that show are not all of them. The first time, and a change of screen, measure.)
+    if tallest.2.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
+        let full = panels::with_all(|| paint_at(s, e, k));
+        tallest.1 = tallest.1.max(full.h as f32);
+        tallest.2 = Some(std::time::Instant::now());
+    }
     // The most the box can be made larger than the screen's scale and still fit.
     let fits = most / tallest.1.max(1.0) * 0.99;
     // A steady function of the menu's scale, whichever parts show.

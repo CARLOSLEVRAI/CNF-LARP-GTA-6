@@ -1,10 +1,16 @@
 # Compare frame timing windows
 
-Run with Python 3.9 or newer. Give the log, a UTC start (inclusive), a UTC end
+Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
 (exclusive) and a new output stem. Use the same scene and settings for each run.
 
-    python frame_report.py run.log 2026-01-01T12:00:00 2026-01-01T12:02:00 sample
+    python frame_report.py run.log 2026-01-01T09:00:00-03:00 2026-01-01T12:02:00Z sample
     python -m unittest
+
+This example selects two minutes starting at noon UTC. Both boundaries and
+the presentation summary timestamps must include `Z` or a numeric offset
+such as `+05:30`. Fractions of a second may contain up to six digits. The
+tool compares instants in UTC and writes UTC timestamps ending in `Z`.
+It rejects missing offsets, invalid timestamps and empty or reversed intervals.
 
 The CSV keeps individual reports, selected by the timestamp of the presentation
 summary. The JSON gives FPS from frame-weighted milliseconds, the median of

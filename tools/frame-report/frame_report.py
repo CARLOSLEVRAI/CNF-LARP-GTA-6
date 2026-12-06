@@ -1,6 +1,7 @@
 """Summarize Larp windows. A median of window P95s is not a global percentile."""
 import argparse
 import csv
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -26,20 +27,44 @@ def number(line, pattern):
     return float(match[1]) if match else None
 
 
-def windows(lines):
+def timestamp(text):
+    """Parse an explicitly zoned log or CLI timestamp at microsecond precision."""
+    match = re.fullmatch(
+        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+        text,
+    )
+    if not match:
+        raise ValueError(f"expected ISO timestamp with Z or ±HH:MM, got {text!r}")
+    clock, fraction, zone = match.groups()
+    # Python 3.9 needs a numeric offset and a three- or six-digit fraction.
+    if fraction:
+        clock += "." + fraction.ljust(6, "0")
+    try:
+        return datetime.fromisoformat(clock + zone.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid timestamp {text!r}") from exc
+
+
+def windows(lines, start=None, end=None):
     row = None
-    for raw in lines:
+    for lineno, raw in enumerate(lines, 1):
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
         if "times between presents over " in line:
             if row and row.get("ms"):
                 yield row
+            row = None
+            try:
+                instant = timestamp(line.split(maxsplit=1)[0])
+            except ValueError as exc:
+                raise ValueError(f"line {lineno}: {exc}") from exc
+            if (start is not None and instant < start) or (end is not None and instant >= end):
+                continue
             count = number(line, r"presents over (\d+)")
             if not count or any(number(line, key + r" ([\d.]+)") is None
                                 for key in ("median", "95th percentile", "longest")):
-                row = None
                 continue
             row = dict(
-                utc=line[:19],
+                utc=instant.isoformat().replace("+00:00", "Z"),
                 frames=int(count),
                 p50=number(line, r"median ([\d.]+)"),
                 p95=number(line, r"95th percentile ([\d.]+)"),
@@ -83,12 +108,18 @@ def summarize(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("start", help="inclusive UTC, YYYY-MM-DDTHH:MM:SS")
-    parser.add_argument("end", help="exclusive UTC")
+    parser.add_argument("start", help="inclusive ISO timestamp with Z or a numeric offset")
+    parser.add_argument("end", help="exclusive ISO timestamp with Z or a numeric offset")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    with args.log.open(encoding="utf-8", errors="replace") as src:
-        rows = [r for r in windows(src) if args.start <= r["utc"] < args.end]
+    try:
+        start, end = timestamp(args.start), timestamp(args.end)
+        if start >= end:
+            parser.error("start must be earlier than end")
+        with args.log.open(encoding="utf-8", errors="replace") as src:
+            rows = list(windows(src, start, end))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)

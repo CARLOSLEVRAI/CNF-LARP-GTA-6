@@ -10,13 +10,24 @@ use crate::Converter;
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
-    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+    /// Starts a key hasher seeded with a converter's identity and version.
+    pub fn hasher(id: &str, version: u32) -> blake3::Hasher {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
+        h
+    }
+
+    /// Finalizes a key from an incrementally updated hasher.
+    pub fn from_hasher(hasher: blake3::Hasher) -> Self {
+        CacheKey(hasher.finalize())
+    }
+
+    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        let mut h = Self::hasher(converter.id(), converter.version());
         h.update(input);
-        CacheKey(h.finalize())
+        Self::from_hasher(h)
     }
 
     pub fn to_hex(&self) -> String {
@@ -44,20 +55,16 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Returns the cached output for `input`, converting it first if needed.
-    pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
-        let found = path.is_file();
-        drop(looking);
-        if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
-        }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+    /// Returns the path to a cached entry for `key` if it exists on disk.
+    pub fn lookup(&self, key: &CacheKey) -> Option<PathBuf> {
+        let _looking = larp_tracy::zone!("cache: look up");
+        let path = self.path_for(key);
+        path.is_file().then_some(path)
+    }
+
+    /// Atomically persists `output` under `key` and returns its path on disk.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+        let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -67,7 +74,7 @@ impl Cache {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
@@ -75,6 +82,19 @@ impl Cache {
         }
         published?;
         Ok(path)
+    }
+
+    /// Returns the cached output for `input`, converting it first if needed.
+    pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let key = CacheKey::new(converter, input);
+        if let Some(path) = self.lookup(&key) {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            return Ok(path);
+        }
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.store(&key, &output)
     }
 }
 

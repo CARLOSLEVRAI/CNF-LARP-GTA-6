@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Synthetic pixel stage for quad mask variants without a pixel shader
+    /// ([`quad_mask_stage`]).
+    quad_mask: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                quad_mask: OnceLock::new(),
             })
         })
         .clone()
@@ -356,31 +360,37 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
-        Ok(host) => host,
-        Err(e) => {
-            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-            return None;
-        }
-    };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
-        host,
-        used: Vec::new(),
-        stores: false,
-        stores_by_address: false,
-        stores_images: false,
-        threads: None,
-        replaced: false,
-    }));
-    Some(Arc::new(Shader {
-        stage: "pixel",
-        // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
-        translated,
-        quad: OnceLock::new(),
-    }))
+    first
+        .quad_mask
+        .get_or_init(|| {
+            let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+                Ok(host) => host,
+                Err(e) => {
+                    tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+                    return None;
+                }
+            };
+            let translated = OnceLock::new();
+            let _ = translated.set(Some(Translated {
+                host,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+            }));
+            Some(Arc::new(Shader {
+                stage: "pixel",
+                // (not a program's hash: nothing is found by it)
+                hash: format!("{}-quad-mask", first.hash),
+                container: Vec::new(),
+                translated,
+                quad: OnceLock::new(),
+                quad_mask: OnceLock::new(),
+            }))
+        })
+        .clone()
 }
 
 /// For a program that does not translate, what its replacement binds when

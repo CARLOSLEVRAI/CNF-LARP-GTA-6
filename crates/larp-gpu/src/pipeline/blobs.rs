@@ -38,7 +38,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -325,13 +325,78 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Keys (32 ASCII hex bytes) of blobs known to be on disk at their full
+/// header's length, populated lazily on first [`on_disk`] directory scan
+/// and kept up to date by [`write`] and [`read`].
+static ON_DISK: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
+
+fn key_of(name: &str) -> Option<[u8; 32]> {
+    name.as_bytes().try_into().ok()
+}
+
+fn scan_dir(dir: &Path) -> HashSet<[u8; 32]> {
+    let mut keys = HashSet::new();
+    let Ok(subdirs) = std::fs::read_dir(dir) else {
+        return keys;
+    };
+    for subdir in subdirs.flatten() {
+        let prefix = subdir.file_name();
+        let Some(prefix) = prefix.to_str() else { continue };
+        let prefix = prefix.as_bytes();
+        if prefix.len() != 2 || !prefix.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        if !subdir.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(subdir.path()) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let rest = entry.file_name();
+            let Some(rest) = rest.to_str() else { continue };
+            let rest = rest.as_bytes();
+            if rest.len() != 30 || !rest.iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            if !entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                continue;
+            }
+            let mut key = [0u8; 32];
+            key[..2].copy_from_slice(prefix);
+            key[2..].copy_from_slice(rest);
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
+fn mark_on_disk(name: &str) {
+    let Some(key) = key_of(name) else { return };
+    if let Some(known) = ON_DISK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        known.insert(key);
+    }
+}
+
+fn unmark_on_disk(name: &str) {
+    let Some(key) = key_of(name) else { return };
+    if let Some(known) = ON_DISK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        known.remove(&key);
+    }
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let Some(dir) = entries() else { return false };
+    let Some(key) = key_of(name) else {
+        return std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64);
+    };
+    let mut cache = ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get_or_insert_with(|| scan_dir(&dir)).contains(&key)
 }
 
 /// What [`read`] found for a pipeline.
@@ -365,6 +430,10 @@ fn read(name: &str) -> Found {
         }
     };
     COUNTS.read.add(began.elapsed());
+    match found {
+        Found::Blob(_) => mark_on_disk(name),
+        Found::Absent | Found::Damaged => unmark_on_disk(name),
+    }
     found
 }
 
@@ -629,8 +698,21 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     let Some(dir) = entries() else { return };
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
-    if !replace && path.is_file() {
-        return;
+    if !replace {
+        if let Some(key) = key_of(name) {
+            if ON_DISK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|known| known.contains(&key))
+            {
+                return;
+            }
+        }
+        if path.is_file() {
+            mark_on_disk(name);
+            return;
+        }
     }
     let began = Instant::now();
     let tmp = path.with_extension("tmp");
@@ -647,6 +729,7 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
+            mark_on_disk(name);
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }

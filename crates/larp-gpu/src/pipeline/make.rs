@@ -671,10 +671,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -1072,15 +1069,10 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
-///
-/// The frame's budget is one for all threads together: a thread that
-/// waits takes what is left of it and gives back what it did not use.
-/// Counted only when a wait had ended, the budget was one per thread: each
-/// of the title's five recording threads began its first wait of a frame
-/// with nothing counted yet and waited the whole half second, 2.5 s of
-/// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
+/// Runs `f` while frame `frame` has budget left, accounting actual elapsed
+/// wait time after `f` returns instead of pre-reserving `left` before
+/// sleeping (which would starve concurrent recording threads in the same
+/// frame into dropping draws).
 fn run_with_frame_budget(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
@@ -1092,34 +1084,31 @@ fn run_with_frame_budget(
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        budget.saturating_sub(spent.1)
     };
     if left.is_zero() {
         return;
     }
     let started = Instant::now();
     f(left);
-    let waited = started.elapsed().min(left);
+    let waited = started.elapsed();
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
+            spent.1 = spent.1.saturating_add(waited);
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        waited.as_micros() as u64,
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
+    // The frame the budget belongs to, and what was waited of it so far.
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
@@ -1127,6 +1116,7 @@ fn wait(p: &Pending, frame: u64) {
         if !p.computes() && claim(p) {
             make_here(p);
         } else {
+            bump(p);
             until_made(p, left);
         }
     });
@@ -1134,10 +1124,11 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        bump(p);
         until_made(p, left);
     });
 }
@@ -1177,6 +1168,25 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Moves `p` to the front of the requested queue if it is still waiting
+    /// there, without pushing duplicate entries.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if self.requested.front().is_some_and(|front| Arc::ptr_eq(front, p)) {
+            return;
+        }
+        let entry = if self.requested.back().is_some_and(|back| Arc::ptr_eq(back, p)) {
+            self.requested.pop_back()
+        } else if let Some(pos) = self.requested.iter().position(|q| Arc::ptr_eq(q, p)) {
+            self.requested.remove(pos)
+        } else {
+            None
+        };
+        self.requested.push_front(entry.unwrap_or_else(|| p.clone()));
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
@@ -1423,5 +1433,73 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn queue_bump_deduplicates_and_moves_to_front() {
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(queue.push(&b, REQUESTED), Some(true));
+        assert_eq!(queue.push(&c, REQUESTED), Some(true));
+        queue.bump(&b);
+        queue.bump(&b);
+        assert_eq!(queue.requested.len(), 3);
+        queue.bump(&c);
+        queue.bump(&c);
+        assert_eq!(queue.requested.len(), 3);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &b));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &a));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn run_with_frame_budget_does_not_starve_concurrent_waiters() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_millis(50);
+        let gate = (Mutex::new(0usize), Condvar::new());
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    run_with_frame_budget(&spent, budget, 1, |left| {
+                        assert_eq!(left, budget);
+                        let (lock, cv) = &gate;
+                        let mut entered = lock.lock().unwrap();
+                        *entered += 1;
+                        cv.notify_all();
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while *entered < 2 {
+                            let rest = deadline.saturating_duration_since(Instant::now());
+                            if rest.is_zero() {
+                                break;
+                            }
+                            entered = cv.wait_timeout(entered, rest).unwrap().0;
+                        }
+                    });
+                });
+            }
+        });
+        assert_eq!(*gate.0.lock().unwrap(), 2);
+
+        let exhausted_spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let short_budget = Duration::from_millis(5);
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            std::thread::sleep(Duration::from_millis(25));
+        });
+        let mut ran_same_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            ran_same_frame = true;
+        });
+        assert!(!ran_same_frame);
+
+        let mut ran_next_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 2, |left| {
+            assert_eq!(left, short_budget);
+            ran_next_frame = true;
+        });
+        assert!(ran_next_frame);
     }
 }

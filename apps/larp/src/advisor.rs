@@ -139,7 +139,10 @@ fn resolution_chosen(exe: &std::path::Path) -> bool {
 /// [`resolution_chosen`] over an environment lookup and the settings file's text.
 /// `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` fix the output size too (`settings::env`).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn resolution_chosen_in(env: impl Fn(&str) -> Option<String>, settings: Option<&str>) -> bool {
+pub(crate) fn resolution_chosen_in(
+    env: impl Fn(&str) -> Option<String>,
+    settings: Option<&str>,
+) -> bool {
     ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
         .iter()
         .any(|k| env(k).is_some_and(|v| !v.trim().is_empty()))

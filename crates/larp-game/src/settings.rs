@@ -124,6 +124,13 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// Whether an output size takes the native ultrawide profile: wider than
+/// 16:9, by integer cross-multiplication (exact, and in u64 so no u32 side
+/// overflows). A zero height (or width) never does.
+pub const fn native_ultrawide((width, height): (u32, u32)) -> bool {
+    height != 0 && width as u64 * 9 > height as u64 * 16
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -610,3 +617,62 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod ultrawide_tests {
+    use super::{SETTINGS, Target, native_ultrawide, size_of};
+
+    fn resolution_choices() -> Vec<(u32, u32)> {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        res.choices.iter().map(|c| size_of(c.value)).collect()
+    }
+
+    #[test]
+    fn exact_16_9_is_not_ultrawide() {
+        for size in [(16, 9), (1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            assert!(!native_ultrawide(size), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn first_ratio_wider_than_16_9_is_ultrawide() {
+        assert!(native_ultrawide((17, 9)));
+        assert!(native_ultrawide((1921, 1080)));
+        assert!(native_ultrawide((3841, 2160)));
+        assert!(!native_ultrawide((3839, 2160)));
+    }
+
+    #[test]
+    fn portrait_square_and_zero_sizes_are_not_ultrawide() {
+        for size in [(1080, 1920), (2160, 3840), (1440, 1440), (0, 0), (0, 1080), (3840, 0), (u32::MAX, 0)] {
+            assert!(!native_ultrawide(size), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn very_wide_32_9_modes_are_ultrawide_without_overflow() {
+        assert!(native_ultrawide((5120, 1440)));
+        assert!(native_ultrawide((7680, 2160)));
+        assert!(native_ultrawide((u32::MAX, 1)));
+        assert!(native_ultrawide((u32::MAX, u32::MAX / 2)));
+        assert!(!native_ultrawide((u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn only_the_listed_ultrawide_choices_enter_the_native_path() {
+        let wide: Vec<_> = resolution_choices().into_iter().filter(|&s| native_ultrawide(s)).collect();
+        assert_eq!(
+            wide,
+            [(7680, 2160), (5120, 2160), (5120, 1440), (3840, 1600), (3440, 1440), (2560, 1080)]
+        );
+    }
+
+    #[test]
+    fn stock_16_9_choices_never_enter_the_native_path() {
+        let stock: Vec<_> = resolution_choices().into_iter().filter(|&s| !native_ultrawide(s)).collect();
+        assert_eq!(stock, [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)]);
+    }
+}

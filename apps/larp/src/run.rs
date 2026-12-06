@@ -188,7 +188,7 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         // Any output wider than 16:9 takes the native ultrawide profile.
-        if u64::from(res.0) * 9 > u64::from(res.1) * 16 {
+        if larp_game::settings::native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)

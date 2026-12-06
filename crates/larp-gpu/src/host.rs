@@ -15035,6 +15035,17 @@ extern "system" fn window_proc(
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+
+/// What the layer does after Alt+Enter switched the shown window, given
+/// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
+/// menu's row shows it and the next start opens in it). Only the key calls
+/// it: the menu's own switch ([`set_borderless`]) and the start's do not.
+static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what Alt+Enter's switch is followed by.
+pub fn on_alt_enter(switched: fn(bool)) {
+    let _ = ON_ALT_ENTER.set(switched);
+}
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 
@@ -15113,6 +15124,11 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
         switch_borderless(HWND(hwnd));
+        // What the window is now (a switch that could not be made leaves it as it was).
+        let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if let Some(switched) = ON_ALT_ENTER.get() {
+            switched(borderless);
+        }
     }
     true
 }

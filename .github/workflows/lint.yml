@@ -48,10 +48,12 @@ jobs:
         shell: pwsh
         run: |
           $bad = @()
-          foreach ($line in git ls-files --eol -- 'docs/launchers/*.bat') {
+          $tracked = @(git ls-files --eol -- 'docs/launchers/*.bat')
+          if ($tracked.Count -eq 0) { $bad += 'no tracked files match docs/launchers/*.bat (path or pattern changed?)' }
+          foreach ($line in $tracked) {
             if ($line -notmatch 'attr/text eol=crlf') { $bad += "not eol=crlf: $line" }
           }
-          foreach ($f in Get-ChildItem docs/launchers -Filter *.bat) {
+          foreach ($f in Get-ChildItem docs/launchers -Filter *.bat -ErrorAction SilentlyContinue) {
             $b = [IO.File]::ReadAllBytes($f.FullName)
             if ($b | Where-Object { $_ -gt 127 }) { $bad += "$($f.Name): non-ASCII byte" }
           }

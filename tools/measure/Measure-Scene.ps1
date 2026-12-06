@@ -15,8 +15,9 @@
   screen). The luma is read from a screen capture of the window; no image is kept.
 
   Run it from Windows PowerShell 5.1 (`powershell -File ...`), which has System.Drawing. The title must not run
-  as administrator: from an elevated shell pass -Restricted, which starts larp with the Administrators group
-  deny-only, no privileges and medium integrity (RestrictedToken.cs), and checks that before measuring.
+  as administrator: from an elevated shell pass -Restricted, which uses the same user's unelevated
+  explorer.exe token (medium integrity, Administrators deny-only) via RestrictedToken.cs, and checks that
+  before measuring.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\measure\Measure-Scene.ps1 -Tag main-1 `

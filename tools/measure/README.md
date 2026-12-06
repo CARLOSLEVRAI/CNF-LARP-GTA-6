@@ -11,7 +11,7 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 | `Measure-Scene.ps1` | One run: starts larp, waits for the world, drives it with keys, captures presents with [PresentMon](https://github.com/GameTechDev/PresentMon), samples the picture, VRAM, RAM and CPU, closes the title, writes a summary. |
 | `Invoke-AB.ps1` | Several builds or settings ("arms"), interleaved over rounds, with a cache reset before each run; then `Compare-Runs.ps1`. |
 | `Compare-Runs.ps1` | Per-run table, per-arm means, and each arm's difference from the first, with differences under 5 % marked as noise. |
-| `RestrictedToken.cs` | Used by `-Restricted`: starts larp without administrator rights from an elevated shell. |
+| `RestrictedToken.cs` | Used by `-Restricted`: starts larp with the same user's unelevated desktop-shell token (medium integrity, no admin rights) from an elevated shell. |
 | `analyze.py` | Optional, standalone (Python 3.10+, stdlib only): turns one run's summary, CSV and log into a redacted, schema-checked `report.json` + `summary.md`. |
 
 ## What you need
@@ -26,9 +26,10 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 - A save that loads into the scene you want, in its own `LARP_DATA_DIR` (`<DataDir>\<title id>\saves` and
   `storage`, as in [docs/setup-and-quickstart.md](../../docs/setup-and-quickstart.md)), so the runs do not touch
   your own saves.
-- Don't run the title as administrator. From an elevated shell pass `-Restricted`: larp then runs with the
-  Administrators group deny-only, no privileges and medium integrity, and the run stops if it is not. The shell
-  may still be elevated for PresentMon; only the title is restricted.
+- Don't run the title as administrator. From an elevated shell pass `-Restricted`: it uses the same user's
+  unelevated desktop-shell (`explorer.exe`) token, so larp runs at medium integrity with Administrators
+  deny-only, and the run stops if the child is not medium. It refuses if there is no unelevated token (UAC off
+  or built-in Administrator) or no desktop shell. The parent shell may stay elevated for PresentMon.
 
 ## One run
 

@@ -846,6 +846,8 @@ fn select_sweep_evictions(candidates: &[SweepCandidate], now: u64, vram_over_tar
 /// GPU-pointer working sets (RTGI / ScreenProbes) are never churned mid-convergence.
 pub(crate) fn sweep_idle() {
     let vram_over_target = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    // Declared before the table's guard so shadows retire via host::retire after the lock drops.
+    let mut let_go = LetGo(Vec::new());
     let mut guard = memory();
     let Some(m) = guard.as_mut() else {
         return;
@@ -865,7 +867,12 @@ pub(crate) fn sweep_idle() {
         })
         .collect();
     for slot in select_sweep_evictions(&candidates, now, vram_over_target) {
-        m.give_back(slot);
+        if let Some(c) = m.take_back(slot) {
+            let_go.0.push(c.shadow);
+        }
+    }
+    if !let_go.0.is_empty() {
+        m.handed += 1;
     }
 }
 
@@ -909,11 +916,6 @@ mod tests {
         let capped = select_sweep_evictions(&candidates, now, true);
         assert_eq!(capped, (0..MAX_EVICT_PER_SWEEP).collect::<Vec<_>>());
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

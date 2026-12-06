@@ -119,9 +119,9 @@ python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
   --presentmon C:\tools\PresentMon.exe
 ```
 
-The CSV and log are inferred beside the summary (`--csv` / `--log` override). PresentMon v2 (`CPUStartTime`),
-v1 (`TimeInSeconds`) and legacy (`TimeInMs`) CSVs are all read; without a usable time column the duration is
-the sum of the frame gaps. Exit code and `status`:
+The CSV and log are inferred beside the summary (`--csv` / `--log` override). PresentMon v2 (`TimeInMs` /
+`CPUStartTimeInMs` / `CPUStartTime`), v1 (`TimeInSeconds`) and older CSVs are all read; without a usable time
+column the duration is the sum of the frame gaps. Exit code and `status`:
 
 - **pass (0)** — summary `valid`, usable PresentMon capture, recognized log, no crash or device removal,
   log not stale, full timing versus `--measure-sec`.

@@ -109,6 +109,12 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["identity"]["presentmon_version"], "2.6.1")
 
+    def test_summary_presentmon_exit_used(self):
+        summary = support.make_summary(presentmon_exit=0)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["capture"]["presentmon_exit"], 0)
+
     def test_v2_cpustarttime_axis(self):
         # PresentMon 2.x default CSV: CPUStartTime in ms, no TimeInMs.
         csv_text = support.make_csv([500.0] * 600, header=support.CSV_HEADER_V2)
@@ -121,6 +127,13 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _, _ = self.run_case(summary=summary, csv_text=csv_text, args=["--measure-sec", "300"])
         self.assertEqual(code, 0)
         self.assertAlmostEqual(report["capture"]["seconds"], 300.0, places=3)
+
+    def test_v2_cpustarttimeinms_axis(self):
+        # The real PresentMon 2.6.1 header uses CPUStartTimeInMs (and TimeInMs).
+        csv_text = support.make_csv([500.0] * 600, header=support.CSV_HEADER_V2_MS)
+        error, intervals, times = analyze.parse_csv_text(csv_text)
+        self.assertIsNone(error)
+        self.assertAlmostEqual(times[-1] - times[0], 300.0, places=6)
 
     def test_v1_timeinseconds_axis(self):
         # --v1_metrics CSV: TimeInSeconds.

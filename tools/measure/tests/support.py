@@ -49,6 +49,7 @@ GOOD_LOG = (
 
 CSV_HEADER_LEGACY = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,TimeInMs"
 CSV_HEADER_V2 = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,CPUStartTime"
+CSV_HEADER_V2_MS = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,CPUStartTimeInMs"
 CSV_HEADER_V1 = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,TimeInSeconds"
 CSV_HEADER_NO_TIME = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents"
 # Current PresentMon 2.x default: the tests should not model the legacy shape

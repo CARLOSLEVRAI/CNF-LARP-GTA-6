@@ -258,7 +258,12 @@ def parse_csv_text(text: str):
     interval_col = interval_cols[0]
     time_col = None
     time_scale = 1.0
-    for name, scale in (("timeinseconds", 1.0), ("cpustarttime", 0.001), ("timeinms", 0.001)):
+    for name, scale in (
+        ("timeinseconds", 1.0),
+        ("cpustarttimeinms", 0.001),
+        ("cpustarttime", 0.001),
+        ("timeinms", 0.001),
+    ):
         matches = [index for index, head in enumerate(header) if head == name]
         if len(matches) == 1:
             time_col, time_scale = matches[0], scale
@@ -809,6 +814,7 @@ def _run(argv: list[str]) -> int:
 
     measure_sec = args.measure_sec if args.measure_sec is not None else _finite_int(summary.get("measure_sec"))
     presentmon_version = args.presentmon_version or _text_or_none(summary.get("presentmon_version"))
+    presentmon_exit = args.presentmon_exit if args.presentmon_exit is not None else _finite_int(summary.get("presentmon_exit"))
 
     status, flags, evidence = decide(
         summary=summary,
@@ -818,7 +824,7 @@ def _run(argv: list[str]) -> int:
         log_signals=log_signals,
         stale=stale,
         measure_sec=measure_sec,
-        presentmon_exit=args.presentmon_exit,
+        presentmon_exit=presentmon_exit,
         csv_seconds=csv_seconds,
     )
 
@@ -834,7 +840,7 @@ def _run(argv: list[str]) -> int:
         evidence=evidence,
         scene_id=args.scene_id,
         measure_sec=measure_sec,
-        presentmon_exit=args.presentmon_exit,
+        presentmon_exit=presentmon_exit,
         presentmon_version=presentmon_version,
         presentmon_path=Path(args.presentmon) if args.presentmon else None,
         game_path=Path(args.game) if args.game else None,

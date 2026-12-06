@@ -67,7 +67,11 @@ if (-not $PresentMon) {
 }
 if (-not $PresentMon -or -not (Test-Path $PresentMon)) { throw 'PresentMon not found: pass -PresentMon <path to PresentMon.exe>' }
 $pmVersion = $null
-try { $pmVersion = (Get-Item -LiteralPath $PresentMon).VersionInfo.FileVersion } catch { }
+try {
+    $pmInfo = (Get-Item -LiteralPath $PresentMon).VersionInfo
+    $pmVersion = if ($pmInfo.FileVersion) { $pmInfo.FileVersion } else { $pmInfo.ProductVersion }
+}
+catch { }
 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -227,8 +231,9 @@ if (Test-Path $csv) {
     $rows = Import-Csv $csv
     $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' -and $_.MsBetweenPresents -ne '' } |
         ForEach-Object { [double]$_.MsBetweenPresents } | Sort-Object)
-    # PresentMon 1.x writes TimeInSeconds and 2.x writes CPUStartTime in ms;
-    # the frame gaps exist in both, and their sum is the measured duration.
+    # PresentMon versions differ (1.x TimeInSeconds; 2.x TimeInMs,
+    # CPUStartTimeInMs or CPUStartTime), but the frame gaps are common and
+    # their sum is the measured duration.
     $seconds = if ($gaps.Count) { ($gaps | Measure-Object -Sum).Sum / 1000 } else { 0 }
     $summary.presents = $rows.Count
     $summary.seconds = [math]::Round($seconds, 1)

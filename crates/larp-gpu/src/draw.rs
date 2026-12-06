@@ -2401,6 +2401,8 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // Ray Reconstruction's G-buffer pass (`LARP_RR=1`, `crate::rr`).
+        crate::rr::bound(handles, depth);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -3900,6 +3902,8 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // Ray Reconstruction's camera (`crate::rr::View`, [`Self::rr_camera`]).
+        self.rr_camera(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4769,6 +4773,36 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Ray Reconstruction's camera (`crate::rr::View`): the title's per-view constants (480
+    /// bytes), which the reflections' passes read at s1+152: the temporal resolve Darner #431
+    /// names ([`crate::rr::VIEW_SHADER`]), and, should that one not run (with the title's
+    /// reflection filter left out it does not), any compute pass of the same layout until a camera
+    /// is noted in the frame ([`crate::rr::camera_wanted`]; a block that is not a rotation is passed over).
+    fn rr_camera(&self, p: &HostPipeline) {
+        if !crate::rr::asked() {
+            return;
+        }
+        let named = p.stages.iter().any(|s| s.shader.hash == crate::rr::VIEW_SHADER);
+        if !named && !crate::rr::camera_wanted() {
+            return;
+        }
+        // (Another program's table may end before the slot: it is read only inside a bound heap.)
+        if let Some(Root::Table(table)) = self.roots_ref(true).get(1)
+            && let at = table + crate::rr::VIEW_AT * 4
+            && (named || self.heap_of(at).is_some())
+            && let Some(crate::descriptor::View::Constant(address, 480)) = crate::descriptor::view(at)
+        {
+            let mut bytes = [0u8; 480];
+            if crate::host::read_into(address as *const u8, &mut bytes) {
+                if named {
+                    crate::rr::note_view(&bytes);
+                } else {
+                    crate::rr::try_view(&bytes, p.stages.first().map_or("", |s| s.shader.hash.as_str()));
+                }
+            }
         }
     }
 
@@ -6514,6 +6548,10 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        // Ray Reconstruction's camera (`crate::rr::View`, [`Self::rr_camera`]).
+        if kind == DISPATCH {
+            self.rr_camera(p);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {

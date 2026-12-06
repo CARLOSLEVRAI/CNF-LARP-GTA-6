@@ -49,6 +49,21 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
+/// Before the process ends by a path that skips the title's own return
+/// (`TerminateProcess`, a restart, a closed window): stops the motors of
+/// native PlayStation pads, which would otherwise run on until the pad is
+/// switched off (an XInput pad stops on its own when the process goes),
+/// and releases their triggers ([`stop_playstation_rumble`]). Their readers
+/// send it with their next report, so this waits briefly when a pad is
+/// open; once per process, however many of those paths it goes through (a
+/// closed window ends with `TerminateProcess`, which comes here again).
+pub fn stop_rumble_before_exit() {
+    static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !STOPPED.swap(true, std::sync::atomic::Ordering::Relaxed) && stop_playstation_rumble() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.

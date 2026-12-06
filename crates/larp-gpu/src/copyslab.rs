@@ -63,6 +63,55 @@ fn take(slabs: &mut [Slab], size: u64) -> Option<(usize, u64)> {
     None
 }
 
+/// A range given back, held until what may still name it is done: the submission that follows
+/// its release has finished (a list being recorded, or held in a queue, or a table not yet sent
+/// may still hold its address) and four frames have begun.
+struct Held {
+    slab: usize,
+    at: u64,
+    size: u64,
+    submission: u64,
+    frame: u64,
+}
+
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// How many ranges `HELD` holds, so that a look with none held takes no lock.
+static HELD_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Frames a range waits besides the submission.
+const HELD_FRAMES: u64 = 4;
+
+fn hold(slab: usize, at: u64, size: u64) {
+    let held = Held {
+        slab,
+        at,
+        size,
+        submission: crate::host::started() + 1,
+        frame: crate::frame::current() + HELD_FRAMES,
+    };
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+    HELD_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Gives back the held ranges that may go.
+fn give_held() {
+    if HELD_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let (finished, frame) = (crate::host::finished(), crate::frame::current());
+    let ready: Vec<Held> = {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (ready, keep) = std::mem::take(&mut *held)
+            .into_iter()
+            .partition(|h| finished >= h.submission && frame >= h.frame);
+        *held = keep;
+        ready
+    };
+    HELD_COUNT.fetch_sub(ready.len() as u64, Ordering::Relaxed);
+    for held in ready {
+        give(held.slab, held.at, held.size);
+    }
+}
+
 fn give(slab: usize, at: u64, size: u64) {
     let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(slab) = slabs.get_mut(slab) else { return };
@@ -86,6 +135,7 @@ fn give(slab: usize, at: u64, size: u64) {
 /// caller makes a committed one).
 pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
     let size = size.max(1).next_multiple_of(ALIGN);
+    give_held();
     let (slab, at, heap) = loop {
         let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((slab, at)) = take(&mut slabs, size) {
@@ -199,7 +249,7 @@ impl Range {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let range = unsafe { Box::from_raw(this.cast::<Range>()) };
-            give(range.slab, range.at, range.size);
+            hold(range.slab, range.at, range.size);
         }
         left
     }

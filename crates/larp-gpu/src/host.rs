@@ -12726,6 +12726,12 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static ON_WINDOW_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_window_close(close: fn()) {
+    let _ = ON_WINDOW_CLOSE.set(close);
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -13466,6 +13472,15 @@ extern "system" fn window_proc(
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // CloseMainWindow sends WM_CLOSE directly. Both the fallback window
+    // and the title window must suspend the game before losing the HWND.
+    if message == WM_CLOSE
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && let Some(close) = ON_WINDOW_CLOSE.get()
+    {
+        close();
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));

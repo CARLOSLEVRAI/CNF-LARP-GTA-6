@@ -346,8 +346,15 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "radio_wheel",
         aliases: &[],
-        label: "Radio wheel (in vehicle)",
-        about: "Hold to open the radio wheel while driving (presses LB; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        label: "Radio / vehicle menu (in vehicle)",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "headlights",
+        aliases: &[],
+        label: "Headlights (in vehicle)",
+        about: "While driving (keyboard_driving): toggles headlights (presses B; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
 ];
@@ -381,8 +388,10 @@ struct Bindings {
     walk_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
-    /// Held while driving: opens the radio wheel (presses LB). None by default.
+    /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
+    /// Held while driving: headlights (presses B). None by default.
+    headlights_vks: Vec<u8>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -708,6 +717,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
+        headlights_vks: optional_keys(&["headlights"]),
     }
 }
 
@@ -1185,24 +1195,33 @@ impl Profile {
     }
 }
 
-/// The GTA V PC layout. Keys GTA V has no counterpart for keep the GTA 6
-/// default; the in-vehicle horn (G) and radio wheel (Q) are seat-aware binds.
+/// The GTA V *PC* layout, mapped onto this game's Default pad scheme.
+///
+/// `controls.ini` names still follow the pad buttons (`sprint` is Xbox A, …).
+/// In GTA 6 Default, those buttons do other jobs than in GTA V (A jumps, L3
+/// sprints, B crouches, X is melee, Y interacts). This table therefore binds
+/// the familiar PC keys to the ini names that emit the *right pad button*.
 const GTA5_PRESET: &[(&str, &str)] = &[
     ("move_up", "W"),
     ("move_down", "S"),
     ("move_left", "A"),
     ("move_right", "D"),
     ("walk", "G"),
-    ("sprint", "SHIFT"),
-    ("jump", "SPACE"),
-    ("crouch", "CTRL"),
-    ("reload", "R"),
-    ("enter_vehicle", "F"),
-    ("interact", "E"),
+    // Space -> A (jump / climb; handbrake in a vehicle). Not `jump` (that is X).
+    ("sprint", "SPACE"),
+    ("jump", "none"),
+    // Shift -> L3 (run). Not `sprint` (that is A).
+    ("crouch", "SHIFT"),
+    // Ctrl -> B (crouch / rest; headlights in a vehicle, superseded by headlights=H).
+    ("reload", "CTRL"),
+    // F / E -> Y (interact on foot, enter / exit vehicle).
+    ("enter_vehicle", "F, E"),
+    ("interact", "none"),
     ("weapon_wheel", "TAB"),
     ("cover", "Q"),
     ("look_behind", "C"),
     ("focus", "CAPSLOCK"),
+    // Mouse3 / B -> X (melee). This game has no dedicated reload button.
     ("melee", "MOUSE3, B"),
     ("confirm", "ENTER"),
     ("cancel", "BACKSPACE"),
@@ -1213,13 +1232,15 @@ const GTA5_PRESET: &[(&str, &str)] = &[
     ("dpad_up", "UP, T"),
     ("dpad_down", "DOWN"),
     ("dpad_left", "LEFT"),
-    ("dpad_right", "RIGHT, H"),
+    ("dpad_right", "RIGHT"),
     ("aim_key", "Z"),
     ("shoot_key", "X"),
     ("handbrake", "SPACE"),
     ("right_stick_mouse", "ALT"),
     ("horn", "G"),
+    // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
     ("radio_wheel", "Q"),
+    ("headlights", "H"),
 ];
 
 /// Every `controls.ini` key (and alias) that binds a key or mouse button.
@@ -1934,7 +1955,10 @@ fn eval_buttons(
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
-                && !(in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)))
+                && !(in_vehicle
+                    && (cfg.horn_vks.contains(&vk)
+                        || cfg.radio_vks.contains(&vk)
+                        || cfg.headlights_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -1942,9 +1966,12 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
-        // Held through the wheel's opening, so the wheel does not close again.
+        // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
         if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
-            buttons |= LEFT_SHOULDER;
+            buttons |= LEFT;
+        }
+        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
+            buttons |= B;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -1963,7 +1990,10 @@ fn eval_buttons(
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
-            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)))
+            || (in_vehicle
+                && (cfg.horn_vks.contains(&vk)
+                    || cfg.radio_vks.contains(&vk)
+                    || cfg.headlights_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -2245,7 +2275,8 @@ mod tests {
         let parsed = parse_ini_text(&text);
         assert_eq!(parsed, entries, "text and entries agree");
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
-        assert_eq!(parsed.get("sprint").map(String::as_str), Some("SHIFT"));
+        assert_eq!(parsed.get("sprint").map(String::as_str), Some("SPACE"));
+        assert_eq!(parsed.get("crouch").map(String::as_str), Some("SHIFT"));
         assert!(!parsed.contains_key("a") && !parsed.contains_key("lb"));
         assert_eq!(parsed.get("profile").map(String::as_str), Some("gta5"));
         assert!(text.contains("# my file"));
@@ -2290,11 +2321,47 @@ mod tests {
         // On foot: Q is cover (RB), G does nothing.
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false, false), 0);
-        // Driving: G is the horn (LS), Q opens the radio wheel (LB, not RB).
+        // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT_SHOULDER);
-        // And Q keeps being LB while the wheel it opened is up.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, true), LEFT);
+        b.headlights_vks = vec![b'H'];
+        // On foot H does nothing; driving, H is headlights (B).
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
+    }
+
+    #[test]
+    fn gta5_preset_keys_emit_the_games_default_pad_actions() {
+        let b = build_bindings(&preset_map(Profile::Gta5));
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false, false);
+        // Shift runs (L3), it does not jump (A).
+        assert_eq!(press(0x10), LEFT_STICK);
+        // Space jumps (A), it does not melee (X).
+        assert_eq!(press(0x20), A);
+        // Ctrl crouches (B).
+        assert_eq!(press(0x11), B);
+        // F / E interact or enter (Y), not D-pad Right.
+        assert_eq!(press(b'F'), Y);
+        assert_eq!(press(b'E'), Y);
+        // R is unbound (no reload button); Q is cover (RB); C looks behind (R3).
+        assert_eq!(press(b'R'), 0);
+        assert_eq!(press(b'Q'), RIGHT_SHOULDER);
+        assert_eq!(press(b'C'), RIGHT_STICK);
+        // Tab is the loadout / holster (LB); CapsLock is focus (LS+RS).
+        assert_eq!(press(0x09), LEFT_SHOULDER);
+        assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
+        // Keyboard B and Mouse3 are melee (X).
+        assert_eq!(press(b'B'), X);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false, false), X);
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights.
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
+        // On foot G walks (no pad button) and H is only headlights in a vehicle.
+        assert_eq!(press(b'G'), 0);
+        assert_eq!(press(b'H'), 0);
     }
 
     #[test]
@@ -2375,6 +2442,7 @@ mod tests {
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
+            headlights_vks: Vec::new(),
         }
     }
 

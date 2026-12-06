@@ -397,6 +397,48 @@ pub(crate) struct Framed {
     why: u8,
 }
 
+/// Objects ready for release. Keep the common single-object case inline,
+/// avoiding a temporary heap allocation for every immediately retired view.
+enum Ready {
+    None,
+    One(Ended),
+    Many(Vec<Ended>),
+}
+
+impl Ready {
+    fn push(&mut self, ended: Ended) {
+        let current = std::mem::replace(self, Self::None);
+        *self = match current {
+            Self::None => Self::One(ended),
+            Self::One(first) => Self::Many(vec![first, ended]),
+            Self::Many(mut batch) => {
+                batch.push(ended);
+                Self::Many(batch)
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::{Ended, Ready, SetInner};
+
+    #[test]
+    fn one_ready_object_stays_inline() {
+        let mut ready = Ready::None;
+        ready.push(Ended::Set(SetInner::default()));
+        assert!(matches!(ready, Ready::One(_)));
+    }
+
+    #[test]
+    fn multiple_ready_objects_promote_to_a_batch() {
+        let mut ready = Ready::None;
+        ready.push(Ended::Set(SetInner::default()));
+        ready.push(Ended::Set(SetInner::default()));
+        assert!(matches!(ready, Ready::Many(batch) if batch.len() == 2));
+    }
+}
+
 /// The count of lists made live, the live lists, and what ended and waits
 /// for them ([`Live`], [`retire`]; the module notes, "The order of lists").
 /// The serial is given and the stamp read under this lock, which is what
@@ -419,9 +461,9 @@ static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new()
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
-    fn ready(&mut self) -> Vec<Ended> {
+    fn ready(&mut self) -> Ready {
         let oldest = self.live.first().copied().unwrap_or(u64::MAX);
-        let mut ready = Vec::new();
+        let mut ready = Ready::None;
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
                 ready.push(ended);
@@ -510,11 +552,12 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
-    } else {
-        drop(ready);
+fn let_go(ready: Ready) {
+    match ready {
+        Ready::None => {}
+        Ready::One(ended) => drop(ended),
+        Ready::Many(ready) if ready.len() >= REAPED_FROM => crate::host::reap_now(0, ready),
+        Ready::Many(ready) => drop(ready),
     }
 }
 

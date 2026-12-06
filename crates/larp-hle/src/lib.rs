@@ -47,9 +47,11 @@ pub mod mapmouse;
 pub mod memcheck;
 pub mod menucursor;
 pub mod menumappings;
+pub mod menupointer;
 pub mod nativekbm;
 pub mod prompticons;
 pub mod settings;
+pub mod uicursorprobe;
 pub mod vehicle;
 
 pub use host::HostPolicy;

@@ -2023,4 +2023,18 @@ mod tests {
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn comma_lists_bind_every_key_of_a_button_action_and_the_first_of_a_single_key() {
+        // docs/controls.example.ini: `jump = SPACE, Mouse4`; move_*, aim_key,
+        // shoot_key and handbrake take the first key listed.
+        let b = build_bindings(&parse_ini_text(
+            "jump = SPACE, Mouse4\nsprint = SHIFT, G\nmove_up = I, W\nshoot_key = K, L\n",
+        ));
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, false, false, false), A);
+        assert_eq!((b.move_up, b.right_trigger_vk), (b'I', b'K'));
+    }
 }

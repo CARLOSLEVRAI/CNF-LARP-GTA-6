@@ -49,6 +49,8 @@ Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
 
+To give one action several keys, list them with commas: `jump = SPACE, Mouse4`. This works for every button action; `move_up` / `move_down` / `move_left` / `move_right`, `aim_key`, `shoot_key` and `handbrake` take a single key (the first one listed).
+
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell

@@ -279,3 +279,176 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn name_with_suffix_matches_concatenated_state() {
+    let root = b"serialized-root-signature";
+    let vs = b"vs-dxil-payload";
+    let ps = b"ps-dxil-payload";
+    let state = "graphics-state-description";
+    assert_eq!(
+        name("graphics", root, &[vs, ps], state),
+        name_with_suffix("graphics", root, &[vs, ps], state, "")
+    );
+    assert_eq!(
+        name("graphics", root, &[vs, ps], &format!("{state} quad mask")),
+        name_with_suffix("graphics", root, &[vs, ps], state, " quad mask")
+    );
+}
+
+#[test]
+fn sharded_store_persists_many_entries_in_parallel_and_reopens_warm() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let keys: Vec<String> = (0u32..64)
+        .map(|i| name("graphics", b"root", &[&i.to_le_bytes()], "state"))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        let payload = format!("compiled-blob-payload-{i:04}").into_bytes();
+        assert!(!store.on_disk(key));
+        let (res, skipped) = unless_on_disk(true, || {
+            pipeline_in(
+                Some(&store),
+                key,
+                "graphics",
+                |cached| {
+                    assert!(cached.is_none());
+                    Ok(Arc::<[u8]>::from(payload.as_slice()))
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        assert!(!skipped);
+        assert_eq!(&*res.unwrap(), payload.as_slice());
+        assert!(store.on_disk(key));
+    }
+    flush_queue(Duration::from_secs(5));
+    assert_eq!(COUNTS.queue.load(Relaxed), 0);
+    drop(store);
+
+    let reopened = disk(&scratch.0, A);
+    for (i, key) in keys.iter().enumerate() {
+        let expected = format!("compiled-blob-payload-{i:04}").into_bytes();
+        assert!(reopened.on_disk(key), "reopened shard index must see {key}");
+        let (res, skipped) = unless_on_disk(true, || {
+            pipeline_in(
+                Some(&reopened),
+                key,
+                "graphics",
+                |_| -> windows::core::Result<Arc<[u8]>> {
+                    panic!("warm graphics pipeline should be skipped")
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        assert!(skipped);
+        assert_eq!(res.unwrap_err().code(), E_ABORT);
+
+        let loaded = pipeline_in(
+            Some(&reopened),
+            key,
+            "graphics",
+            |cached| {
+                let bytes = cached.expect("disk blob must be passed to driver");
+                assert_eq!(bytes, expected.as_slice());
+                Ok(Arc::<[u8]>::from(bytes))
+            },
+            |pso| Ok(pso.clone()),
+        )
+        .unwrap();
+        assert_eq!(&*loaded, expected.as_slice());
+    }
+}
+
+#[test]
+fn concurrent_compile_cache_hits_and_pending_invariants() {
+    let scratch = Scratch::new();
+    let store = Arc::new(disk(&scratch.0, A));
+    let keys: Arc<Vec<(String, Vec<u8>)>> = Arc::new(
+        (0u32..48)
+            .map(|i| {
+                let key = name("graphics", b"stress-root", &[&i.to_le_bytes()], "stress-state");
+                let payload = format!("stress-blob-payload-{i:04}-{}", "x".repeat(256)).into_bytes();
+                (key, payload)
+            })
+            .collect(),
+    );
+
+    // 8 threads concurrently compiling, hitting cache, and probing `on_disk` on overlapping keys.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|tid| {
+            let store = Arc::clone(&store);
+            let keys = Arc::clone(&keys);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..4 {
+                    for offset in 0..keys.len() {
+                        let idx = (offset + tid * 7 + round * 13) % keys.len();
+                        let (key, expected) = &keys[idx];
+                        let out = pipeline_in(
+                            Some(&store),
+                            key,
+                            "graphics",
+                            |cached| {
+                                if let Some(bytes) = cached {
+                                    assert_eq!(bytes, expected.as_slice());
+                                }
+                                Ok(Arc::<[u8]>::from(expected.as_slice()))
+                            },
+                            |pso| Ok(pso.clone()),
+                        )
+                        .unwrap();
+                        assert_eq!(&*out, expected.as_slice());
+                        // Immediately after `pipeline_in`, the key must never observe an absent gap
+                        // across the pending -> shard-index -> on-disk handoff.
+                        assert!(store.on_disk(key), "key {key} vanished after publish");
+                        match read(&store, key) {
+                            Found::Blob(b) => assert_eq!(&*b, expected.as_slice()),
+                            Found::Absent => panic!("read observed Absent for published key {key}"),
+                            Found::Damaged => panic!("read observed Damaged for published key {key}"),
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Drain writer pool and confirm `Pending::len` matches `map.len() == 0`.
+    flush_queue(Duration::from_secs(10));
+    assert_eq!(store.pending.len_snapshot(), (0, 0));
+
+    // Overwrite an existing on-disk entry (`replace = true`) and verify atomic replacement.
+    let (replace_key, _) = &keys[0];
+    let replacement = b"replaced-blob-payload-after-stress";
+    keep(&store, replace_key, Arc::<[u8]>::from(replacement.as_slice()), true);
+    flush_queue(Duration::from_secs(5));
+    assert_eq!(store.pending.len_snapshot(), (0, 0));
+
+    // Confirm no `.tmp` files remain and every entry survives a cold reopen.
+    let entries_dir = store.entries.as_ref().unwrap();
+    for shard in fs::read_dir(entries_dir).unwrap().flatten() {
+        for file in fs::read_dir(shard.path()).unwrap().flatten() {
+            let fname = file.file_name();
+            assert!(
+                !fname.to_string_lossy().ends_with(".tmp"),
+                "stray temp file left behind: {fname:?}"
+            );
+        }
+    }
+
+    let reopened = disk(&scratch.0, A);
+    for (idx, (key, orig)) in keys.iter().enumerate() {
+        let expected = if idx == 0 { replacement.as_slice() } else { orig.as_slice() };
+        assert!(reopened.on_disk(key));
+        match read(&reopened, key) {
+            Found::Blob(b) => assert_eq!(&*b, expected),
+            Found::Absent => panic!("missing key after reopen: {key}"),
+            Found::Damaged => panic!("damaged key after reopen: {key}"),
+        }
+    }
+}

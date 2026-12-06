@@ -1012,19 +1012,48 @@ const SLOT_BLOCK_MOST: u32 = 64;
 const SLOT_BLOCK_HEAP_LEAST: u32 = 64 * SLOT_BLOCK;
 /// Heaps a thread keeps a block in at once.
 const SLOT_BLOCK_HEAPS: usize = 4;
-/// What the blocks may reserve, in slots: the blocks threads hold now
-/// ([`BLOCKS_HELD`], a whole block each, taken or not) and the rest of blocks
-/// that nobody will give back ([`BLOCK_LEFT`]). Past it no new block is made
-/// (tables come from the allocator as before), so blocks cannot run a heap
-/// out whatever the number of threads.
+/// What the blocks may take in all, in slots, for the life of the process:
+/// the blocks threads hold now (a whole block each, taken or not) and what
+/// was left of blocks that nobody will give back ([`BlockBudget`]). Past it
+/// no new block is made (tables come from the allocator as before), so blocks
+/// cannot run a heap out whatever the number of threads. The slots left
+/// behind are never counted out again, which is meant: a thread that ended or
+/// a heap pushed out of a thread's list may not be reachable to give them
+/// back, and a heap they were taken from may be alive.
 const BLOCK_SLOTS_MOST: u64 = 16_384;
-/// Slots of the blocks threads hold now. Changed when a block is made or
-/// given up, not when a table is taken from one.
-static BLOCKS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Slots left taken that nobody will give back: the rest of the block of a
-/// thread that ended, or of a heap pushed out of a thread's list by more than
-/// [`SLOT_BLOCK_HEAPS`] others (that heap may be alive).
-static BLOCK_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The slots the blocks account for: a single counter, so that the limit is
+/// checked and the slots reserved in one step (a compare-exchange), and a
+/// block's slots leave it in one step too.
+struct BlockBudget(std::sync::atomic::AtomicU64);
+
+impl BlockBudget {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// Takes `n` slots if the total stays within `most`: whether it does is
+    /// decided and the slots are counted at once, so threads asking together
+    /// cannot all pass.
+    fn reserve(&self, n: u64, most: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0
+            .fetch_update(Relaxed, Relaxed, |total| (total + n <= most).then_some(total + n))
+            .is_ok()
+    }
+
+    /// Counts `n` slots out (never below 0).
+    fn give_back(&self, n: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |total| Some(total.saturating_sub(n)));
+    }
+
+    fn total(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+static BLOCK_SLOTS: BlockBudget = BlockBudget::new();
 
 /// One thread's blocks, by heap id: the next slot of the block to give and
 /// its end (indexes in the heap).
@@ -1076,9 +1105,9 @@ impl Blocks {
 impl Drop for Blocks {
     /// The thread ends: what its blocks have left stays taken.
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        BLOCKS_HELD.fetch_sub(self.0.len() as u64 * u64::from(SLOT_BLOCK), Relaxed);
-        BLOCK_LEFT.fetch_add(self.left(), Relaxed);
+        // What was given out of the blocks is the title's now; what is left
+        // stays counted.
+        BLOCK_SLOTS.give_back(self.0.len() as u64 * u64::from(SLOT_BLOCK) - self.left());
     }
 }
 
@@ -1114,7 +1143,6 @@ impl HostHeap {
     /// when it has fewer; `None` when no block can be had (the caller asks
     /// the allocator for `n`).
     fn from_block(&self, n: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::Relaxed;
         // (A thread's list is gone while it ends: no block, the allocator.)
         BLOCKS
             .try_with(|blocks| {
@@ -1122,22 +1150,32 @@ impl HostHeap {
                     return Some(first);
                 }
                 // The block has fewer: what it has left goes back, whatever
-                // comes next.
+                // comes next, and the block is no longer the budget's.
                 let old = blocks.borrow_mut().remove(self.id);
                 if let Some((first, count)) = old {
-                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    BLOCK_SLOTS.give_back(u64::from(SLOT_BLOCK));
                     if count != 0 {
                         self.release(first, count);
                     }
                 }
-                if BLOCKS_HELD.load(Relaxed) + BLOCK_LEFT.load(Relaxed) >= BLOCK_SLOTS_MOST {
+                if !BLOCK_SLOTS.reserve(u64::from(SLOT_BLOCK), BLOCK_SLOTS_MOST) {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            slots = BLOCK_SLOTS.total(),
+                            "dynamic descriptor slots: the limit of blocks is reached, tables come from the allocator from now on"
+                        )
+                    });
                     return None;
                 }
-                let first = self.dynamic_locked(SLOT_BLOCK, true)?;
-                BLOCKS_HELD.fetch_add(u64::from(SLOT_BLOCK), Relaxed);
+                let Some(first) = self.dynamic_locked(SLOT_BLOCK, true) else {
+                    BLOCK_SLOTS.give_back(u64::from(SLOT_BLOCK));
+                    return None;
+                };
                 if let Some(left) = blocks.borrow_mut().add(self.id, first, n) {
-                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
-                    BLOCK_LEFT.fetch_add(u64::from(left), Relaxed);
+                    // A block pushed out of the list: what was given out of it
+                    // is the title's, what is left stays counted.
+                    BLOCK_SLOTS.give_back(u64::from(SLOT_BLOCK - left));
                 }
                 Some(first)
             })
@@ -4109,5 +4147,37 @@ mod tests {
         // The drop of `blocks` would move these to the counters shared with
         // the other tests; they are not asserted here.
         std::mem::forget(blocks);
+    }
+
+    #[test]
+    fn the_budget_of_blocks_holds_when_many_threads_ask_at_once() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let budget = BlockBudget::new();
+        let most = 16 * u64::from(SLOT_BLOCK);
+        let won = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..64 {
+                        if budget.reserve(u64::from(SLOT_BLOCK), most) {
+                            won.fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // Eight threads asked 64 times each: exactly 16 blocks pass, never one more.
+        assert_eq!(won.load(Relaxed), 16);
+        assert_eq!(budget.total(), most);
+        // A block pushed out with 10 slots left counts those 10 for good.
+        budget.give_back(u64::from(SLOT_BLOCK - 10));
+        assert_eq!(budget.total(), most - u64::from(SLOT_BLOCK - 10));
+        assert!(!budget.reserve(u64::from(SLOT_BLOCK), most), "no room yet");
+        // A block given up whole makes room for one.
+        budget.give_back(u64::from(SLOT_BLOCK));
+        assert!(budget.reserve(u64::from(SLOT_BLOCK), most));
+        // Counting out more than there is stops at 0.
+        budget.give_back(u64::MAX);
+        assert_eq!(budget.total(), 0);
     }
 }

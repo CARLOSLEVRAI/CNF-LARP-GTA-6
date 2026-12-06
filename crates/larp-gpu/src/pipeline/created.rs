@@ -490,6 +490,12 @@ impl<'a> ListedShaders<'a> {
         Self(entries)
     }
 
+    /// Every shader container the recorded list names, in no particular order, for a pass that
+    /// translates them ahead of the pipelines that would otherwise translate them one at a time.
+    pub(crate) fn containers(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+        self.0.values().map(|(_, container, _)| *container)
+    }
+
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
@@ -721,6 +727,21 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn containers_names_every_shader_the_list_holds_once() {
+        let mut file = SHADERS_TAG.to_vec();
+        for data in [&b"first listed shader"[..], &b"second listed shader"[..], &b"first listed shader"[..]] {
+            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            file.extend_from_slice(data);
+        }
+        let stored = ListedShaders::new(&file);
+        let mut seen: Vec<&[u8]> = stored.containers().collect();
+        seen.sort();
+        let mut want = vec![&b"first listed shader"[..], &b"second listed shader"[..]];
+        want.sort();
+        assert_eq!(seen, want);
     }
 
     #[test]

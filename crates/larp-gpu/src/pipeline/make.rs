@@ -1059,6 +1059,7 @@ fn listed() {
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
+        crate::shader_cache::preload_containers(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {

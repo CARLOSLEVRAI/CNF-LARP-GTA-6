@@ -98,6 +98,47 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// Translates every container the recorded list names through
+/// [`host_shader`], so that when the list is queued each pipeline's creation
+/// finds its translation in the cache instead of translating it there. The
+/// pipeline work and the shader work are then two stages at the hold rather
+/// than one interleaved one: at a start whose pipeline blobs are gone, the
+/// menu's compile is the pipeline creations alone.
+///
+/// A container the translator cannot handle is counted and left to its
+/// pipeline as before. Returns (containers, translated, failed).
+///
+/// `LARP_SHADER_PRELOAD=0` keeps the older order, where each pipeline
+/// translates its shaders as the list queues it.
+pub(crate) fn preload_containers(bytes: &[u8]) -> (u64, u64, u64) {
+    if std::env::var_os("LARP_SHADER_PRELOAD").is_some_and(|v| v == "0") {
+        return (0, 0, 0);
+    }
+    let began = std::time::Instant::now();
+    let stored = crate::pipeline::created::ListedShaders::new(bytes);
+    let (mut containers, mut translated, mut failed) = (0u64, 0u64, 0u64);
+    for container in stored.containers() {
+        containers += 1;
+        match host_shader(container) {
+            Ok(_) => translated += 1,
+            Err(e) => {
+                failed += 1;
+                if failed <= 5 {
+                    tracing::warn!(error = %e, "shader preload: a container did not translate");
+                }
+            }
+        }
+    }
+    tracing::info!(
+        containers,
+        translated,
+        failed,
+        ms = began.elapsed().as_millis() as u64,
+        "shaders: every container the list names, translated before any pipeline is queued"
+    );
+    (containers, translated, failed)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.

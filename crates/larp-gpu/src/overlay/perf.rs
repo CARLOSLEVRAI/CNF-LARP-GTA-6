@@ -56,6 +56,14 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Additional swap chain presents made by a frame generator (such as
+/// Streamline DLSS-G) on top of the title's own present.
+pub(crate) fn presented_more(count: u64) {
+    if count > 0 {
+        PRESENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent (NaN too while it is not
 /// known), and the megabytes of title memory a frame copied.
@@ -302,7 +310,7 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
+            let each = crate::dlssfg::generated_each().max(crate::slfg::generated_each());
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
@@ -425,5 +433,19 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presented_more_tracks_generated_swapchain_presents() {
+        let before = PRESENTS.load(Ordering::Relaxed);
+        presented_more(0);
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), before);
+        presented_more(2);
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), before + 2);
     }
 }

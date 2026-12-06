@@ -911,6 +911,19 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+/// Generated frames Streamline actually presented per title frame on the
+/// last present (`0` when Streamline DLSS-G is not live or inactive).
+pub(crate) fn generated_each() -> u32 {
+    if !live() {
+        return 0;
+    }
+    FG_PER.load(Relaxed).saturating_sub(1)
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
@@ -919,6 +932,7 @@ pub(crate) fn after_present() {
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        FG_PER.store(1, Relaxed);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -928,8 +942,10 @@ pub(crate) fn after_present() {
     if code != 0 {
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let presented = state.num_frames_actually_presented.max(1);
+    FG_PER.store(presented, Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra_generated(presented)));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1028,5 +1044,15 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(generated_each(), 0);
     }
 }

@@ -12976,6 +12976,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::dropped(dropped);
         crate::overlay::perf::times(
             cpu,
             gpu,

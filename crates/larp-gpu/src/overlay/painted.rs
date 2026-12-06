@@ -57,6 +57,13 @@ static BACK_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The milliseconds a frame slept for Reflex, and spent in the swap chain's `Present`.
 static SLEEP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The draws and dispatches a frame dropped in the second just counted, as f32 bits.
+static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The draws and dispatches the host dropped a frame, of the second just counted.
+pub(crate) fn dropped(per_frame: f64) {
+    DROPPED.store((per_frame as f32).to_bits(), Ordering::Relaxed);
+}
 
 /// The host's per-frame times of the second just counted.
 pub(crate) fn times(
@@ -169,8 +176,14 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
 /// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off, and
 /// the bars along the edges unless it is the large one.
 pub(super) fn sized(size: Size) {
+    // Under the record's lock, with the painting thread's showing a panel: what it paints for the
+    // size left is not shown after this.
+    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if size == Size::Off {
-        *RECORDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *held = None;
+    }
+    if matches!(size, Size::Off | Size::Large) {
+        super::hide_corner();
     }
     if size != Size::Large {
         super::hide_edges();
@@ -363,7 +376,7 @@ impl Recorder {
             },
             draws,
             draws_avg: self.draws_sum.0 / self.draws_sum.1.max(1),
-            skipped: 0,
+            skipped: figure(&DROPPED).round() as u64,
             width: w,
             height: h,
             gpu_name: gpu_name.unwrap_or_default(),
@@ -490,11 +503,14 @@ fn paint_loop(from: Receiver<Ask>) {
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
         match size {
             Size::Large => {
-                let (top, bottom) = strips(&s, &extra);
-                if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                    && super::perf::size() == Size::Large
-                {
-                    super::show_on_edges(shows(top), shows(bottom));
+                let Some((top, bottom)) = strips(&s, &extra) else {
+                    continue;
+                };
+                // Under the record's lock, which a change of size takes: a bar made as the panel
+                // is hidden is not shown after.
+                let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_some() && super::perf::size() == Size::Large {
+                    super::show_on_edges(top.map(shows), bottom.map(shows));
                 }
             }
             _ => {
@@ -506,9 +522,8 @@ fn paint_loop(from: Receiver<Ask>) {
                 shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
                 let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
                 LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                    && super::perf::size() == size
-                {
+                let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_some() && super::perf::size() == size {
                     super::show_painted_in_corner(shows(strip));
                 }
             }
@@ -566,8 +581,17 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 }
 
 /// The two bars for `s`, split from the one canvas they are painted on.
-fn strips(s: &Snapshot, e: &medium::Extra) -> (Strip, Strip) {
+///
+/// None when the menu's scale changed while it was painted (the next painting is made at the new
+/// one).
+fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Strip>)> {
     let mut canvas = paint::paint_overlay(s, e, s.width, s.height);
+    // One read of the scale for what follows, as the bars were painted at it.
+    let menu = super::panels::scale();
+    let (top_h, bot_h) = paint::overlay_heights_at(s.width, s.height, menu);
+    if top_h + bot_h != canvas.h {
+        return None;
+    }
     // One graph alone takes the bottom bar's whole width: drawn wider and cut to its half; none,
     // and there is no bottom bar.
     let (fps, frames) = (
@@ -575,8 +599,7 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> (Strip, Strip) {
         super::panels::shows(super::panels::Part::FrameGraph),
     );
     if !(fps && frames) {
-        let (top_h, bot_h) = paint::overlay_heights(s.width, s.height);
-        let (_, k) = paint::panel_scale(s.width, s.height);
+        let (_, k) = paint::panel_scale_at(s.width, s.height, menu);
         let w = canvas.w;
         for row in top_h..canvas.h {
             let at = (row * w * 4) as usize;
@@ -611,7 +634,6 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> (Strip, Strip) {
             canvas.px.truncate((w * top_h * 4) as usize);
         }
     }
-    let (top_h, bot_h) = paint::overlay_heights(s.width, s.height);
     let w = canvas.w;
     // As the author's shade: darkest at each bar's outer edge, never under half of that.
     let strength = 0.9 * super::panels::opacity();
@@ -626,8 +648,10 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> (Strip, Strip) {
     let straight = straight(&canvas.px);
     let split = (w * top_h) as usize;
     let top = Arc::new((w, top_h, straight[..split].to_vec()));
-    let bottom = Arc::new((w, canvas.h - top_h, straight[split..].to_vec()));
-    (top, bottom)
+    let bottom_h = canvas.h - top_h;
+    let bottom = Arc::new((w, bottom_h, straight[split..].to_vec()));
+    // (A bar of no height is a bar not shown: the last one painted must not stay.)
+    Some(((top_h > 0).then_some(top), (bottom_h > 0).then_some(bottom)))
 }
 
 /// A painter for the overlay giving `strip`, if it was painted for that output.

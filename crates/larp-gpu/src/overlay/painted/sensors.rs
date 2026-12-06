@@ -1,5 +1,4 @@
 // Ported from the author's own panel for VIctory (crates/victory-gpu/src/host/hud.rs).
-#![allow(dead_code)]
 //! The card's sensors from NVIDIA's management library (`nvml.dll`,
 //! which the driver installs in the system's folder, the only one it is taken
 //! from) and the processor's speed from the system's performance counters.
@@ -10,8 +9,8 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{s, w};
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData,
-    PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,11 +31,13 @@ pub(super) struct Reading {
 }
 
 /// Slowed for heat: the driver's (0x20) or the card's own (0x40).
+#[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
 pub(super) fn heat(reasons: u64) -> bool {
     reasons & 0x60 != 0
 }
 
 /// What holds the card's clock back, the weightiest first.
+#[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
 pub(super) fn limit(reasons: u64) -> &'static str {
     if heat(reasons) {
         "THERMAL LIMIT"
@@ -50,6 +51,7 @@ pub(super) fn limit(reasons: u64) -> &'static str {
 }
 
 impl Reading {
+    #[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
     pub(super) fn card_line(&self) -> String {
         let of =
             |v: Option<u32>, unit: &str| v.map_or_else(|| "-".to_owned(), |v| format!("{v}{unit}"));
@@ -62,6 +64,7 @@ impl Reading {
         )
     }
 
+    #[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
     pub(super) fn cpu_line(&self) -> String {
         let speed = self
             .cpu_ghz
@@ -89,7 +92,8 @@ struct Nvml {
     temperature: Typed,
     power: Query,
     clock: Typed,
-    reasons: Reasons,
+    /// (NVIDIA renamed the call, and a driver may lack one of the two names.)
+    reasons: Option<Reasons>,
     power_limit: Option<Query>,
     max_clock: Option<Typed>,
 }
@@ -99,6 +103,8 @@ fn nvml() -> Option<&'static Nvml> {
     NVML.get_or_init(|| {
         type Init = unsafe extern "C" fn() -> i32;
         type Handle = unsafe extern "C" fn(u32, *mut usize) -> i32;
+        type Count = unsafe extern "C" fn(*mut u32) -> i32;
+        type Name = unsafe extern "C" fn(usize, *mut u8, u32) -> i32;
         // SAFETY: the library's documented entry points, with their C
         // signatures; a failed lookup or call leaves the numbers out.
         unsafe {
@@ -112,10 +118,14 @@ fn nvml() -> Option<&'static Nvml> {
                 std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage"))?);
             let clock: Typed =
                 std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetClockInfo"))?);
-            let reasons: Reasons = std::mem::transmute(GetProcAddress(
-                lib,
-                s!("nvmlDeviceGetCurrentClocksThrottleReasons"),
-            )?);
+            let reasons: Option<Reasons> =
+                GetProcAddress(lib, s!("nvmlDeviceGetCurrentClocksEventReasons"))
+                    .or_else(|| GetProcAddress(lib, s!("nvmlDeviceGetCurrentClocksThrottleReasons")))
+                    .map(|f| std::mem::transmute(f));
+            let count: Option<Count> = GetProcAddress(lib, s!("nvmlDeviceGetCount_v2"))
+                .map(|f| std::mem::transmute(f));
+            let name: Option<Name> = GetProcAddress(lib, s!("nvmlDeviceGetName"))
+                .map(|f| std::mem::transmute(f));
             let power_limit: Option<Query> =
                 GetProcAddress(lib, s!("nvmlDeviceGetEnforcedPowerLimit"))
                     .map(|f| std::mem::transmute(f));
@@ -124,8 +134,33 @@ fn nvml() -> Option<&'static Nvml> {
             if init() != 0 {
                 return None;
             }
+            // The card the host draws on, by its name (the first, with only one NVIDIA card or no
+            // match).
+            let wanted = crate::host::host()
+                .and_then(|h| h.adapter_name())
+                .map(|(n, _)| n.to_ascii_lowercase());
+            let mut cards = 0u32;
+            let mut at = 0u32;
+            if let (Some(count), Some(name), Some(wanted)) = (count, name, wanted) {
+                if count(&mut cards) == 0 {
+                    for i in 0..cards.min(16) {
+                        let mut d = 0usize;
+                        let mut text = [0u8; 96];
+                        if handle(i, &mut d) == 0
+                            && name(d, text.as_mut_ptr(), text.len() as u32) == 0
+                        {
+                            let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+                            let found = String::from_utf8_lossy(&text[..end]).to_ascii_lowercase();
+                            if !found.is_empty() && wanted.contains(&found) {
+                                at = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let mut device = 0usize;
-            (handle(0, &mut device) == 0).then_some(Nvml {
+            (handle(at, &mut device) == 0).then_some(Nvml {
                 device,
                 temperature,
                 power,
@@ -148,10 +183,21 @@ pub(super) struct Sensors {
     cpu_top: f64,
 }
 
+impl Drop for Sensors {
+    fn drop(&mut self) {
+        if let Some(Some(all)) = self.counters {
+            // SAFETY: the query opened by `open`, not used after.
+            unsafe {
+                PdhCloseQuery(all[0] as _);
+            }
+        }
+    }
+}
+
 impl Sensors {
     fn open() -> Option<[isize; 4]> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // SAFETY: a query of ours, never closed (as long as the run), and
+        // SAFETY: a query of ours, closed with the sensors (or here, when a counter fails), and
         // counters added to it by their English names.
         unsafe {
             let mut query = std::mem::zeroed();
@@ -168,6 +214,7 @@ impl Sensors {
                 let path = wide(&format!("\\Processor Information(_Total)\\{name}"));
                 let mut counter = std::mem::zeroed();
                 if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
+                    PdhCloseQuery(query);
                     return None;
                 }
                 all[i + 1] = counter as isize;
@@ -188,7 +235,7 @@ impl Sensors {
                     ((n.temperature)(n.device, 0, &mut degrees) == 0).then_some(degrees);
                 r.watts = ((n.power)(n.device, &mut milliwatts) == 0).then_some(milliwatts / 1000);
                 r.mhz = ((n.clock)(n.device, 1, &mut mhz) == 0).then_some(mhz);
-                r.reasons = ((n.reasons)(n.device, &mut reasons) == 0).then_some(reasons);
+                r.reasons = n.reasons.and_then(|f| (f(n.device, &mut reasons) == 0).then_some(reasons));
                 let (mut lim, mut top) = (0u32, 0u32);
                 r.watts_max = n
                     .power_limit

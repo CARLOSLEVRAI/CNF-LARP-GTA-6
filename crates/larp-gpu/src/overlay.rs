@@ -190,9 +190,14 @@ pub(crate) fn hide_top() {
 
 /// Shows along the output's top and bottom edges, from the next present on,
 /// the pictures `top` and `bottom` paint.
-pub(crate) fn show_on_edges(top: Painter, bottom: Painter) {
-    put_content(Place::ScreenTop, Content::Painted(top));
-    put_content(Place::ScreenBottom, Content::Painted(bottom));
+/// (A bar given none is taken away.)
+pub(crate) fn show_on_edges(top: Option<Painter>, bottom: Option<Painter>) {
+    for (place, painter) in [(Place::ScreenTop, top), (Place::ScreenBottom, bottom)] {
+        match painter {
+            Some(p) => put_content(place, Content::Painted(p)),
+            None => take_away(place),
+        }
+    }
 }
 
 /// Shows nothing along the output's edges from the next present on.

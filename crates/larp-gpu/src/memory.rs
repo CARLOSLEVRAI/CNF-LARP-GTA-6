@@ -68,6 +68,8 @@ struct Memory {
     /// directory in the card's memory is slow to read from the CPU).
     entries: Vec<u32>,
     faults: (ID3D12Resource, *mut u32, u64),
+    /// Reused host-side buffer for GPU fault pages read each frame.
+    fault_pages: Vec<u32>,
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -269,6 +271,7 @@ impl Memory {
             directory,
             entries: vec![0; dwords as usize],
             faults,
+            fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize),
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
@@ -501,7 +504,7 @@ impl Memory {
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
+        self.fault_pages.clear();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a
             // number missed now is written again next frame.
@@ -509,23 +512,26 @@ impl Memory {
             // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
             if page != 0 {
-                pages.push(page);
+                remember_fault_page(&mut self.fault_pages, page);
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
+        if !self.fault_pages.is_empty() {
             // Each is an access that read 0 or was dropped.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
+                    pages = self.fault_pages.len(),
+                    first = format_args!("{:#x}", u64::from(self.fault_pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
-        for page in pages {
+        // Index rather than drain: retain the scratch allocation for the next
+        // frame while allowing map() to mutate the rest of Memory.
+        for i in 0..self.fault_pages.len() {
+            let page = self.fault_pages[i];
             let _ = self.map(u64::from(page) * PAGE);
         }
     }
@@ -535,6 +541,13 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Appends a fault page to the frame's reusable scratch buffer.
+fn remember_fault_page(pages: &mut Vec<u32>, page: u32) {
+    if page != 0 {
+        pages.push(page);
     }
 }
 
@@ -792,6 +805,27 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_page_scratch_reuses_capacity_after_warmup() {
+        let faults: [u32; 256] = std::array::from_fn(|i| i as u32);
+        let mut pages = Vec::with_capacity(faults.len());
+        let warmed_capacity = pages.capacity();
+
+        for _ in 0..100 {
+            pages.clear();
+            for page in faults {
+                if page != 0 {
+                    remember_fault_page(&mut pages, page);
+                }
+            }
+            assert_eq!(pages.len(), faults.len() - 1);
+            assert_eq!(pages[0], 1);
+            assert_eq!(pages.last(), Some(&255));
+            assert!(pages.capacity() >= faults.len());
+            assert_eq!(pages.capacity(), warmed_capacity);
+        }
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

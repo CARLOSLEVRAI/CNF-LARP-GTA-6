@@ -93,24 +93,32 @@ fn grouped(n: u64) -> String {
 /// the figures that add rows change).
 const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What the box's rows depend on: which figures there are (the parts that show do not count: the
-/// full height is measured with all of them), and how many pools are listed.
-pub(super) fn shape(e: &Extra) -> u64 {
-    let flags = [
-        e.vram.is_some(),
-        e.shared.is_some(),
-        e.scene.is_some(),
-        !e.generator.is_empty(),
-        e.reflex.is_some(),
-        e.hdr_nits.is_some(),
-        e.compiling.is_some(),
-        // The mini graphs add their rows from the second sample on.
-        e.fps_history.len() > 1,
-        e.vram_history.len() > 1,
-        e.cpu_history.len() > 1,
-        e.ram_history.len() > 1,
-    ];
-    flags.iter().enumerate().fold(e.pools.len() as u64, |acc, (i, on)| acc | u64::from(*on) << (16 + i))
+/// The pools' rows the box keeps room for: a list longer than this makes the box grow.
+const POOL_ROOM: usize = 12;
+
+/// `e` with every figure that adds a row present, the mini graphs with their samples and the
+/// pools' list at [`POOL_ROOM`]: the box's full height does not depend on what the figures are
+/// now (they come and go and grow over a run), so the size does not follow them.
+pub(super) fn full_extra(e: &Extra) -> Extra {
+    let mut f = e.clone();
+    f.vram.get_or_insert((0, 0, 1));
+    f.shared.get_or_insert((0, 1));
+    f.scene.get_or_insert((1, 1));
+    f.reflex.get_or_insert(true);
+    f.hdr_nits.get_or_insert(0.0);
+    f.compiling.get_or_insert((0, 0));
+    if f.generator.is_empty() {
+        f.generator = "FG".into();
+    }
+    for h in [&mut f.fps_history, &mut f.vram_history, &mut f.cpu_history, &mut f.ram_history] {
+        if h.len() < 2 {
+            h.resize(2, 0.0);
+        }
+    }
+    while f.pools.len() < POOL_ROOM {
+        f.pools.push((String::new(), 1, [0, 0, 0]));
+    }
+    f
 }
 
 /// The box painted for `s`, on a transparent picture the box's size: at the screen's scale, or
@@ -131,11 +139,11 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     let (_, down) = super::super::squeeze_of(s.width, height);
     let most =
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
-    // (Measured with a picture of its own, so only when something that adds rows changed, and
-    // now and then: the first time, and a change of screen, measure.)
-    let shape = shape(e);
+    // (Measured with a picture of its own, so now and then: the first time, a change of screen
+    // and a longer list of pools than the room kept measure.)
+    let shape = e.pools.len().max(POOL_ROOM) as u64;
     if tallest.3 != shape || tallest.2.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
-        let full = panels::with_all(|| paint_at(s, e, k));
+        let full = panels::with_all(|| paint_at(s, &full_extra(e), k));
         tallest.1 = tallest.1.max(full.h as f32);
         tallest.2 = Some(std::time::Instant::now());
         tallest.3 = shape;
@@ -148,7 +156,7 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
 }
 
 #[allow(clippy::too_many_lines)]
-fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
+pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     let w = (BOX_W * k).round() as u32;
     let mut c = Canvas::new(w, (MOST_H * k).round() as u32);
     c.k = k;

@@ -876,22 +876,26 @@ pub(crate) mod tests {
         assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
     }
 
-    /// The medium panel's height is measured again when its mini graphs get their second sample:
-    /// they add rows then, and the height measured with one sample must not stand (the box would
-    /// not fit the screen until the next periodic measure).
+    /// The medium panel's full height does not depend on the figures it is made from (they come
+    /// and go and grow over a run, and the box's size must not follow them).
     #[test]
-    fn medium_height_is_measured_again_for_the_graphs_second_sample() {
-        let shape = |n: usize| {
-            let mut e = sample_extra();
-            e.fps_history.truncate(n);
-            e.cpu_history.truncate(n);
-            e.ram_history.truncate(n);
-            e.vram_history.truncate(n);
-            medium::shape(&e)
+    fn medium_full_height_does_not_follow_the_figures() {
+        let (w, h) = (1280u32, 721u32);
+        let s = sample(w, h);
+        let k = 1.0;
+        let tall = |e: &medium::Extra| {
+            super::super::panels::with_all(|| medium::paint_at(&s, &medium::full_extra(e), k)).h
         };
-        let (none, one, two) = (shape(0), shape(1), shape(2));
-        assert_eq!(none, one, "a single sample draws no graph row");
-        assert_ne!(one, two, "the second sample adds the graphs' rows");
+        let mut few = sample_extra();
+        few.vram = None;
+        few.shared = None;
+        few.scene = None;
+        few.compiling = None;
+        few.generator.clear();
+        few.pools.truncate(2);
+        few.fps_history.truncate(1);
+        few.cpu_history.clear();
+        assert_eq!(tall(&few), tall(&sample_extra()));
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written

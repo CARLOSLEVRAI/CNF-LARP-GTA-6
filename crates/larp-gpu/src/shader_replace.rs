@@ -147,6 +147,8 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Same program and interface compiled for the 2M-slot descriptor heap.
+    wide: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -183,7 +185,11 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let file = files().get(&(hash.to_owned(), stage))?;
+    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        return file.wide.as_deref();
+    }
+    Some(file)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -215,6 +221,14 @@ fn switched_off() -> bool {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Active replacements that cannot be used with the wide descriptor heap.
+pub(super) fn missing_wide_variants() -> usize {
+    FOLDER
+        .get()
+        .and_then(|folder| folder.as_ref().ok())
+        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -310,6 +324,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    // A wide variant inherits the portable file's interface and structure views.
+    // Only installed replacements qualify, so removing one also removes its variant.
+    for file in files.values_mut() {
+        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        if path.is_file() {
+            match load(&path) {
+                Ok((_, mut wide)) => {
+                    wide.views.clone_from(&file.views);
+                    wide.interface.clone_from(&file.interface);
+                    wide.heap = file.heap;
+                    file.wide = Some(Box::new(wide));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                }
+            }
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -467,6 +500,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        wide: None,
     };
     Ok(((hash, stage), file))
 }
@@ -617,10 +651,39 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
+/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
+/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
+fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+    if stage != "compute" || hash != "191ecaed66eea3b1" {
+        return false;
+    }
+    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
+        Some("1") => return false,
+        Some("0") => return true,
+        _ => {}
+    }
+    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
+        return false;
+    };
+    if (61600..62100).contains(&version) {
+        tracing::warn!(
+            hash,
+            driver = format_args!("{}.{:02}", version / 100, version % 100),
+            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+        );
+        return true;
+    }
+    false
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if skip_nvidia_shadow_oom(hash, stage) {
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,

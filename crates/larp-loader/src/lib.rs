@@ -28,6 +28,7 @@ mod hooks;
 pub mod prepare;
 mod after;
 pub mod callhook;
+pub mod ps5_rumble;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -37,6 +38,7 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
+pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{

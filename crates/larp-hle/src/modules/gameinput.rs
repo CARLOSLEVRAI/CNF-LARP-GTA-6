@@ -26,7 +26,11 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod taps;
+// The PS5 build's haptics on a DualSense's actuators (LARP_DS_HAPTICS), ported from Darner.
+mod haptics;
 mod playstation;
+// The PS5 build's trigger effects and their DualSense encodings, ported from Darner.
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -54,9 +58,12 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook (with the PS5 R2 vehicle notch and rumble
+/// curve) unless `LARP_DS_TRIGGERS=0`, and the DualSense haptics unless `LARP_DS_HAPTICS=0`;
+/// both default to on when a PlayStation controller is connected.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    haptics::install();
 }
 
 /// The documented errors.
@@ -881,9 +888,19 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from XInput and the native PlayStation HID reader
+/// when a DualSense / DualShock 4 is connected at start, else from SDL when
+/// it starts, else from XInput; the keyboard either way.
+///
+/// SDL's path sends a PlayStation pad plain rumble only: the title's PS5
+/// trigger effects, light bar, R2 vehicle notch and haptics reach the pad only
+/// through the HID reader. `LARP_DUALSENSE=0` turns the HID reader off, and
+/// with it this choice, so SDL reads the pad as before.
 fn host() -> Box<dyn Source> {
+    if playstation::present() {
+        tracing::info!("host pads: a PlayStation pad is connected: from XInput and HID, not SDL");
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {

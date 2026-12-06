@@ -173,14 +173,6 @@ if [[ -n "${LARP_RESOLUTION:-}" ]]; then
 fi
 
 GPU_VENDOR="$(larp_detect_gpu)"
-CPUS="$(nproc 2>/dev/null || echo 8)"
-PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
-[[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4
-[[ "$PRELOAD_DEFAULT" -gt 18 ]] && PRELOAD_DEFAULT=18
-
-DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
-[[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
-[[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
@@ -206,9 +198,10 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
 fi
 
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-# Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
-# RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
-export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
+# LARP_PRELOAD_THREADS and LARP_DSTORAGE_WORKERS get no default here: one
+# would overrule larp's own worker caps, the RAM-aware one for 16 GB systems
+# and the UMA one for handhelds (#456, #755). The UMA one is in force where
+# D3D12 reports UMA or LARP_UMA=1 is set (see config.example.env).
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
@@ -294,8 +287,8 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
-LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
-LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
+LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
@@ -308,12 +301,17 @@ mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CAC
 
 BATCH_ARGS=()
 for arg in "${RUN_ARGS[@]}"; do
-  # Quote any argument that contains spaces for cmd.exe.
-  if [[ "$arg" == *[[:space:]]* ]]; then
-    BATCH_ARGS+=("\"$arg\"")
-  else
-    BATCH_ARGS+=("$arg")
+  # Every argument is quoted for cmd.exe: a path needs no space to hold one of
+  # its metacharacters (`&` in /mnt/R&D splits the line in two). In a batch
+  # file `%` is doubled, and backslashes before the closing quote are doubled
+  # so that it still closes the argument. A quote or a line break inside an
+  # argument has no form that both cmd.exe and larp.exe read back as written.
+  if [[ "$arg" == *'"'* || "$arg" == *$'\n'* ]]; then
+    printf 'error: an argument holds a double quote or a line break, which the launch batch file cannot pass on: %q\n' "$arg" >&2
+    exit 2
   fi
+  arg="${arg//%/%%}"
+  BATCH_ARGS+=("\"$arg${arg##*[!\\]}\"")
 done
 
 BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
@@ -321,9 +319,9 @@ BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 
 cat > "$BATCH_FILE" <<EOF
 @echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
+"${LARP_EXE_WIN//%/%%}" ${BATCH_ARGS[*]} > "${LOG_WIN//%/%%}" 2>&1
 set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
+echo [larp exited with code %LARP_RC%] >> "${LOG_WIN//%/%%}"
 exit /b %LARP_RC%
 EOF
 

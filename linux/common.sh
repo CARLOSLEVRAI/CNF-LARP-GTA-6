@@ -166,7 +166,13 @@ larp_find_proton() {
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
+    done < <({
+      # (one glob a call: compgen takes a second argument as a word to complete;
+      # `|| true` because a glob without a match must not end the list under
+      # `set -e` before the next one is tried)
+      compgen -G "$root/compatibilitytools.d/GE-Proton*" || true
+      compgen -G "$root/compatibilitytools.d/proton-cachyos*" || true
+    } 2>/dev/null | sort -r)
   done
 
   while IFS= read -r cand; do
@@ -174,7 +180,10 @@ larp_find_proton() {
       printf '%s\n' "$cand"
       return 0
     fi
-  done < <(compgen -G "/usr/share/steam/compatibilitytools.d/proton-*" "/usr/share/steam/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
+  done < <({
+    compgen -G "/usr/share/steam/compatibilitytools.d/proton-*" || true
+    compgen -G "/usr/share/steam/compatibilitytools.d/GE-Proton*" || true
+  } 2>/dev/null | sort -r)
 
   return 1
 }

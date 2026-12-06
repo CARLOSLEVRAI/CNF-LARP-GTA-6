@@ -130,6 +130,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Linux / Proton (`vkd3d-proton`):**
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are LF; if an old zip gives `env: 'bash\r'`, re-download the current zip.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
+  - `Unable to read VR Path Registry ... openvrpaths.vrpath` by itself is not evidence that Larp requires a VR headset or that this warning caused the exit. On a non-VR setup, do not install SteamVR just to silence it; inspect earlier `play.log` lines for the first assertion or fatal error. If a `vkd3d-proton` DXIL/SPIR-V assertion appears before it, investigate that earlier failure instead.
 - **`controls.ini` Seems Ignored / Wrong Keys:**
   - The log (`logs\play.log`) now tells you exactly: search `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` listing every path searched. Put `controls.ini` next to `options.ini` (the `Larp\` folder root), or set `LARP_CONTROLS_INI` to its full path. In-game, **F10 → Controls** (v1.1.3+) edits and saves it live.
 - **Pipelines Compile Again on Every Launch (Same Version):**

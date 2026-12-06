@@ -579,7 +579,16 @@ fn paint_loop(from: Receiver<Ask>) {
             continue;
         }
         // The card's memory asked once for the figures and the extras.
-        let groups = if size == Size::Small { None } else { crate::host::host().and_then(|h| h.video_memory_groups()) };
+        // (None for the small panel, and for the medium one with the parts that show it hidden.)
+        let wants_memory = size == Size::Medium
+            && [
+                super::panels::Part::System,
+                super::panels::Part::Pools,
+                super::panels::Part::MiniGraphs,
+            ]
+            .into_iter()
+            .any(super::panels::shows);
+        let groups = if wants_memory { crate::host::host().and_then(|h| h.video_memory_groups()) } else { None };
         let mut s = if size == Size::Small {
             frozen.small_snapshot(&rates)
         } else {

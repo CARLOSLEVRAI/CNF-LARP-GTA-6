@@ -1,4 +1,4 @@
-# Controls, Mouse & Keyboard, DualSense & Trainer Guide
+# Controls, Mouse & Keyboard, DualSense, Switch Pro Pads & Trainer Guide
 
 ---
 
@@ -117,7 +117,23 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Nintendo Switch Pro Controller / GameSir Nova without SDL3 (native HID)
+
+This reader is the alternative to section 3: it needs no `SDL3.dll`. When `SDL3.dll` is present, SDL reads the pad instead and this reader is not used, so a pad is never read twice.
+
+`larp.exe` reads Switch Pro-style pads natively over HID, on **USB and Bluetooth**, with no remapper. This covers the Switch Pro Controller and pads that present as one in their Switch mode, such as the **GameSir Nova** (`057e:2009`).
+
+1. Put the pad in **Switch mode** (on the GameSir Nova, hold the Switch-mode button combination from its manual while connecting), then connect it by USB or Bluetooth.
+2. **Close Steam and BetterJoy** first. They take the pad over, as with the PlayStation readers.
+3. Launch `series-s.cmd` / `series-x.cmd`. The pad is found within about 2 seconds.
+
+Buttons are mapped **by position**, as on the console pad: the Switch `B` (bottom) is the console `A`, `A` (right) is `B`, `Y` (left) is `X`, `X` (top) is `Y`. `-` is View and `+` is Menu. `ZL` / `ZR` are digital on these pads and act as full triggers. Home, Capture and the SL/SR rail buttons are not mapped. Prompts stay the stock Xbox ones (the title has no Nintendo glyphs).
+
+Not supported yet: rumble, motion, and the pad's stored stick calibration (a usual centre and range are assumed). Pads that speak the same protocol under other ids can be added with `LARP_SWITCH_IDS=vid:pid[,vid:pid]` (hex); `LARP_SWITCH=0` turns this reader off. With `SDL3.dll` beside `larp.exe`, SDL reads these pads itself instead.
+
+---
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

@@ -30,6 +30,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod switch;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -47,6 +48,18 @@ pub fn stop_playstation_rumble() -> bool {
     {
         false
     }
+}
+
+/// Whether a Nintendo Switch Pro-style pad (a Pro Controller, or a pad such as
+/// the GameSir Nova in its Switch mode) is connected over HID.
+#[cfg(windows)]
+pub fn switch_pad_present() -> bool {
+    switch::present()
+}
+
+#[cfg(not(windows))]
+pub fn switch_pad_present() -> bool {
+    false
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
@@ -1608,6 +1621,9 @@ mod host {
                 } else {
                     super::playstation::pads()
                 };
+                // Switch Pro-style pads follow the PlayStation ones; their
+                // ids are from [`switch::ID_BASE`], clear of theirs.
+                self.ps_cache.extend(super::switch::pads());
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1647,6 +1663,10 @@ mod host {
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+                if ps_id >= super::switch::ID_BASE && ps_id != u64::MAX {
+                    // Switch pads have no rumble here (see `switch`).
+                    return;
+                }
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
                     return;

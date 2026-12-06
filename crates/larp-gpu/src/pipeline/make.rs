@@ -1124,7 +1124,8 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         const LISTED_BATCH: usize = 1024;
         let began = Instant::now();
-        let (list, whole, bytes, with_variant) = super::created::load_startup_catalog_with_whole();
+        let super::created::StartupCatalog { list, whole, shader_bytes: bytes, quads: with_variant, complete } =
+            super::created::load_startup_catalog();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let has_workers = workers();
         let mut disk_keys = std::collections::HashSet::with_capacity(list.len());
@@ -1165,7 +1166,10 @@ fn listed() {
             flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
         }
 
-        if super::blobs::dir().is_some() {
+        // Only a catalog read whole (or absent) stands for the files: with one
+        // that could not be read, the first save reads them (`Disk::read`)
+        // rather than writing over them from length 0.
+        if complete && super::blobs::dir().is_some() {
             let shader_hashes = stored.shader_hashes();
             let shaders_whole = stored.whole();
             drop(stored);

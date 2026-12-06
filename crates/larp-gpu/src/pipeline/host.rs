@@ -1482,6 +1482,151 @@ mod tests {
         assert_eq!(h.finalize(), expected);
     }
 
+    /// The root signature cache's key (`encode_root_signature_key`) tells
+    /// apart two layouts that differ in any one field: the compute flag (the
+    /// signature's flags follow it), each root parameter's type, visibility
+    /// and contents (constants, descriptor, every range of a table) and every
+    /// field of a static sampler. It reads the ranges through their pointer,
+    /// never the pointer itself: the same ranges elsewhere give the same key.
+    #[test]
+    fn root_signature_key_differs_by_every_single_field() {
+        fn range() -> D3D12_DESCRIPTOR_RANGE1 {
+            D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 4,
+                BaseShaderRegister: 1,
+                RegisterSpace: 2,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 3,
+            }
+        }
+        fn sampler() -> D3D12_STATIC_SAMPLER_DESC {
+            D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+                MipLODBias: 0.5,
+                MaxAnisotropy: 4,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_LESS,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+                MinLOD: 1.0,
+                MaxLOD: 8.0,
+                ShaderRegister: 5,
+                RegisterSpace: 6,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            }
+        }
+        type Params = [D3D12_ROOT_PARAMETER1; 3];
+        fn key(
+            ranges: &[D3D12_DESCRIPTOR_RANGE1],
+            tweak: impl FnOnce(&mut Params),
+            samplers: &[D3D12_STATIC_SAMPLER_DESC],
+            compute: bool,
+        ) -> Vec<u8> {
+            let mut params: Params = [
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 7, RegisterSpace: 8, Num32BitValues: 9 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: ranges.len() as u32,
+                            pDescriptorRanges: ranges.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                },
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 10,
+                            RegisterSpace: 11,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                },
+            ];
+            tweak(&mut params);
+            encode_root_signature_key(&params, samplers, compute)
+        }
+
+        let ranges = [range()];
+        let base = key(&ranges, |_| {}, &[sampler()], false);
+        // The same ranges at another address.
+        let elsewhere = vec![range()];
+        assert_eq!(key(&elsewhere, |_| {}, &[sampler()], false), base);
+
+        let mut variants: Vec<(&str, Vec<u8>)> = vec![("compute", key(&ranges, |_| {}, &[sampler()], true))];
+        // Root parameters.
+        // SAFETY (the `unsafe` reads below): the arm read is the one its
+        // parameter's type names.
+        let tweaks: [(&str, fn(&mut Params)); 11] = [
+            ("constants type", |p| p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV),
+            ("constants visibility", |p| p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL),
+            ("constants register", |p| unsafe { p[0].Anonymous.Constants.ShaderRegister += 1 }),
+            ("constants space", |p| unsafe { p[0].Anonymous.Constants.RegisterSpace += 1 }),
+            ("constants count", |p| unsafe { p[0].Anonymous.Constants.Num32BitValues += 1 }),
+            ("table visibility", |p| p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL),
+            ("descriptor type", |p| p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV),
+            ("descriptor visibility", |p| p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL),
+            ("descriptor register", |p| unsafe { p[2].Anonymous.Descriptor.ShaderRegister += 1 }),
+            ("descriptor space", |p| unsafe { p[2].Anonymous.Descriptor.RegisterSpace += 1 }),
+            ("descriptor flags", |p| p[2].Anonymous.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE),
+        ];
+        for (what, tweak) in tweaks {
+            variants.push((what, key(&ranges, tweak, &[sampler()], false)));
+        }
+        // Table ranges.
+        let range_variants: [(&str, D3D12_DESCRIPTOR_RANGE1); 6] = [
+            ("range type", D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, ..range() }),
+            ("range count", D3D12_DESCRIPTOR_RANGE1 { NumDescriptors: 5, ..range() }),
+            ("range register", D3D12_DESCRIPTOR_RANGE1 { BaseShaderRegister: 2, ..range() }),
+            ("range space", D3D12_DESCRIPTOR_RANGE1 { RegisterSpace: 3, ..range() }),
+            ("range flags", D3D12_DESCRIPTOR_RANGE1 { Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE, ..range() }),
+            ("range offset", D3D12_DESCRIPTOR_RANGE1 { OffsetInDescriptorsFromTableStart: 4, ..range() }),
+        ];
+        for (what, r) in range_variants {
+            variants.push((what, key(&[r], |_| {}, &[sampler()], false)));
+        }
+        variants.push(("ranges", key(&[range(), range()], |_| {}, &[sampler()], false)));
+        // Static samplers.
+        let sampler_variants: [(&str, D3D12_STATIC_SAMPLER_DESC); 13] = [
+            ("filter", D3D12_STATIC_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_POINT, ..sampler() }),
+            ("address u", D3D12_STATIC_SAMPLER_DESC { AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler() }),
+            ("address v", D3D12_STATIC_SAMPLER_DESC { AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler() }),
+            ("address w", D3D12_STATIC_SAMPLER_DESC { AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler() }),
+            ("mip bias", D3D12_STATIC_SAMPLER_DESC { MipLODBias: -0.5, ..sampler() }),
+            ("anisotropy", D3D12_STATIC_SAMPLER_DESC { MaxAnisotropy: 8, ..sampler() }),
+            ("comparison", D3D12_STATIC_SAMPLER_DESC { ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER, ..sampler() }),
+            ("border", D3D12_STATIC_SAMPLER_DESC { BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE, ..sampler() }),
+            ("min lod", D3D12_STATIC_SAMPLER_DESC { MinLOD: 2.0, ..sampler() }),
+            ("max lod", D3D12_STATIC_SAMPLER_DESC { MaxLOD: 9.0, ..sampler() }),
+            ("sampler register", D3D12_STATIC_SAMPLER_DESC { ShaderRegister: 6, ..sampler() }),
+            ("sampler space", D3D12_STATIC_SAMPLER_DESC { RegisterSpace: 7, ..sampler() }),
+            ("sampler visibility", D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL, ..sampler() }),
+        ];
+        for (what, sv) in sampler_variants {
+            variants.push((what, key(&ranges, |_| {}, &[sv], false)));
+        }
+        variants.push(("samplers", key(&ranges, |_| {}, &[sampler(), sampler()], false)));
+        variants.push(("no sampler", key(&ranges, |_| {}, &[], false)));
+
+        for (i, (what, k)) in variants.iter().enumerate() {
+            assert_ne!(k, &base, "{what} does not change the key");
+            for (other, k2) in &variants[i + 1..] {
+                assert_ne!(k, k2, "{what} and {other} give the same key");
+            }
+        }
+    }
+
     #[test]
     fn hash_description_matches_describe_across_variants() {
         assert_hash_matches_describe(&GraphicsState::default());

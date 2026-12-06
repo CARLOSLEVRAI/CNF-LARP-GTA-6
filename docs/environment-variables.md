@@ -74,7 +74,13 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
-| `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
-| `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
+| `LARP_D3D12_DEBUG` | set / unset | unset | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). Any value turns it on, `0` included: unset it to turn it off. |
+| `LARP_D3D12_GBV` | set / unset | unset | GPU-based validation, with `LARP_D3D12_DEBUG` only: out-of-range descriptor indices and the like become debug-layer messages naming the command instead of page faults. Without state tracking. Very slow. |
+| `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. With `LARP_GPU_MARKERS` the breadcrumbs also hold the named range each list was in. |
+| `LARP_NAME_OBJECTS` | set / unset | unset (on with DRED or Aftermath) | Names the host's D3D12 objects (`SetName`), as PIX, Nsight Graphics, RenderDoc and DRED show them. |
+| `LARP_GPU_MARKERS` | `0`, `1` | `0` (`1` with `LARP_PIX`) | Named ranges (`BeginEvent`/`EndEvent`) on the host's command lists where the work changes kind or the title's render phase changes: the passes PIX, Nsight Graphics, Nsight Systems and RenderDoc show. Small CPU cost per range. See [GPU tools](gpu-tools.md). |
+| `LARP_PIX` | set / unset | unset | Loads PIX's GPU and timing capture libraries from the newest `%ProgramFiles%\Microsoft PIX\<version>` before the device, so PIX can attach to the running process. Also turns `LARP_GPU_MARKERS` on unless it is `0`. |
+| `LARP_AFTERMATH` | `<folder>` | unset | NVIDIA Aftermath GPU crash dumps (`.nv-gpudmp` and decoded `.json`, shader debug info `.nvdbg`) into that folder. Builds with `--features aftermath` only; off under Wine. |
+| `LARP_AFTERMATH_PATH` | `<folder>` | beside `larp.exe` | Folder holding `GFSDK_Aftermath_Lib.x64.dll` (the Aftermath SDK's `lib\x64`). |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |

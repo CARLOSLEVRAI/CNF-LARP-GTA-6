@@ -872,6 +872,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
+    larp_gpu::reflex::input_sampled();
     let state = hub.state();
     let newest = |i: usize| {
         state.slots[i]

@@ -9,14 +9,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 
 fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
-        }
+    std::env::var("USERNAME").map_or_else(
+        |_| input.to_owned(),
+        |user| sanitize_text_for_user(input, &user),
+    )
+}
+
+/// Redacts a Windows profile directory on any drive and with either path
+/// separator, without replacing an account name that is only a longer prefix.
+fn sanitize_text_for_user(input: &str, user: &str) -> String {
+    if user.len() < 2 {
+        return input.to_owned();
     }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied_to = 0;
+    let mut at = 0;
+    while at + 9 + user.len() <= bytes.len() {
+        let separator = |byte| byte == b'\\' || byte == b'/';
+        let profile_prefix = bytes[at].is_ascii_alphabetic()
+            && bytes[at + 1] == b':'
+            && separator(bytes[at + 2])
+            && bytes[at + 3..at + 8].eq_ignore_ascii_case(b"users")
+            && separator(bytes[at + 8]);
+        if profile_prefix {
+            let name_start = at + 9;
+            let name_end = name_start + user.len();
+            if input
+                .get(name_start..name_end)
+                .is_some_and(|name| name.eq_ignore_ascii_case(user))
+                && (name_end == bytes.len()
+                    || separator(bytes[name_end])
+                    || (!bytes[name_end].is_ascii_alphanumeric()
+                        && !matches!(bytes[name_end], b'_' | b'-')))
+            {
+                out.push_str(&input[copied_to..name_start]);
+                out.push_str("<user>");
+                copied_to = name_end;
+                at = name_end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    out.push_str(&input[copied_to..]);
     out
 }
 
@@ -240,9 +276,34 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!(
+        "Logs zipped ({kb} KB, Windows username stripped): {}",
+        zip_path.display()
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::sanitize_text_for_user;
+
+    #[test]
+    fn redacts_profile_paths_independent_of_drive_and_path_casing() {
+        let input = r"C:\Users\Alice\Larp\bin\larp.exe c:\USERS\ALICE\logs\play.log D:/users/Alice/data/settings.ini";
+        let expected = r"C:\Users\<user>\Larp\bin\larp.exe c:\USERS\<user>\logs\play.log D:/users/<user>/data/settings.ini";
+        assert_eq!(sanitize_text_for_user(input, "Alice"), expected);
+        assert_eq!(
+            sanitize_text_for_user(r"C:\Users\Alice2\play.log", "Alice"),
+            r"C:\Users\Alice2\play.log"
+        );
+        assert_eq!(
+            sanitize_text_for_user(r#""C:\Users\Alice""#, "Alice"),
+            r#""C:\Users\<user>""#
+        );
+    }
 }
 
 #[cfg(test)]

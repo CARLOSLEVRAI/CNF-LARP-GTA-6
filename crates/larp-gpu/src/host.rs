@@ -10715,13 +10715,15 @@ impl HostList {
         Some(layout)
     }
 
-    /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
-    /// is about to be used in this list in a way that needs legacy state
-    /// `wanted`: moved there from the state the list has it in, its resting
-    /// state where that holds the use. [`HostList::own_back`] brings it
-    /// back before the list closes, so every list finds it resting.
-    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
+    /// Returns the legacy transition barrier needed to use `copy` (a texture of
+    /// the layer's own) in `wanted` without recording it yet, so callers can
+    /// batch transitions into a single `ResourceBarrier` call.
+    fn own_use_barrier(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let rest = copy.rest()?;
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
@@ -10729,7 +10731,7 @@ impl HostList {
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
-                _ if from == to => return,
+                _ if from == to => return None,
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => {
@@ -10739,9 +10741,19 @@ impl HostList {
             }
             from
         };
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
+    }
+
+    /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
+    /// is about to be used in this list in a way that needs legacy state
+    /// `wanted`: moved there from the state the list has it in, its resting
+    /// state where that holds the use. [`HostList::own_back`] brings it
+    /// back before the list closes, so every list finds it resting.
+    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.own_use_barrier(copy, wanted) {
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -10768,6 +10780,151 @@ impl HostList {
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+    }
+
+    /// Batched depth-twin copy (`LARP_SCOPED_BARRIERS=1`): transitions all
+    /// `twin.colour` textures before and after the copies in single
+    /// `ResourceBarrier` calls, and when `!colour` folds distinct `twin.plane`
+    /// transitions to `PIXEL_SHADER_RESOURCE` into the post-copy barrier batch.
+    #[allow(clippy::type_complexity)]
+    fn twins_copy<'a>(
+        &self,
+        items: &[(&'a std::sync::Arc<crate::resource::HostTexture>, &'a std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+        colour: bool,
+    ) -> Vec<(&'a std::sync::Arc<crate::resource::HostTexture>, &'a std::sync::Arc<crate::resource::Twin>, [u32; 6])> {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let mut valid = Vec::with_capacity(items.len());
+        for &(depth, twin, sub) in items {
+            if twin.through.is_some() && sub != crate::barriers::WHOLE {
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        ?sub,
+                        "title barriers: one takes a range of a depth texture with a stencil plane into or out of \
+                         unordered access; the planes' twins are copied whole, and this one is not (said once; counted)"
+                    );
+                });
+                continue;
+            }
+            self.holds_twin(twin);
+            if !colour {
+                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            }
+            valid.push((depth, twin, sub));
+        }
+        if valid.is_empty() {
+            return valid;
+        }
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        let target_state = if colour { COPY_DEST } else { COPY_SOURCE };
+        let before: Vec<_> = valid
+            .iter()
+            .filter_map(|(_, twin, _)| self.own_use_barrier(&twin.colour, target_state))
+            .collect();
+        if !before.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&before) };
+        }
+        for &(depth, twin, sub) in &valid {
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+        }
+        let mut after: Vec<_> = valid
+            .iter()
+            .filter_map(|(_, twin, _)| self.own_use_barrier(&twin.colour, UNORDERED_ACCESS))
+            .collect();
+        if !colour {
+            for (_, twin, _) in &valid {
+                if let Some(plane) = &twin.plane
+                    && !std::sync::Arc::ptr_eq(&twin.colour, plane)
+                    && let Some(b) = self.own_use_barrier(plane, PIXEL_SHADER_RESOURCE)
+                {
+                    after.push(b);
+                }
+            }
+        }
+        if !after.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&after) };
+        }
+        valid
+    }
+
+    /// Batched [`HostList::twin_in`] (`LARP_SCOPED_BARRIERS=1`).
+    pub(crate) fn twins_in(
+        &self,
+        items: &[(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+    ) {
+        let _valid = self.twins_copy(items, true);
+        #[cfg(feature = "diagnostics")]
+        if !_valid.is_empty() {
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, _valid.len() as u64);
+        }
+    }
+
+    /// Batched [`HostList::twin_out`] (`LARP_SCOPED_BARRIERS=1`).
+    pub(crate) fn twins_out(
+        &self,
+        items: &[(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6])],
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        let valid = self.twins_copy(items, false);
+        if valid.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, valid.len() as u64);
+        let mut planes: Vec<(
+            &std::sync::Arc<crate::resource::HostTexture>,
+            &std::sync::Arc<crate::resource::HostTexture>,
+        )> = Vec::new();
+        for &(depth, twin, _) in &valid {
+            if let Some(plane) = &twin.plane
+                && !planes.iter().any(|&(d, _)| std::sync::Arc::ptr_eq(d, depth))
+            {
+                planes.push((depth, plane));
+            }
+        }
+        if planes.is_empty() {
+            return;
+        }
+        crate::query::outside(self, || {
+            let mut writes = Vec::with_capacity(planes.len());
+            let mut backs = Vec::with_capacity(planes.len());
+            for &(depth, _) in &planes {
+                let [write, back] = crate::barriers::depth_written(depth);
+                writes.push(write);
+                backs.push(back);
+            }
+            crate::barriers::record_textures(&self.list, &writes);
+            let to_psr: Vec<_> = planes
+                .iter()
+                .filter_map(|&(_, plane)| self.own_use_barrier(plane, PIXEL_SHADER_RESOURCE))
+                .collect();
+            if !to_psr.is_empty() {
+                // SAFETY: an open list and live plane textures.
+                unsafe { self.list.ResourceBarrier(&to_psr) };
+            }
+            for &(depth, plane) in &planes {
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            }
+            let restore: Vec<_> = planes
+                .iter()
+                .filter_map(|&(_, plane)| self.own_use_barrier(plane, UNORDERED_ACCESS))
+                .collect();
+            if !restore.is_empty() {
+                // SAFETY: an open list and live plane textures.
+                unsafe { self.list.ResourceBarrier(&restore) };
+            }
+            crate::barriers::record_textures(&self.list, &backs);
+        });
+        self.pass_state.store(true, Ordering::Relaxed);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`

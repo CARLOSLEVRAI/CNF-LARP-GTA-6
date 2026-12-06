@@ -74,6 +74,12 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
+        key: "loudness_eq",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("low", "menu.choice.low"), ("medium", "menu.choice.medium"), ("high", "menu.choice.high")],
+        first: Some("LARP_LOUDNESS_EQ"),
+    },
+    Start {
         key: "display_mode",
         store: Store::Menu,
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],

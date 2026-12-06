@@ -1552,12 +1552,13 @@ impl Shadow {
     }
 
     /// Bytes that go up to the copy: its length, but for a buffer object's
-    /// copy placed in a shared heap (`crate::copyslab`), whose memory is
-    /// what a buffer left there, not zeros: all of the buffer, the bytes past
-    /// its end zeros (a shader may read them).
-    fn upload_len(&self) -> u64 {
-        if self.uploaded.is_some() && crate::copyslab::on() {
-            self.len.next_multiple_of(1 << 16)
+    /// first upload with `crate::copyslab` on (its copy may be placed in a
+    /// shared heap, whose memory is what a buffer left there, not zeros):
+    /// all of the buffer, the bytes past its end zeros (a shader may read
+    /// them). Later uploads leave the zeroed tail alone.
+    fn upload_len(&self, first: bool) -> u64 {
+        if first && self.uploaded.is_some() && crate::copyslab::on() {
+            self.len.max(1).next_multiple_of(1 << 16)
         } else {
             self.len
         }
@@ -3666,7 +3667,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.upload_len(), &mut made) {
+        let len = shadow.upload_len(matches!(why, Upload::First));
+        match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -3712,7 +3714,7 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
-    let total = shadow.upload_len();
+    let total = shadow.upload_len(matches!(why, Upload::First));
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `total` bytes at least.
     let whole = unsafe { std::slice::from_raw_parts_mut(data, total as usize) };
@@ -4360,7 +4362,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.upload_len(), &mut upload) {
+                match first_sends(copy.upload_len(true), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.

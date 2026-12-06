@@ -1440,21 +1440,28 @@ fn workers() -> bool {
 
 /// Whether the workers run at normal priority while the title is held at
 /// its menu ([`holding_input`]), and below normal only from then on.
-/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
+/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`; unset, normal on native
+/// Windows and below under Wine/Proton ([`raise_in_hold_default`]).
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
     *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
 }
 
-fn parse_raise_in_hold(value: Option<&str>) -> bool {
+fn raise_in_hold_default() -> bool {
+    !crate::host::on_wine()
+}
+
+fn parse_raise_in_hold_with_default(value: Option<&str>, default: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("normal" | "1") => true,
         Some("below" | "below_normal" | "0") => false,
-        _ => RAISE_IN_HOLD_DEFAULT,
+        _ => default,
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+fn parse_raise_in_hold(value: Option<&str>) -> bool {
+    parse_raise_in_hold_with_default(value, raise_in_hold_default())
+}
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -1645,11 +1652,14 @@ mod tests {
 
     #[test]
     fn hold_priority_switch_parses() {
+        let expected_default = !crate::host::on_wine();
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
+        assert_eq!(parse_raise_in_hold(Some("other")), expected_default);
         assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert_eq!(parse_raise_in_hold(None), expected_default);
+        assert!(parse_raise_in_hold_with_default(None, true));
+        assert!(!parse_raise_in_hold_with_default(None, false));
     }
 
     #[test]
@@ -1697,5 +1707,7 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+        assert_eq!(raised_now(true, raise_in_hold_default()), !crate::host::on_wine());
+        assert!(!raised_now(false, raise_in_hold_default()));
     }
 }

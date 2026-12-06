@@ -651,6 +651,26 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last [`since_report`]: waits in [`wait_for`] ended, their
+/// microseconds, and the longest one's (each title thread's wait counts).
+static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Library loads and compiles at the last [`since_report`].
+static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines made (loaded or compiled) and the waits for them since the
+/// last call: `[made, waits, waited_us, longest_us]`. For the stats line
+/// every 5 s: a frame over 50 ms beside a wait says the pipeline is why.
+pub(crate) fn since_report() -> [u64; 4] {
+    let made = made_so_far();
+    let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
+    [
+        made.saturating_sub(before),
+        WAITED[0].swap(0, Ordering::Relaxed),
+        WAITED[1].swap(0, Ordering::Relaxed),
+        WAITED[2].swap(0, Ordering::Relaxed),
+    ]
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -709,6 +729,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    let us = waited.as_micros() as u64;
+    WAITED[0].fetch_add(1, Ordering::Relaxed);
+    WAITED[1].fetch_add(us, Ordering::Relaxed);
+    WAITED[2].fetch_max(us, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.

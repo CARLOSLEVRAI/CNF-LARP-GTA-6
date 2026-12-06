@@ -187,14 +187,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // Pre-sum the group's cost once (saturated at BUDGET + 1 to prevent
-        // 32-bit wrap). When the whole group fits, the CAS retries in O(1)
-        // and skips the per-record `fits[]` pass; otherwise we fall back to
-        // the exact lane-order saturating walk.
+        // Pre-sum the group's cost once, breaking immediately with sticky
+        // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
+        // underflow or wrap 32-bit unsigned arithmetic. When the whole group
+        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
+        // pass; otherwise we fall back to the exact lane-order saturating walk.
         uint total_cost = 0;
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
-            total_cost = (c >= BUDGET || BUDGET - total_cost < c) ? (BUDGET + 1u) : (total_cost + c);
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
+            }
+            total_cost += c;
         }
         if (total_cost == 0) {
             group_all_fit = 1u;
@@ -796,6 +801,7 @@ mod clamp_shader_tests {
         assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
+        assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -938,6 +944,24 @@ mod clamp_shader_tests {
             *mesh_src_p.add(8) = 1;
         }
 
+        // 4. Regression test for 32-bit `total_cost` wraparound: 64 active draw records
+        // each with vertex_count = 1, instance_count = 1 << 26 (cost = 1 << 26 each).
+        // Exact sum is 64 * (1 << 26) == 2^32 (wraps u32 to 0 if saturation isn't sticky!).
+        // Only the first 2 records (2 * 2^26 == BUDGET == 2^27) may pass; records 2..64 must be 0.
+        let (wrap_src, wrap_src_p) = make_shared(4096);
+        let (wrap_dst, wrap_dst_p) = make_shared(4096);
+        let (wrap_budget, wrap_budget_p) = make_shared(256);
+        // SAFETY: writing 64 * 16 = 1024 bytes into 4096-byte buffer.
+        unsafe {
+            for i in 0..64u32 {
+                let base = (i * 4) as usize;
+                *wrap_src_p.add(base) = 1;
+                *wrap_src_p.add(base + 1) = 1u32 << 26;
+                *wrap_src_p.add(base + 2) = i;
+                *wrap_src_p.add(base + 3) = i + 1;
+            }
+        }
+
         // SAFETY: plain D3D12 command queue/list execution and fence sync.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -993,6 +1017,16 @@ mod clamp_shader_tests {
                 (10, 12, 3),
                 0,
             ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&wrap_dst, 0),
+                wrap_budget.GetGPUVirtualAddress(),
+                (&wrap_src, 0),
+                None,
+                (0, 16, 64),
+                0,
+            ));
 
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -1038,6 +1072,19 @@ mod clamp_shader_tests {
             assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
             assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
             assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+
+            // Verify Case 4 (64 * 2^26 wraparound regression: only records 0 and 1 fit).
+            for i in 0..64usize {
+                let expected = if i < 2 { (1, 1u32 << 26) } else { (0, 0) };
+                assert_eq!(
+                    (*wrap_dst_p.add(i * 4), *wrap_dst_p.add(i * 4 + 1)),
+                    expected,
+                    "record {i} mismatch in 64x2^26 wraparound regression"
+                );
+            }
+            assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
+            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
+            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
     }
 }

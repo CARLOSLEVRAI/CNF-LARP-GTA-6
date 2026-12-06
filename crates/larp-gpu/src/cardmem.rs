@@ -254,12 +254,13 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
+    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        match std::env::var("LARP_ALIAS_SHARE").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
             _ => None,
-        });
+        }
+    });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -274,12 +275,14 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| {
             *BY_BUDGET.get_or_init(|| {
-                let share = f.budget < SHARE_UNDER;
+                let threshold = share_under(crate::host::on_wine());
+                let share = f.budget < threshold;
                 LOGGED.call_once(|| {
                     tracing::info!(
                         share,
                         budget_mb = f.budget >> 20,
-                        share_under_mb = SHARE_UNDER >> 20,
+                        share_under_mb = threshold >> 20,
+                        on_wine = crate::host::on_wine(),
                         "alias pool: host memory sharing"
                     );
                 });
@@ -290,11 +293,27 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): covers 8–16 GB cards (and `--card-budget 12288`) where
-/// unshared alias render targets and buffers waste ~1.5–2.5 GB of VRAM at
-/// 1440p+ Series X settings, while leaving 24 GB+ cards unshared unless
-/// `LARP_ALIAS_SHARE=1` is set.
-const SHARE_UNDER: u64 = 16 << 30;
+/// ([`share_pool`]): `10 GiB` on native Windows (unchanged) and `16 GiB` under
+/// Wine/Proton, where unshared alias render targets and buffers on 12–16 GiB
+/// discrete GPUs waste ~1.5–2.5 GiB of VRAM at 1440p+ Series X settings under
+/// vkd3d-proton. Still overridable on either platform via `LARP_ALIAS_SHARE=0|1`.
+const SHARE_UNDER: u64 = 10 << 30;
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+fn share_under(on_wine: bool) -> u64 {
+    if on_wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
+
+#[cfg(test)]
+mod share_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn share_threshold_is_10_gib_native_and_16_gib_on_wine() {
+        assert_eq!(share_under(false), 10 << 30);
+        assert_eq!(share_under(true), 16 << 30);
+    }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

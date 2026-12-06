@@ -101,18 +101,32 @@ impl Write for FileWriter {
 }
 
 /// Rotates an existing `path` to `<path>.old` and opens `path` for writing.
+/// If rotation fails (e.g. `<path>.old` is locked or cannot be replaced),
+/// falls back to appending without truncating so the previous run's log is
+/// never lost.
 fn open_rotated(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
+    let mut rotated = true;
     if path.exists() {
         let mut old = path.as_os_str().to_os_string();
         old.push(".old");
-        let _ = std::fs::rename(path, PathBuf::from(old));
+        let old = PathBuf::from(old);
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
+        if std::fs::rename(path, &old).is_err() {
+            rotated = false;
+        }
     }
-    OpenOptions::new().create(true).write(true).truncate(true).open(path)
+    if rotated {
+        OpenOptions::new().create(true).write(true).truncate(true).open(path)
+    } else {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
 }
 
 /// Starts mirroring all `tracing` events into `default_path` (rotating any
@@ -185,6 +199,30 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&old).unwrap().trim(), "run-1");
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "run-2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rotated_appends_instead_of_truncating_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("larp-log-fail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("larp.log");
+        let old = dir.join("larp.log.old");
+
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-1").unwrap();
+        }
+        // Block rotation with a non-empty directory at `<path>.old`.
+        std::fs::create_dir_all(old.join("blocker")).unwrap();
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-2").unwrap();
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("run-1"), "previous log lost: {contents}");
+        assert!(contents.contains("run-2"), "new log missing: {contents}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

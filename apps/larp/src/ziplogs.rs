@@ -15,6 +15,48 @@ fn sanitize_text(input: &str) -> String {
     )
 }
 
+#[cfg(windows)]
+fn profile_name_matches(candidate: &str, user: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let candidate: Vec<u16> = candidate.encode_utf16().collect();
+    let user: Vec<u16> = user.encode_utf16().collect();
+    if candidate.len() > i32::MAX as usize || user.len() > i32::MAX as usize {
+        return false;
+    }
+    // Windows path comparison uses ordinal, one-to-one case mapping. Unlike
+    // str::to_lowercase(), this does not apply context-sensitive final sigma.
+    unsafe {
+        CompareStringOrdinal(
+            candidate.as_ptr(),
+            candidate.len() as i32,
+            user.as_ptr(),
+            user.len() as i32,
+            1,
+        ) == CSTR_EQUAL
+    }
+}
+
+#[cfg(not(windows))]
+fn profile_name_matches(candidate: &str, user: &str) -> bool {
+    // Match Windows' one-to-one ordinal casing for non-Windows test builds.
+    fn uppercase(ch: char) -> char {
+        let mut mapped = ch.to_uppercase();
+        let first = mapped.next().unwrap_or(ch);
+        if mapped.next().is_none() { first } else { ch }
+    }
+
+    let mut candidate = candidate.chars();
+    let mut user = user.chars();
+    loop {
+        match (candidate.next(), user.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if uppercase(a) == uppercase(b) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Redacts a Windows profile directory on any drive and with either path
 /// separator, without replacing an account name that is only a longer prefix.
 fn sanitize_text_for_user(input: &str, user: &str) -> String {
@@ -23,7 +65,6 @@ fn sanitize_text_for_user(input: &str, user: &str) -> String {
     }
     let bytes = input.as_bytes();
     let user_char_count = user.chars().count();
-    let user_lower = user.to_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut copied_to = 0;
     let mut at = 0;
@@ -44,12 +85,11 @@ fn sanitize_text_for_user(input: &str, user: &str) -> String {
                     found += 1;
                 }
                 if found == user_char_count
-                    && input[name_start..name_end].to_lowercase() == user_lower
+                    && profile_name_matches(&input[name_start..name_end], user)
                 {
                     let boundary = input[name_end..].chars().next();
-                    if boundary.map_or(true, |ch| {
-                        !ch.is_alphanumeric() && !matches!(ch, '_' | '-')
-                    }) {
+                    if boundary.map_or(true, |ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-'))
+                    {
                         out.push_str(&input[copied_to..name_start]);
                         out.push_str("<user>");
                         copied_to = name_end;
@@ -299,6 +339,17 @@ pub fn run() -> Result<()> {
 mod redaction_tests {
     use super::sanitize_text_for_user;
 
+    #[test]
+    fn matches_windows_ordinal_case_without_context_sensitive_sigma() {
+        assert_eq!(
+            sanitize_text_for_user(r"C:\Users\ΟΣ\Larp\logs\play.log", "οσ"),
+            r"C:\Users\<user>\Larp\logs\play.log"
+        );
+        assert_eq!(
+            sanitize_text_for_user(r"C:\Users\straße\Larp\logs\play.log", "STRASSE"),
+            r"C:\Users\straße\Larp\logs\play.log"
+        );
+    }
     #[test]
     fn redacts_unicode_profile_names_without_case_sensitivity() {
         assert_eq!(

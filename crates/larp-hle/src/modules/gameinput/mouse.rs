@@ -2265,8 +2265,23 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    eval_buttons_with_radial(cfg, keys, mb, driving, cinematic, direct_active, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_buttons_with_radial(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    cinematic: bool,
+    direct_active: bool,
+    radial_wheel_active: bool,
+) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
+    // Restore the active profile's wheel actions without releasing dedicated vehicle keys.
+    let driving = driving && !radial_wheel_active;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -2366,7 +2381,8 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // Wheel actions must not also lean a vehicle forward/backward.
+    *left_y = if radial_wheel_active { 0.0 } else { on(0x10) - on(0x11) };
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -2554,7 +2570,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons_with_radial(&cfg, keys, mb, driving, cinematic, direct_active, wheel_open)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -2695,6 +2711,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_y: ry,
     }
 }
+
+#[cfg(test)]
+mod radial_wheel_tests;
 
 #[cfg(test)]
 mod tests {

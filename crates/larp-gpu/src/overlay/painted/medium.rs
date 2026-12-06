@@ -67,9 +67,9 @@ pub(super) struct Extra {
     pub fps_history: Vec<f32>,
 }
 
-/// The menu's scale at which the box is as large as fits the room down (the menu goes to 150 %);
-/// at 100 % it is two thirds of that, at 50 % one third.
-const FULL_AT: f32 = 1.5;
+/// The share of what fits the room down that the box is at 100 % in the menu; a little more than
+/// 100 % takes it to all of that (about 115 %), less is smaller in proportion.
+const AT_100: f32 = 1.3 / 1.5;
 
 /// The box's width and the reference's height.
 const BOX_W: f32 = 440.0;
@@ -111,9 +111,8 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     tallest.1 = tallest.1.max(full.h as f32);
     // The most the box can be made larger than the screen's scale and still fit.
     let fits = most / tallest.1.max(1.0) * 0.99;
-    // A steady function of the menu's scale, whichever parts show: `FULL_AT` takes the box to what
-    // fits, less is smaller in proportion.
-    let size = fits * (panels::scale() / FULL_AT).min(1.0);
+    // A steady function of the menu's scale, whichever parts show.
+    let size = fits * (AT_100 * panels::scale()).min(1.0);
     paint_at(s, e, k * size)
 }
 

@@ -137,7 +137,7 @@
     "look.start.panel_pipelines.label": "Pipeline’y",
     "look.start.panel_pools.about": "Pamięć karty według tego, co warstwa w niej trzyma (średni panel). Stosowane od razu.",
     "look.start.panel_pools.label": "Pamięć wideo według użycia",
-    "look.start.panel_scale.about": "Rozmiar paneli i ich tekstu. Średni panel przy 150 % zajmuje całą dostępną wysokość; przy 100 % dwie trzecie tego, mniej go zmniejsza. Stosowane od razu.",
+    "look.start.panel_scale.about": "Rozmiar paneli i ich tekstu. Średni panel przy 100 % jest nieco poniżej dostępnej wysokości ekranu i osiąga ją tuż powyżej; mniej go zmniejsza. Stosowane od razu.",
     "look.start.panel_scale.label": "Rozmiar paneli",
     "look.start.panel_shown.about": "Wyświetlany teraz panel wydajności: wyłączony, mały, średni lub duży. F9 też go zmienia.",
     "look.start.panel_shown.label": "Wyświetlany panel",

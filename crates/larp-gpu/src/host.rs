@@ -119,6 +119,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Cached host root signatures by compact binary encoding of their layout.
+    pub(crate) root_signatures:
+        std::sync::RwLock<std::collections::HashMap<Vec<u8>, (ID3D12RootSignature, std::sync::Arc<[u8]>)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1990,6 +1993,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            root_signatures: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
     }
 }

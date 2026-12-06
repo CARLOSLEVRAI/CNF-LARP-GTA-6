@@ -32,6 +32,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `0` (`1` in `launch.ps1`) | `1` enables DualSense adaptive triggers over USB & Bluetooth (and forwards the title's trigger effects and trigger rumble); `2` is a fixed strong-feedback test on both triggers, `3` the title's PlayStation preset demo. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB` hex, or `red`, `amber`/`orange`, `magenta`/`pink`, `white` | unset (no override) | Custom DualSense LED lightbar color (e.g. `FF0080`). Unset — like any unrecognised value, including `off` — sends no lightbar override at all (it does not command the LED off); the pad keeps its own colour. |
+| `LARP_TOUCHPADS` | `0`, `1` | `1` | Steam Controller touchpads: right = camera, left pressed = d-pad. `0` turns them off. See [Controls](controls-and-input.md#4-steam-controller-touchpads). |
+| `LARP_TOUCHPAD_SENS` | float (`0.05`–`20`) | `1.0` | Speed of the right touchpad's camera; also in the F10 menu ("Touchpad camera speed", `touchpad_speed`), which changes it at once. |
+| `LARP_TOUCHPAD_AIM_SENS` | float (`0.05`–`20`) | `2.0` | Factor on that speed while the left trigger is held (aiming; in a vehicle, braking); also in the F10 menu ("Touchpad camera speed when aiming", `touchpad_aim_speed`). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

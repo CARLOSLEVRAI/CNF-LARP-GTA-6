@@ -435,7 +435,10 @@ fn available_dlss() -> Result<u32, String> {
             models_place(crate::dlss::model_folder().is_some())
         ));
     }
-    if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
+    // Asked here, before any feature is made.
+    if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), || {
+        dlssg_version(true)
+    }) {
         tracing::info!("{note}");
     }
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
@@ -493,127 +496,222 @@ fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     ])
 }
 
+/// The folder of a version of the generator's model in NGX's own store,
+/// where `module`'s path is in one: NGX keeps the models it downloads as
+/// `models\dlssg\versions\<number>\files\<name>.bin`, and the number is
+/// what is given. None for a file elsewhere, another feature's (`dlssd`)
+/// included.
+fn store_version(module: &std::path::Path) -> Option<String> {
+    let names: Vec<String> = module
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    // The file's own name is no folder.
+    let folders = names.split_last()?.1;
+    let at = folders
+        .windows(2)
+        .position(|pair| pair[0] == "models" && pair[1] == "dlssg")?;
+    Some(match folders.get(at + 2..at + 4) {
+        Some([versions, number]) if versions == "versions" => number.clone(),
+        _ => "unknown".to_owned(),
+    })
+}
+
 /// The module of DLSS frame generation's model among `modules`, the files
 /// of the modules a process has loaded: the first whose file name begins
-/// with `nvngx_dlssg`, in any case, since NGX may load the model under a
-/// name with more behind that (a version's).
+/// with `nvngx_dlssg`, in any case, or that is in a `models\dlssg` folder
+/// ([`store_version`]: a model NGX downloaded has a name of its own).
 fn dlssg_among(modules: &[std::path::PathBuf]) -> Option<&std::path::PathBuf> {
     modules.iter().find(|module| {
         module.file_name().is_some_and(|name| {
             name.to_string_lossy()
                 .to_ascii_lowercase()
                 .starts_with("nvngx_dlssg")
-        })
+        }) || store_version(module).is_some()
     })
 }
 
-/// A loaded module of the model: its file's name and, where it could be
-/// read, the file's version.
+/// A loaded module of the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoadedDlssg {
+    /// Its file's name.
     name: String,
+    /// The version folder of NGX's store it is in ([`store_version`]).
+    store: Option<String>,
+    /// The file's version, where it has one that could be read.
     version: Option<[u16; 4]>,
 }
 
+impl LoadedDlssg {
+    /// The module of the file `module`, whose version resource gave
+    /// `version`.
+    fn of(module: &std::path::Path, version: Option<[u16; 4]>) -> LoadedDlssg {
+        LoadedDlssg {
+            name: module
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            store: store_version(module),
+            version,
+        }
+    }
+}
+
+/// What is known of the model among the process's modules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Dlssg {
+    /// The process's modules could not be listed.
+    Unlisted,
+    /// They were, and none is the model's ([`dlssg_among`]).
+    Absent,
+    Loaded(LoadedDlssg),
+}
+
 /// What a message says of the version of DLSS frame generation's model:
-/// `loaded` is the module of it the process has loaded ([`dlssg_among`]),
-/// `on_disk` the version of `nvngx_dlssg.dll` in the model folder. Only a
-/// loaded module is said to be what runs: the folder's file is a candidate,
-/// as NGX may run a model from elsewhere (one it downloaded, under a name
-/// of its own).
-fn dlssg_version_said(loaded: Option<&LoadedDlssg>, on_disk: Option<[u16; 4]>) -> String {
+/// `module` is what the process's modules show of it, `on_disk` the version
+/// of `nvngx_dlssg.dll` in the model folder. Only a loaded module is said
+/// to be what runs: the folder's file is a candidate. `early` is whether
+/// this is asked before a feature is made, when the model may not be
+/// loaded yet, which is then said where none is found.
+fn dlssg_version_said(module: &Dlssg, on_disk: Option<[u16; 4]>, early: bool) -> String {
     let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
-    match (loaded, on_disk) {
-        (Some(LoadedDlssg { name, version: Some(version) }), _) => {
-            format!("the loaded {name} is version {}", dotted(*version))
+    let missed = match module {
+        Dlssg::Loaded(LoadedDlssg {
+            name,
+            store,
+            version,
+        }) => {
+            let from = store.as_ref().map_or(String::new(), |number| {
+                format!(r" (NGX's models\dlssg\versions\{number})")
+            });
+            return match version {
+                Some(version) => format!("the loaded {name}{from} is version {}", dotted(*version)),
+                None => format!("{name}{from} is loaded, and its version could not be read"),
+            };
         }
-        (Some(LoadedDlssg { name, version: None }), _) => {
-            format!("{name} is loaded, and its version could not be read")
-        }
-        (None, Some(version)) => format!(
-            "no nvngx_dlssg module is loaded; the nvngx_dlssg.dll on disk in the model folder is version {}, a \
-             candidate only, not necessarily what NGX runs",
+        Dlssg::Unlisted => "the list of loaded modules could not be read".to_owned(),
+        Dlssg::Absent => format!(
+            r"no loaded module is named nvngx_dlssg* or is in a models\dlssg folder{}",
+            if early {
+                " (asked before a feature is made: the model may not be loaded yet)"
+            } else {
+                ""
+            }
+        ),
+    };
+    match on_disk {
+        Some(version) => format!(
+            "{missed}; the nvngx_dlssg.dll on disk in the model folder is version {}, a candidate only, not \
+             necessarily what NGX runs",
             dotted(version)
         ),
-        (None, None) => {
-            "no nvngx_dlssg module is loaded and no nvngx_dlssg.dll is in the model folder: its version is not known"
-                .to_owned()
-        }
+        None => format!(
+            "{missed}, and no nvngx_dlssg.dll is in the model folder: its version is not known"
+        ),
     }
 }
 
 /// The files of the modules this process has loaded; none where they
 /// cannot be listed.
-fn loaded_modules() -> Vec<std::path::PathBuf> {
+fn loaded_modules() -> Option<Vec<std::path::PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
-    let size = |modules: &[HMODULE]| std::mem::size_of_val(modules) as u32;
-    let mut needed = 0u32;
-    // SAFETY: this process's own handle, and a buffer of the size given.
-    if unsafe {
-        EnumProcessModules(
-            GetCurrentProcess(),
-            modules.as_mut_ptr(),
-            size(&modules),
-            &mut needed,
-        )
-    } == 0
-    {
-        return Vec::new();
+    // Listed again with room for all where there were more; a few times,
+    // since modules may be loaded in between.
+    for _ in 0..4 {
+        let size = std::mem::size_of_val(modules.as_slice()) as u32;
+        let mut needed = 0u32;
+        // SAFETY: this process's own handle, and a buffer of the size given.
+        if unsafe {
+            EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), size, &mut needed)
+        } == 0
+        {
+            return None;
+        }
+        let count = needed as usize / size_of::<HMODULE>();
+        if count > modules.len() {
+            modules.resize(count + 64, std::ptr::null_mut());
+            continue;
+        }
+        modules.truncate(count);
+        return Some(
+            modules
+                .into_iter()
+                .filter_map(|module| {
+                    let mut path = [0u16; 1024];
+                    // SAFETY: a module's handle and a buffer of the length
+                    // given; a module unloaded since it was listed gives no
+                    // name, or that of another loaded where it was.
+                    let length =
+                        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) }
+                            as usize;
+                    // The whole buffer: a path cut short.
+                    let path = path
+                        .get(..length)
+                        .filter(|p| !p.is_empty() && p.len() < 1024)?;
+                    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                        path,
+                    )))
+                })
+                .collect(),
+        );
     }
-    // More modules than the buffer holds: the first of them are listed.
-    modules.truncate(needed as usize / size_of::<HMODULE>());
-    modules
-        .into_iter()
-        .filter_map(|module| {
-            let mut path = [0u16; 1024];
-            // SAFETY: a module's handle and a buffer of the length given; a
-            // module unloaded since it was listed gives no name.
-            let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) }
-                as usize;
-            // The whole buffer: a path cut short.
-            let path = path
-                .get(..length)
-                .filter(|p| !p.is_empty() && p.len() < 1024)?;
-            Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-                path,
-            )))
-        })
-        .collect()
+    None
 }
 
-/// [`dlssg_version_said`] of this process and its model folder; the
-/// folder's file is read only where no module of the model is loaded.
-fn dlssg_version() -> String {
-    let modules = loaded_modules();
-    let loaded = dlssg_among(&modules).map(|module| LoadedDlssg {
-        name: module
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        version: std::fs::read(module)
-            .ok()
-            .and_then(|file| file_version(&file)),
-    });
-    let on_disk = || {
-        let folder = crate::dlss::model_folder()?;
-        file_version(&std::fs::read(std::path::Path::new(&folder).join("nvngx_dlssg.dll")).ok()?)
+/// What is said of the model's version ([`dlssg_version_said`]) for a
+/// process with the modules `modules` (none: they could not be listed) and
+/// the model folder `folder`. `read` gives a file's bytes, none where it
+/// cannot be read. The model's module is the first of its kind in the list
+/// ([`dlssg_among`]), which is the order they were loaded in; its own file
+/// is read, and the folder's `nvngx_dlssg.dll` only where no module is
+/// found.
+fn dlssg_report(
+    modules: Option<&[std::path::PathBuf]>,
+    folder: Option<&std::path::Path>,
+    read: impl Fn(&std::path::Path) -> Option<Vec<u8>>,
+    early: bool,
+) -> String {
+    let version = |file: &std::path::Path| read(file).and_then(|bytes| file_version(&bytes));
+    let module = match modules {
+        None => Dlssg::Unlisted,
+        Some(modules) => dlssg_among(modules).map_or(Dlssg::Absent, |module| {
+            Dlssg::Loaded(LoadedDlssg::of(module, version(module)))
+        }),
     };
-    let on_disk = if loaded.is_none() { on_disk() } else { None };
-    dlssg_version_said(loaded.as_ref(), on_disk)
+    let on_disk = match module {
+        Dlssg::Loaded(_) => None,
+        Dlssg::Unlisted | Dlssg::Absent => {
+            folder.and_then(|folder| version(&folder.join("nvngx_dlssg.dll")))
+        }
+    };
+    dlssg_version_said(&module, on_disk, early)
+}
+
+/// [`dlssg_report`] of this process, its model folder and the files on
+/// disk.
+fn dlssg_version(early: bool) -> String {
+    let folder = crate::dlss::model_folder();
+    dlssg_report(
+        loaded_modules().as_deref(),
+        folder.as_deref().map(std::path::Path::new),
+        |file| std::fs::read(file).ok(),
+        early,
+    )
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
     use super::{
-        LoadedDlssg, count_note, dlssg_among, dlssg_version, dlssg_version_said, file_version,
-        loaded_modules, models_place,
+        Dlssg, LoadedDlssg, count_note, dlssg_among, dlssg_report, dlssg_version,
+        dlssg_version_said, file_version, loaded_modules, models_place, store_version,
     };
+    use std::path::Path;
     use std::path::PathBuf;
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
@@ -664,6 +762,10 @@ mod dlssg_version_tests {
         paths.iter().map(PathBuf::from).collect()
     }
 
+    /// A model as NGX's updater keeps it.
+    const DOWNLOADED: &str =
+        r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\20318480\files\160_E658700.bin";
+
     #[test]
     fn the_models_module_is_found_by_the_start_of_its_file_name() {
         let plain = modules(&[
@@ -671,12 +773,30 @@ mod dlssg_version_tests {
             r"C:\Larp\bin\dlss\nvngx_dlssg.dll",
         ]);
         assert_eq!(dlssg_among(&plain), Some(&plain[1]));
-        // A name with a version behind it, in another case.
-        let suffixed = modules(&[
+        let upper = modules(&[r"C:\Larp\larp.exe", r"C:\LARP\BIN\DLSS\NVNGX_DLSSG.DLL"]);
+        assert_eq!(dlssg_among(&upper), Some(&upper[1]));
+    }
+
+    #[test]
+    fn of_two_modules_of_the_model_the_first_loaded_is_taken() {
+        let both = modules(&[
             r"C:\Larp\larp.exe",
-            r"C:\ProgramData\NVIDIA\NGX\models\NVNGX_DLSSG_310_9_16.DLL",
+            r"C:\Larp\bin\dlss\nvngx_dlssg.dll",
+            DOWNLOADED,
         ]);
-        assert_eq!(dlssg_among(&suffixed), Some(&suffixed[1]));
+        assert_eq!(dlssg_among(&both), Some(&both[1]));
+        let other_way = modules(&[DOWNLOADED, r"C:\Larp\bin\dlss\nvngx_dlssg.dll"]);
+        assert_eq!(dlssg_among(&other_way), Some(&other_way[0]));
+    }
+
+    #[test]
+    fn a_model_ngx_downloaded_is_found_by_its_folder() {
+        let stored = modules(&[r"C:\Larp\larp.exe", DOWNLOADED]);
+        assert_eq!(dlssg_among(&stored), Some(&stored[1]));
+        // The other slash, another case.
+        let slashed =
+            modules(&["C:/ProgramData/NVIDIA/NGX/Models/DLSSG/versions/3/files/160_E658700.bin"]);
+        assert_eq!(dlssg_among(&slashed), Some(&slashed[0]));
     }
 
     #[test]
@@ -685,32 +805,75 @@ mod dlssg_version_tests {
             r"C:\Larp\bin\dlss\nvngx_dlss.dll",
             r"C:\Larp\bin\dlss\nvngx_dlssd.dll",
             r"C:\Windows\System32\_nvngx.dll",
-            // The name in a folder's, and not at the start of a file's.
+            // Other features' models in NGX's store.
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssd\versions\0\files\160_E658703.bin",
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20318480\files\160_E658700.bin",
+            // The names in a folder's or a file's, not where they count.
             r"C:\nvngx_dlssg\sl.dlss_g.dll",
             r"C:\Larp\mods\my_nvngx_dlssg.dll",
+            r"C:\dlssg\models\other.dll",
+            r"C:\Larp\models\dlssg",
         ]);
         assert_eq!(dlssg_among(&others), None);
         assert_eq!(dlssg_among(&[]), None);
     }
 
-    fn loaded(name: &str, version: Option<[u16; 4]>) -> LoadedDlssg {
-        LoadedDlssg {
-            name: name.to_owned(),
-            version,
-        }
+    #[test]
+    fn the_stores_version_folder_is_read_from_the_path() {
+        assert_eq!(
+            store_version(Path::new(DOWNLOADED)).as_deref(),
+            Some("20318480")
+        );
+        assert_eq!(
+            store_version(Path::new(r"D:\ngx\models\dlssg\160_E658700.bin")).as_deref(),
+            Some("unknown")
+        );
+        assert_eq!(
+            store_version(Path::new(r"C:\Larp\bin\dlss\nvngx_dlssg.dll")),
+            None
+        );
+        assert_eq!(
+            store_version(Path::new(
+                r"C:\NGX\models\dlssd\versions\0\files\160_E658703.bin"
+            )),
+            None
+        );
+    }
+
+    fn loaded(path: &str, version: Option<[u16; 4]>) -> Dlssg {
+        Dlssg::Loaded(LoadedDlssg::of(Path::new(path), version))
     }
 
     #[test]
     fn the_loaded_module_is_the_one_whose_version_is_said_to_be_in_use() {
-        let module = loaded("nvngx_dlssg_310.dll", Some([310, 2, 1, 0]));
-        let said = dlssg_version_said(Some(&module), Some([310, 9, 16, 0]));
-        assert_eq!(said, "the loaded nvngx_dlssg_310.dll is version 310.2.1.0");
+        let module = loaded(r"C:\Larp\bin\dlss\nvngx_dlssg.dll", Some([310, 2, 1, 0]));
+        for early in [false, true] {
+            let said = dlssg_version_said(&module, Some([310, 9, 16, 0]), early);
+            assert_eq!(said, "the loaded nvngx_dlssg.dll is version 310.2.1.0");
+        }
+    }
+
+    #[test]
+    fn a_downloaded_model_is_said_with_its_version_folder() {
+        let said = dlssg_version_said(&loaded(DOWNLOADED, Some([310, 9, 16, 0])), None, false);
+        assert_eq!(
+            said,
+            r"the loaded 160_E658700.bin (NGX's models\dlssg\versions\20318480) is version 310.9.16.0"
+        );
+        let said = dlssg_version_said(&loaded(DOWNLOADED, None), Some([310, 2, 1, 0]), false);
+        assert_eq!(
+            said,
+            r"160_E658700.bin (NGX's models\dlssg\versions\20318480) is loaded, and its version could not be read"
+        );
     }
 
     #[test]
     fn a_loaded_module_that_cannot_be_read_is_still_said_to_be_loaded() {
-        let module = loaded("nvngx_dlssg.dll", None);
-        let said = dlssg_version_said(Some(&module), Some([310, 9, 16, 0]));
+        let said = dlssg_version_said(
+            &loaded(r"C:\Larp\bin\dlss\nvngx_dlssg.dll", None),
+            Some([310, 9, 16, 0]),
+            false,
+        );
         assert_eq!(
             said,
             "nvngx_dlssg.dll is loaded, and its version could not be read"
@@ -718,34 +881,152 @@ mod dlssg_version_tests {
     }
 
     #[test]
-    fn the_folders_file_is_said_to_be_a_candidate_on_disk_only() {
-        let said = dlssg_version_said(None, Some([310, 9, 16, 0]));
+    fn a_miss_says_what_was_looked_for_and_the_folders_file_is_a_candidate_only() {
+        let said = dlssg_version_said(&Dlssg::Absent, Some([310, 9, 16, 0]), false);
         assert_eq!(
             said,
-            "no nvngx_dlssg module is loaded; the nvngx_dlssg.dll on disk in the model folder is version 310.9.16.0, \
-             a candidate only, not necessarily what NGX runs"
+            r"no loaded module is named nvngx_dlssg* or is in a models\dlssg folder; the nvngx_dlssg.dll on disk in the model folder is version 310.9.16.0, a candidate only, not necessarily what NGX runs"
         );
     }
 
     #[test]
-    fn no_file_found_is_said_so() {
-        let said = dlssg_version_said(None, None);
+    fn a_miss_before_a_feature_is_made_says_the_model_may_not_be_loaded_yet() {
+        let said = dlssg_version_said(&Dlssg::Absent, None, true);
         assert_eq!(
             said,
-            "no nvngx_dlssg module is loaded and no nvngx_dlssg.dll is in the model folder: its version is not known"
+            r"no loaded module is named nvngx_dlssg* or is in a models\dlssg folder (asked before a feature is made: the model may not be loaded yet), and no nvngx_dlssg.dll is in the model folder: its version is not known"
         );
+        assert!(!dlssg_version_said(&Dlssg::Absent, None, false).contains("not be loaded yet"));
+    }
+
+    #[test]
+    fn a_list_that_could_not_be_read_is_not_said_to_show_no_module() {
+        for early in [false, true] {
+            let said = dlssg_version_said(&Dlssg::Unlisted, Some([310, 9, 16, 0]), early);
+            assert!(
+                said.starts_with(
+                    "the list of loaded modules could not be read; the nvngx_dlssg.dll on disk"
+                ),
+                "{said}"
+            );
+            assert!(!said.contains("no loaded module"), "{said}");
+        }
+        assert_eq!(
+            dlssg_version_said(&Dlssg::Unlisted, None, false),
+            "the list of loaded modules could not be read, and no nvngx_dlssg.dll is in the model folder: its version is not known"
+        );
+    }
+
+    const RELEASED: &str = r"C:\Larp\bin\dlss\nvngx_dlssg.dll";
+    const IN_FOLDER: &str = r"D:\models\nvngx_dlssg.dll";
+
+    /// [`dlssg_report`] with files of the versions given, and the files it read.
+    fn report(
+        modules: Option<&[&str]>,
+        folder: Option<&str>,
+        files: &[(&str, [u16; 4])],
+    ) -> (String, Vec<String>) {
+        let read = std::cell::RefCell::new(Vec::new());
+        let listed = modules.map(self::modules);
+        let said = dlssg_report(
+            listed.as_deref(),
+            folder.map(Path::new),
+            |file| {
+                read.borrow_mut().push(file.to_string_lossy().into_owned());
+                let (_, version) = files.iter().find(|(path, _)| Path::new(path) == file)?;
+                Some(fixed(0x0001_0000, *version))
+            },
+            false,
+        );
+        (said, read.into_inner())
+    }
+
+    #[test]
+    fn the_loaded_modules_own_file_is_read_and_the_folders_is_not() {
+        let files = [(RELEASED, [310, 2, 1, 0]), (IN_FOLDER, [310, 9, 16, 0])];
+        let (said, read) = report(
+            Some(&[r"C:\Larp\larp.exe", RELEASED]),
+            Some(r"D:\models"),
+            &files,
+        );
+        // The file's name, without its folder.
+        assert_eq!(said, "the loaded nvngx_dlssg.dll is version 310.2.1.0");
+        assert_eq!(read, [RELEASED]);
+    }
+
+    #[test]
+    fn the_folders_file_is_read_only_where_no_module_is_the_models() {
+        let files = [(RELEASED, [310, 2, 1, 0]), (IN_FOLDER, [310, 9, 16, 0])];
+        let (said, read) = report(Some(&[r"C:\Larp\larp.exe"]), Some(r"D:\models"), &files);
+        assert!(
+            said.starts_with("no loaded module is named nvngx_dlssg*"),
+            "{said}"
+        );
+        assert!(
+            said.contains("on disk in the model folder is version 310.9.16.0, a candidate only"),
+            "{said}"
+        );
+        assert_eq!(read, [IN_FOLDER]);
+        // And where the modules could not be listed.
+        let (said, read) = report(None, Some(r"D:\models"), &files);
+        assert!(
+            said.starts_with("the list of loaded modules could not be read; "),
+            "{said}"
+        );
+        assert!(said.contains("is version 310.9.16.0"), "{said}");
+        assert_eq!(read, [IN_FOLDER]);
+    }
+
+    #[test]
+    fn a_loaded_module_whose_file_cannot_be_read_does_not_take_the_folders_version() {
+        let (said, read) = report(
+            Some(&[RELEASED]),
+            Some(r"D:\models"),
+            &[(IN_FOLDER, [310, 9, 16, 0])],
+        );
+        assert_eq!(
+            said,
+            "nvngx_dlssg.dll is loaded, and its version could not be read"
+        );
+        assert_eq!(read, [RELEASED]);
+    }
+
+    #[test]
+    fn without_a_model_folder_no_file_is_read_for_a_miss() {
+        let (said, read) = report(Some(&[r"C:\Larp\larp.exe"]), None, &[]);
+        assert!(
+            said.ends_with(
+                "and no nvngx_dlssg.dll is in the model folder: its version is not known"
+            ),
+            "{said}"
+        );
+        assert!(read.is_empty(), "{read:?}");
+    }
+
+    #[test]
+    fn of_two_modules_of_the_model_the_first_loaded_is_reported() {
+        let files = [(RELEASED, [310, 2, 1, 0]), (DOWNLOADED, [310, 9, 16, 0])];
+        let (said, read) = report(Some(&[DOWNLOADED, RELEASED]), None, &files);
+        assert_eq!(
+            said,
+            r"the loaded 160_E658700.bin (NGX's models\dlssg\versions\20318480) is version 310.9.16.0"
+        );
+        assert_eq!(read, [DOWNLOADED]);
     }
 
     /// Whatever this process and its environment have, something is said of the model.
     #[test]
     fn something_is_said_of_this_process() {
-        let said = dlssg_version();
-        assert!(said.contains("nvngx_dlssg"), "{said}");
+        for early in [false, true] {
+            let said = dlssg_version(early);
+            assert!(said.contains("nvngx_dlssg"), "{said}");
+        }
     }
 
     #[test]
     fn this_process_lists_its_program_and_the_systems_library() {
         let names: Vec<String> = loaded_modules()
+            .expect("a list")
             .iter()
             .filter_map(|module| Some(module.file_name()?.to_string_lossy().to_ascii_lowercase()))
             .collect();
@@ -756,7 +1037,7 @@ mod dlssg_version_tests {
     #[test]
     fn a_missing_most_count_is_noted_with_the_models_version() {
         let note = count_note(None, true, || {
-            "the nvngx_dlssg.dll loaded is version 310.2.1.0".to_owned()
+            "the loaded nvngx_dlssg.dll is version 310.2.1.0".to_owned()
         })
         .expect("a note");
         assert!(
@@ -771,7 +1052,7 @@ mod dlssg_version_tests {
         );
         assert!(
             note.ends_with(
-                "in the model folder LARP_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
+                "in the model folder LARP_DLSS_PATH; the loaded nvngx_dlssg.dll is version 310.2.1.0"
             ),
             "{note}"
         );
@@ -1886,12 +2167,12 @@ mod give_up_tests {
     #[test]
     fn what_to_try_is_said_for_dlss_with_the_models_version_and_the_other_generators() {
         let said = to_try(Generator::Dlss, true, || {
-            "the nvngx_dlssg.dll loaded is version 310.2.1.0".to_owned()
+            "the loaded nvngx_dlssg.dll is version 310.2.1.0".to_owned()
         })
         .expect("advice");
         assert!(
             said.starts_with(
-                "another version of nvngx_dlssg.dll in the model folder LARP_DLSS_PATH (the nvngx_dlssg.dll loaded \
+                "another version of nvngx_dlssg.dll in the model folder LARP_DLSS_PATH (the loaded nvngx_dlssg.dll \
                  is version 310.2.1.0), or another generator"
             ),
             "{said}"
@@ -2336,11 +2617,9 @@ pub(crate) fn present(
                     generator,
                     format_args!("{}", failures_in_a_row(&why)),
                     || {
-                        to_try(
-                            generator,
-                            crate::dlss::model_folder().is_some(),
-                            dlssg_version,
-                        )
+                        to_try(generator, crate::dlss::model_folder().is_some(), || {
+                            dlssg_version(false)
+                        })
                     },
                 );
             }

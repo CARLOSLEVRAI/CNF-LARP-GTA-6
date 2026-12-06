@@ -835,7 +835,7 @@ impl Xma {
             },
         });
         drop(voice);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     fn disable(&self, index: u32) {
@@ -888,15 +888,28 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
+    /// lock between blocks. Reuse the worker's list between passes. (The
+    /// decoder threads call `pump_shard`; this is the one-thread pass the
+    /// tests drive.)
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_shard(busy, 0, 1);
+    }
+
+    /// `pump` over the share of the contexts one of `shards` decoder threads
+    /// fills (`shard_indices`): with `LARP_XMA_THREADS` above one, no context
+    /// is filled by two threads, and each share keeps the one-block-per-round
+    /// order. A slot's `voice` and `ring` locks are its own, and the title's
+    /// commands already take them from other threads, so the shares need
+    /// nothing more between them.
+    fn pump_shard(&self, busy: &mut Vec<u32>, shard: usize, shards: usize) {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        busy.extend(shard_indices(self.slots.len(), shard, shards));
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -916,9 +929,16 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(active, shard, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
+}
+
+/// The contexts, of `len`, that decoder thread `shard` of `shards` fills:
+/// those whose index is `shard` modulo `shards` (all of them for one thread).
+fn shard_indices(len: usize, shard: usize, shards: usize) -> impl Iterator<Item = u32> {
+    let shards = shards.max(1);
+    (0..len as u32).filter(move |&index| index as usize % shards == shard)
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -1150,45 +1170,83 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
+/// Starts the decoding threads on the first enabled voice, and has the one
+/// that fills context `index` fill rings now: a voice just enabled or read
+/// from. The threads run at `LARP_XMA_PRIORITY=<-2..2>` (not given: above
+/// normal). The GPU's helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("larp XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+///
+/// `LARP_XMA_THREADS=<1..16>` (not given: 1, one thread for every context)
+/// splits the contexts between that many threads (`xma_threads`).
+fn wake_decoder(index: u32) {
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    let decoders = DECODERS.get_or_init(|| {
+        let priority = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        let threads = xma_threads();
+        tracing::info!(priority, threads, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        (0..threads).map(|shard| spawn_decoder(shard, threads, priority)).collect()
+    });
+    decoders[index as usize % decoders.len()].unpark();
+}
+
+/// Decoder threads: `LARP_XMA_THREADS=<1..16>`, 1 when not given. One
+/// thread decodes every voice in turn, and on a CPU of many slower cores it
+/// can fall behind when many voices play at once (robotic, stuttering
+/// audio) while other cores stay idle; more threads each fill their own
+/// share of the contexts (`shard_indices`).
+fn xma_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("LARP_XMA_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(1, |n| n.clamp(1, 16))
+    })
+}
+
+/// One decoder thread: fills its share of the contexts each time it is
+/// woken, and at least every 2 ms. Named as before when it is the only one.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn spawn_decoder(shard: usize, shards: usize, priority: i32) -> std::thread::Thread {
+    let name = if shards == 1 {
+        "larp XMA decoder".to_string()
+    } else {
+        format!("larp XMA decoder {shard}")
+    };
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            #[cfg(windows)]
+            if priority != 0 {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            }
+            let mut busy = Vec::new();
+            loop {
+                #[cfg(feature = "diagnostics")]
+                if shard == 0 {
+                    voice_log(&xma());
+                }
+                xma().pump_shard(&mut busy, shard, shards);
+                // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                std::thread::park_timeout(std::time::Duration::from_millis(2));
+            }
         })
-        .unpark();
+        .map_or_else(
+            |error| {
+                tracing::error!(shard, %error, "XMA decoder thread did not start");
+                std::thread::current()
+            },
+            |handle| handle.thread().clone(),
+        )
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -2204,6 +2262,25 @@ mod tests {
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
         ApuFree(input);
+    }
+
+    /// Every context is filled by exactly one decoder thread, whatever the
+    /// number of threads; a single thread fills all of them, in order.
+    #[test]
+    fn decoder_threads_share_every_context_once() {
+        for len in [0usize, 1, 7, 256] {
+            for shards in 1..=16usize {
+                let mut seen = vec![0u32; len];
+                for shard in 0..shards {
+                    for index in shard_indices(len, shard, shards) {
+                        seen[index as usize] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|&n| n == 1), "{len} contexts, {shards} threads");
+            }
+        }
+        assert!(shard_indices(5, 0, 1).eq(0..5));
+        assert!(shard_indices(5, 0, 0).eq(0..5), "no threads is taken as one");
     }
 
     #[test]

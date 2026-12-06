@@ -60,8 +60,9 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
-/// Largest thread-local read/write scratch buffer retained between requests.
-const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+/// Largest thread-local read/write scratch buffer retained between requests
+/// (8 MiB payload plus header/path headroom so exact 8 MiB records stay retained).
+const SCRATCH_RETAIN_CAP: usize = (8 << 20) + (64 << 10);
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
@@ -692,13 +693,26 @@ impl Wanted<'_> {
     /// handle on the data file and reusable scratch buffer.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
         let need = loc.record_len() as usize;
+        let retainable = need <= SCRATCH_RETAIN_CAP;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
-            let mut record = std::mem::take(&mut reader.scratch);
+            // Leave the thread's warm scratch untouched on oversized outliers so
+            // a single >8 MiB read does not evict the retained buffer.
+            let mut record = if retainable {
+                std::mem::take(&mut reader.scratch)
+            } else {
+                Vec::new()
+            };
             let Some(file) = reader.file_for(&store.data) else {
-                reader.return_scratch(record);
+                if retainable {
+                    reader.return_scratch(record);
+                }
                 return (Vec::new(), None);
             };
+            if record.capacity() < need {
+                record.clear();
+                record.reserve_exact(need);
+            }
             if record.len() < need {
                 record.resize(need, 0);
             }
@@ -960,11 +974,14 @@ mod tests {
         let file = fake_file("G:\\data\\mips.rpf");
 
         let normal = vec![0x5Au8; 256 << 10];
+        let upper = vec![0x3Cu8; 8 << 20];
         let outlier = vec![0xA5u8; SCRATCH_RETAIN_CAP + 4096];
         let e_normal = make_entry(&file, 0x100, normal.clone());
+        let e_upper = make_entry(&file, 0x180, upper.clone());
         let e_outlier = make_entry(&file, 0x200, outlier.clone());
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &e_normal, &mut write_buf).expect("write normal");
+        append_entry(&store, &mut files, &e_upper, &mut write_buf).expect("write 8MiB");
         append_entry(&store, &mut files, &e_outlier, &mut write_buf).expect("write outlier");
 
         READER.with(|c| c.borrow_mut().scratch.clear());
@@ -983,16 +1000,36 @@ mod tests {
         };
         assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
 
+        // Exact 8 MiB payload (+ record header/path) must also fit in SCRATCH_RETAIN_CAP and reuse.
+        let w_upper = Wanted { key: e_upper.key, file: &file };
+        let upper_ptr1 = {
+            let s = w_upper.get_from(&store).expect("first 8MiB read");
+            assert_eq!(s.bytes(), upper.as_slice());
+            assert!(s.record.capacity() <= SCRATCH_RETAIN_CAP);
+            s.record.as_ptr() as usize
+        };
+        let upper_ptr2 = {
+            let s = w_upper.get_from(&store).expect("second 8MiB read");
+            assert_eq!(s.bytes(), upper.as_slice());
+            s.record.as_ptr() as usize
+        };
+        assert_eq!(upper_ptr1, upper_ptr2, "8 MiB payload must reuse retained TLS scratch");
+
         let w_outlier = Wanted { key: e_outlier.key, file: &file };
         {
             let s = w_outlier.get_from(&store).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
             assert!(s.record.capacity() > SCRATCH_RETAIN_CAP);
         }
+        let retained_ptr = READER.with(|c| c.borrow().scratch.as_ptr() as usize);
         let retained_cap = READER.with(|c| c.borrow().scratch.capacity());
         assert!(
             retained_cap <= SCRATCH_RETAIN_CAP,
             "oversized buffer ({retained_cap}) must not be retained in TLS"
+        );
+        assert_eq!(
+            retained_ptr, upper_ptr1,
+            "oversized outlier must not evict the thread's warm <=8 MiB scratch buffer"
         );
     }
 
@@ -1087,132 +1124,151 @@ mod tests {
         let store = Store::new(&dir.0, 256 << 20);
         let mut files = load(&store, &dir.0).expect("load store");
         let file = fake_file("G:\\data\\bench.rpf");
-
-        // 1. Read benchmark: 512 KiB entry, 1,000 hits (512 MiB total).
-        let payload_len = 512 << 10;
-        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
-        let entry = make_entry(&file, 0x1000, payload);
         let mut write_buf = Vec::new();
-        append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
-        let loc = store.index.read().unwrap()[&entry.key];
-        let wanted = Wanted { key: entry.key, file: &file };
-        let iters = 1000usize;
 
-        // Baseline read (old implementation: fresh `vec![0u8; need]` every hit).
-        let reader_file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&store.data)
-            .expect("open data");
-        let start = RECORD_HEAD + loc.path_len as usize;
-        let need = loc.record_len() as usize;
-        let t0 = Instant::now();
-        let mut sink = 0u64;
-        for _ in 0..iters {
-            let mut record = vec![0u8; need];
-            read_all_at(&reader_file, &mut record, loc.offset).unwrap();
-            assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
-            sink = sink.wrapping_add(u64::from(record[start]));
-        }
-        let old_read = t0.elapsed();
+        // 1. Read benchmarks: 512 KiB and 8 MiB (upper end of TLS retention cap).
+        let mut run_read_bench = |label: &str, offset_tag: u64, payload_len: usize, iters: usize, threads: usize, per_thread: usize| {
+            let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+            let entry = make_entry(&file, offset_tag, payload);
+            append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
+            let loc = store.index.read().unwrap()[&entry.key];
+            let wanted = Wanted { key: entry.key, file: &file };
 
-        // Optimized read (reused thread-local scratch buffer).
-        let _ = wanted.get_from(&store).expect("warmup");
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            let s = wanted.get_from(&store).expect("hit");
-            sink = sink.wrapping_add(u64::from(s.bytes()[0]));
-        }
-        let new_read = t1.elapsed();
-
-        // 1b. Concurrent read benchmark: 8 worker threads x 250 hits x 512 KiB (1000 MiB total).
-        let threads = 8usize;
-        let per_thread = 250usize;
-        let t_mt_old = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let f = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                        .open(&store.data)
-                        .expect("open data");
-                    let mut local = 0u64;
-                    for _ in 0..per_thread {
-                        let mut record = vec![0u8; need];
-                        read_all_at(&f, &mut record, loc.offset).unwrap();
-                        assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
-                        local = local.wrapping_add(u64::from(record[start]));
-                    }
-                    std::hint::black_box(local);
-                });
+            let reader_file = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&store.data)
+                .expect("open data");
+            let start = RECORD_HEAD + loc.path_len as usize;
+            let need = loc.record_len() as usize;
+            let t0 = Instant::now();
+            let mut sink = 0u64;
+            for _ in 0..iters {
+                let mut record = vec![0u8; need];
+                read_all_at(&reader_file, &mut record, loc.offset).unwrap();
+                assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+                sink = sink.wrapping_add(u64::from(record[start]));
             }
-        });
-        let old_mt_read = t_mt_old.elapsed();
+            let old_read = t0.elapsed();
 
-        let t_mt_new = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let w = Wanted { key: entry.key, file: &file };
-                    let mut local = 0u64;
-                    for _ in 0..per_thread {
-                        let st = w.get_from(&store).expect("hit");
-                        local = local.wrapping_add(u64::from(st.bytes()[0]));
-                    }
-                    std::hint::black_box(local);
-                });
+            let _ = wanted.get_from(&store).expect("warmup");
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let s = wanted.get_from(&store).expect("hit");
+                sink = sink.wrapping_add(u64::from(s.bytes()[0]));
             }
-        });
-        let new_mt_read = t_mt_new.elapsed();
+            let new_read = t1.elapsed();
 
-        // 2. Fair write benchmark (including index insert in both): 500 x 64 KiB + 1000 x 4 KiB.
+            let t_mt_old = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let f = OpenOptions::new()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                            .open(&store.data)
+                            .expect("open data");
+                        let mut local = 0u64;
+                        for _ in 0..per_thread {
+                            let mut record = vec![0u8; need];
+                            read_all_at(&f, &mut record, loc.offset).unwrap();
+                            assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+                            local = local.wrapping_add(u64::from(record[start]));
+                        }
+                        std::hint::black_box(local);
+                    });
+                }
+            });
+            let old_mt_read = t_mt_old.elapsed();
+
+            let t_mt_new = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let w = Wanted { key: entry.key, file: &file };
+                        let _ = w.get_from(&store).expect("warmup");
+                        let mut local = 0u64;
+                        for _ in 0..per_thread {
+                            let st = w.get_from(&store).expect("hit");
+                            local = local.wrapping_add(u64::from(st.bytes()[0]));
+                        }
+                        std::hint::black_box(local);
+                    });
+                }
+            });
+            let new_mt_read = t_mt_new.elapsed();
+
+            let read_mb = (iters * payload_len) as f64 / (1024.0 * 1024.0);
+            let mt_read_mb = (threads * per_thread * payload_len) as f64 / (1024.0 * 1024.0);
+            std::hint::black_box(sink);
+            eprintln!(
+                "read {label} 1T ({read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x\n\
+                 read {label} {threads}T ({mt_read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",
+                old_read.as_secs_f64() * 1e3,
+                read_mb / old_read.as_secs_f64(),
+                new_read.as_secs_f64() * 1e3,
+                read_mb / new_read.as_secs_f64(),
+                old_read.as_secs_f64() / new_read.as_secs_f64(),
+                old_mt_read.as_secs_f64() * 1e3,
+                mt_read_mb / old_mt_read.as_secs_f64(),
+                new_mt_read.as_secs_f64() * 1e3,
+                mt_read_mb / new_mt_read.as_secs_f64(),
+                old_mt_read.as_secs_f64() / new_mt_read.as_secs_f64(),
+            );
+        };
+
+        run_read_bench("512KiB", 0x1000, 512 << 10, 1000, 8, 250);
+        run_read_bench("8MiB", 0x2000, 8 << 20, 100, 8, 32);
+
+        // 2. Fair write benchmark (same Entry payloads and RwLock index insert in both):
+        //    1000 x 4 KiB (merged single-write path) + 500 x 64 KiB (two-write path > WRITE_MERGE_MAX).
         let run_write_bench = |label: &str, count: usize, bytes_len: usize| {
             let chunk = vec![0x42u8; bytes_len];
+            let entries: Vec<Entry> = (0..count)
+                .map(|i| make_entry(&file, (i as u64 + 1) * 0x10000, chunk.clone()))
+                .collect();
+
             let dir_old = TempDir::new(&format!("bench-old-{label}"));
             let store_old = Store::new(&dir_old.0, 256 << 20);
             let mut files_old = load(&store_old, &dir_old.0).expect("load old");
-            let mut old_index: HashMap<u64, Loc> = HashMap::new();
+            let old_index: RwLock<HashMap<u64, Loc>> = RwLock::new(HashMap::new());
             let t2 = Instant::now();
-            for i in 0..count {
-                let key = fake_key(&file, (i as u64 + 1) * 0x10000, chunk.len() as u32);
-                let h = fnv(&key.0);
+            for e in &entries {
+                let bytes = e.bytes.0.as_slice();
+                let h = fnv(&e.key.0);
                 let loc = Loc {
                     offset: files_old.data_end,
-                    path_len: file.path.len() as u32,
-                    len: chunk.len() as u32,
-                    crc: zlib_rs::crc32::crc32(0, &chunk),
+                    path_len: e.path.len() as u32,
+                    len: bytes.len() as u32,
+                    crc: zlib_rs::crc32::crc32(0, bytes),
                 };
-                let mut head = Vec::with_capacity(RECORD_HEAD + file.path.len());
+                let mut head = Vec::with_capacity(RECORD_HEAD + e.path.len());
                 head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
                 head.extend_from_slice(&loc.path_len.to_le_bytes());
-                head.extend_from_slice(&key.0);
-                head.extend_from_slice(file.path.as_bytes());
+                head.extend_from_slice(&e.key.0);
+                head.extend_from_slice(e.path.as_bytes());
                 let mut rec = Vec::with_capacity(INDEX_RECORD);
-                rec.extend_from_slice(&key.0);
+                rec.extend_from_slice(&e.key.0);
                 rec.extend_from_slice(&loc.offset.to_le_bytes());
                 for w in [loc.path_len, loc.len, loc.crc] {
                     rec.extend_from_slice(&w.to_le_bytes());
                 }
                 rec.extend_from_slice(&zlib_rs::crc32::crc32(0, &rec).to_le_bytes());
                 write_all_at(&files_old.data, &head, loc.offset).unwrap();
-                write_all_at(&files_old.data, &chunk, loc.offset + head.len() as u64).unwrap();
+                write_all_at(&files_old.data, bytes, loc.offset + head.len() as u64).unwrap();
                 write_all_at(&files_old.index, &rec, files_old.index_end).unwrap();
                 files_old.data_end += loc.record_len();
                 files_old.index_end += INDEX_RECORD as u64;
-                old_index.insert(h, loc);
+                old_index.write().unwrap().insert(h, loc);
             }
             let old_write = t2.elapsed();
 
             let dir_new = TempDir::new(&format!("bench-new-{label}"));
             let store_new = Store::new(&dir_new.0, 256 << 20);
             let mut files_new = load(&store_new, &dir_new.0).expect("load new");
-            let entries_new: Vec<Entry> = (0..count)
-                .map(|i| make_entry(&file, (i as u64 + 1) * 0x10000, chunk.clone()))
-                .collect();
             let mut wbuf = Vec::new();
             let t3 = Instant::now();
-            for e in &entries_new {
+            for e in &entries {
                 append_entry(&store_new, &mut files_new, e, &mut wbuf).unwrap();
             }
             let new_write = t3.elapsed();
@@ -1227,23 +1283,6 @@ mod tests {
             );
         };
 
-        let read_mb = (iters * payload_len) as f64 / (1024.0 * 1024.0);
-        let mt_read_mb = (threads * per_thread * payload_len) as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "sink={sink}\n\
-             read 1T ({read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x\n\
-             read 8T ({mt_read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",
-            old_read.as_secs_f64() * 1e3,
-            read_mb / old_read.as_secs_f64(),
-            new_read.as_secs_f64() * 1e3,
-            read_mb / new_read.as_secs_f64(),
-            old_read.as_secs_f64() / new_read.as_secs_f64(),
-            old_mt_read.as_secs_f64() * 1e3,
-            mt_read_mb / old_mt_read.as_secs_f64(),
-            new_mt_read.as_secs_f64() * 1e3,
-            mt_read_mb / new_mt_read.as_secs_f64(),
-            old_mt_read.as_secs_f64() / new_mt_read.as_secs_f64(),
-        );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
     }

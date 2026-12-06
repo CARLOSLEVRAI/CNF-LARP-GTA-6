@@ -1074,12 +1074,10 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        // A painted picture waits (not drawn) while its blend pass is being made.
-        let painted = matches!(
-            SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
-            Some((_, super::Content::Painted(_)))
-        );
-        if painted && super::blend::pending(format) {
+        // The loader's line waits (not drawn) while its blend pass is being made;
+        // every other place makes the pass as it always has.
+        let line = matches!(place, Place::LoaderText | Place::LoaderTextRight);
+        if line && super::blend::pending(format) {
             return None;
         }
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {

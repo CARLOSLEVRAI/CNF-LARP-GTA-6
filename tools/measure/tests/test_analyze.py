@@ -500,6 +500,23 @@ class AnalyzeTests(unittest.TestCase):
         with mock.patch.object(analyze, "_run", side_effect=RuntimeError("boom")):
             self.assertEqual(analyze.main(["--summary", "missing.summary.json"]), 2)
 
+    def test_real_jsonschema_if_available(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is not installed")
+        cases = [
+            ("pass", {}),
+            ("fail", {"log_text": support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"}),
+            ("inconclusive", {"omit": ("csv",)}),
+        ]
+        schema = support.load_schema()
+        validator = jsonschema.Draft202012Validator(schema)
+        for name, kwargs in cases:
+            with self.subTest(case=name):
+                code, report, _, paths = self.run_case(**kwargs)
+                validator.validate(json.loads(paths["report"].read_text(encoding="utf-8")))
+
     # -- schema ---------------------------------------------------------------------
 
     def test_schema_validation_for_all_statuses(self):

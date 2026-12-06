@@ -1,5 +1,5 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`.
-//! Known Windows profile paths are redacted; review the archive before sharing.
+//! Known Windows profile and Unix home paths are redacted; review before sharing.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,16 +8,65 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-fn sanitize_text(input: &str) -> String {
+fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(needle.len())
+        .position(|candidate| candidate.eq_ignore_ascii_case(needle.as_bytes()))
+    {
+        let end = at + needle.len();
+        out.push_str(&rest[..at]);
+        out.push_str(replacement);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sanitize_text_with_paths(
+    input: &str,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+    home: Option<&str>,
+) -> String {
     let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+
+    if let Some(profile) = userprofile.filter(|path| !path.is_empty()) {
+        for path in [
+            profile.to_owned(),
+            profile.replace('\\', "/"),
+            profile.replace('/', "\\"),
+        ] {
+            out = replace_ascii_case_insensitive(&out, &path, "<user>");
         }
     }
+
+    if let Some(user) = username.filter(|name| name.len() >= 2) {
+        for prefix in [r"C:\Users\", "C:/Users/"] {
+            out = replace_ascii_case_insensitive(&out, &format!("{prefix}{user}"), "<user>");
+        }
+    }
+
+    if let Some(path) = home.filter(|path| !path.is_empty()) {
+        out = out.replace(path, "<home>");
+    }
+
     out
+}
+
+fn sanitize_text(input: &str) -> String {
+    sanitize_text_with_paths(
+        input,
+        std::env::var("USERNAME").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
 }
 
 fn is_log_file(path: &Path) -> bool {
@@ -125,6 +174,24 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod redaction_tests {
+    use super::sanitize_text_with_paths;
+
+    #[test]
+    fn redacts_windows_profile_paths_without_case_assumptions() {
+        let input = r"C:\Users\Vanya\logs c:\users\VANYA\more C:/Users/vanya/x";
+        let clean = sanitize_text_with_paths(input, Some("vanya"), Some(r"C:\Users\Vanya"), None);
+        assert_eq!(clean, r"<user>\logs <user>\more <user>/x");
+    }
+
+    #[test]
+    fn redacts_the_current_unix_home_path() {
+        let clean = sanitize_text_with_paths("/home/vanya/logs", None, None, Some("/home/vanya"));
+        assert_eq!(clean, "<home>/logs");
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -138,7 +205,7 @@ pub fn run() -> Result<()> {
         }
     };
 
-    // 1. logs\*.log beside larp
+    // 1. logs\*.log and play.err beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
@@ -199,6 +266,10 @@ pub fn run() -> Result<()> {
     let kb = fs::metadata(&zip_path)
         .map_or(0, |m| m.len())
         .div_ceil(1024);
-    println!("Logs zipped ({kb} KB; known Windows profile paths redacted). Review for personal information before sharing: {}", zip_path.display());
+
+    println!(
+        "Logs zipped ({kb} KB; known Windows profile and Unix home paths redacted). Review for personal information before sharing: {}",
+        zip_path.display()
+    );
     Ok(())
 }

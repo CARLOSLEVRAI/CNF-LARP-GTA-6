@@ -517,6 +517,17 @@ class AnalyzeTests(unittest.TestCase):
                 code, report, _, paths = self.run_case(**kwargs)
                 validator.validate(json.loads(paths["report"].read_text(encoding="utf-8")))
 
+    def test_cpu_name_reads_cim(self):
+        from unittest import mock
+        result = mock.Mock(returncode=0, stdout="AMD Ryzen 7 5800X 8-Core Processor\n")
+        with mock.patch.object(analyze.subprocess, "run", return_value=result):
+            self.assertEqual(analyze._cpu_name(), "AMD Ryzen 7 5800X 8-Core Processor")
+
+    def test_cpu_name_falls_back_on_error(self):
+        from unittest import mock
+        with mock.patch.object(analyze.subprocess, "run", side_effect=OSError("no powershell")):
+            self.assertEqual(analyze._cpu_name(), analyze.platform.processor() or None)
+
     # -- schema ---------------------------------------------------------------------
 
     def test_schema_validation_for_all_statuses(self):

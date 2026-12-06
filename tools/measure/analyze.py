@@ -205,6 +205,26 @@ def _gpu_info() -> tuple[str | None, str | None]:
     return None, None
 
 
+def _cpu_name() -> str | None:
+    """Return the real processor name; platform.processor() is generic on Windows."""
+    try:
+        proc = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return platform.processor() or None
+
+
 def host_info() -> dict:
     gpu, driver = _gpu_info()
     windows_build = None
@@ -215,7 +235,7 @@ def host_info() -> dict:
     return {
         "gpu": gpu,
         "driver": driver,
-        "cpu": platform.processor() or None,
+        "cpu": _cpu_name(),
         "ram_bytes": _windows_ram_bytes(),
         "os": platform.platform(),
         "windows_build": windows_build,

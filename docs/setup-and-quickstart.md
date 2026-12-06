@@ -11,10 +11,10 @@ To run the game, you need **two things**:
 2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
 
 > [!WARNING]
-> **Do not run `larp.exe` in an empty folder!**
-> Downloading *only* `larp.exe` from GitHub Releases without the base Larp folder structure will fail immediately with:
+> **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
+> Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Always extract the base Larp package first, then copy the enhanced `larp.exe` into `Larp\bin\larp.exe` (overwriting the existing file).
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -26,13 +26,13 @@ Larp\
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop MFGUnlocker winmm.dll here)
+├── mfg\                  (optional — drop MFGUnlocker winmm.dll here; it also needs bin\streamline\)
 └── bin\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
-    ├── streamline\         (optional — Streamline DLLs for LARP_FG_BACKEND=streamline)
+    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
     ├── fsr\
     ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
     └── shader-replace\
@@ -61,8 +61,8 @@ With the Enhanced `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open
 
 *(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
 
-### Step 3 — Laptop / Dual-GPU Users: Force Dedicated GPU
-If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, Windows may route `larp.exe` to the integrated GPU, causing **`exit -1073740791` (`WaterTarget`)** on startup:
+### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
+Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
 1. Open **Windows Settings > System > Display > Graphics**.
 2. Click **Add desktop app** and select `Larp\bin\larp.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
@@ -91,13 +91,12 @@ your controller, keyboard, and mouse will immediately work!
 
 ---
 
-## 3. Updating GPU Drivers or `larp.exe` (Clearing Shader Cache)
+## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
-Whenever you:
-- Update your **NVIDIA or AMD GPU driver**, OR
-- Update `larp.exe` to a version with shader translator fixes (such as the **AMD `amdxc64` crash fix**),
-
-**delete the `Larp\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `Larp\cache` never touches your saves — saves live in `Larp\data`.)*
+- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
+- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
+- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
+- **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
 ---
 
@@ -151,14 +150,15 @@ Larp does not require an external launcher, but if you want to build and launch 
 
 ## 6. MFG Unlocker and Streamline DLSS Frame Generation
 
-Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards). The unlocker hooks NVIDIA Streamline, not larp's default NGX path, so **both** switches have to be set. Neither is on by default. (v1.1.1+; the Streamline backend was merged in #133.)
+Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards). The unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set them in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`):
+Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
 
 ```powershell
-$env:LARP_FG_BACKEND = 'streamline'
 $env:LARP_MFG_UNLOCKER = '1'
 ```
+
+You do not also have to set `LARP_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus the unlocker's `winmm.dll` are found, larp picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). Setting `LARP_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
 
 1. **Unlocker `winmm.dll`.** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these files that exists, before the D3D12 device or Streamline starts:
    - `<exe dir>\mfg\winmm.dll` (for example `Larp\bin\mfg\winmm.dll`)
@@ -168,7 +168,7 @@ $env:LARP_MFG_UNLOCKER = '1'
 
    Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that `winmm.dll` (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). This is not the same as a `winmm.dll` sitting next to `larp.exe`, which is a different delay-loaded proxy.
 
-2. **Streamline DLLs (NVIDIA-signed).** With `LARP_FG_BACKEND=streamline`, put all of these in one folder:
+2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
 
    The folder is `LARP_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LARP_DLSS_PATH` that holds `sl.interposer.dll`. larp checks the Authenticode signature of `sl.interposer.dll` before loading it (`LARP_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and larp's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
@@ -177,4 +177,4 @@ $env:LARP_MFG_UNLOCKER = '1'
 
 On some setups the unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch.
 
-`LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`. Unset, or any other value, keeps the default NGX backend (`ngx`), which the unlocker does not hook.
+`LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.

@@ -41,7 +41,7 @@ Larp\
 ## 2. Step-by-Step First Launch
 
 ### Step 1 — Point Larp to your game folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`. Do not add `game_dir` (or the game path) to `options.ini`: the game directory is configured only through `game-dir.txt`.
 
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.

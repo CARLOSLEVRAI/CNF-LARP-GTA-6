@@ -222,9 +222,11 @@ unsafe fn notch(owner: usize, player: usize) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize, log: bool) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if CALL_SITE + 5 > size {
         return;
     }
@@ -255,14 +257,27 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
         code.extend([0xff, 0xe0]);
         std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
         let mut old = 0;
-        VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
+        // The title's call is redirected only once the thunk can run: a call
+        // into a page left non-executable would fault on the next vehicle frame.
+        if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "R2 notch: not installed, the thunk page would not become executable"
+            );
+            return;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
         let rel = (page as isize - (base + CALL_SITE + 5) as isize) as i32;
         if VirtualProtect(site as _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            tracing::warn!("R2 notch: not installed, the call would not become writable");
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "R2 notch: not installed, the call would not become writable"
+            );
             return;
         }
         std::ptr::write_unaligned(site.add(1) as *mut i32, rel);
         VirtualProtect(site as _, 5, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), site as _, 5);
     }
     tracing::info!(
         "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer"

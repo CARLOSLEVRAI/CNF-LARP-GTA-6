@@ -700,17 +700,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    if frame == 0 {
-        // Reflex is not active: no frame number, no markers, no generation.
-        if wanted != 0 {
-            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
-        }
-        switch(functions, state, false, wanted, size);
-        return;
-    }
-    let Some(token) = frame_token(sl, index(frame)) else {
-        once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+    let Some(token) = token_or_stop(
+        frame,
+        wanted,
+        || frame_token(sl, index(frame)),
+        || switch(functions, state, false, wanted, size),
+    ) else {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -768,6 +763,25 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+}
+
+fn token_or_stop<T>(
+    frame: u64,
+    wanted: u32,
+    get_token: impl FnOnce() -> Option<T>,
+    stop: impl FnOnce(),
+) -> Option<T> {
+    if frame == 0 {
+        if wanted != 0 {
+            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+        }
+    } else if let Some(token) = get_token() {
+        return Some(token);
+    } else {
+        once!(warn, frame, "Streamline: no frame token");
+    }
+    stop();
+    None
 }
 
 fn tag_frame(set_constants: impl FnOnce() -> i32, set_tags: impl FnOnce() -> i32) -> bool {
@@ -927,5 +941,33 @@ mod tests {
         assert!(!tag_frame(|| -1, || panic!("must not submit tags if constants were refused")));
         assert!(!tag_frame(|| abi::RESULT_OK, || -1));
         assert!(tag_frame(|| abi::RESULT_OK, || abi::RESULT_OK));
+    }
+
+    #[test]
+    fn missing_token_disables_generation_until_a_later_valid_frame() {
+        unsafe extern "C" fn accept_options(
+            _viewport: *const abi::ViewportHandle,
+            options: *const abi::DlssgOptions,
+        ) -> i32 {
+            // SAFETY: `switch` passes its live options; report success for its on/off modes.
+            match unsafe { (*options).mode } {
+                abi::DLSSG_ON | abi::DLSSG_OFF => abi::RESULT_OK,
+                _ => -1,
+            }
+        }
+        let functions = Functions { dlssg_set_options: Some(accept_options), ..Functions::default() };
+        let mut state = State { on: true, generated: 1, most: 1, ..State::default() };
+        let size = [2560, 1440];
+        assert_eq!(
+            token_or_stop::<u32>(1, 1, || None, || switch(&functions, &mut state, false, 1, size)),
+            None,
+        );
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+
+        assert_eq!(token_or_stop(2, 1, || Some(2), || panic!("valid token must not stop generation")), Some(2));
+        switch(&functions, &mut state, true, 1, size);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
     }
 }

@@ -54,16 +54,10 @@ fn mfg_asked() -> bool {
     std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
 }
 
-/// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
-/// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders.
-fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return vec![explicit];
-    }
+/// Folders searched for an external MFG Unlocker when `LARP_MFG_UNLOCKER_DLL`
+/// is unset: beside `larp.exe`, the package root, and the usual LocalAppData
+/// installs (`larp\mfg`, Darner's `mfg` and `mfg-unlocker`).
+fn mfg_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -75,9 +69,26 @@ fn mfg_candidates() -> Vec<PathBuf> {
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("larp").join("mfg"));
+        dirs.push(local.join("larp").join("mfg-unlocker"));
         dirs.push(local.join("darner").join("mfg"));
+        // Darner's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
+        dirs.push(local.join("darner").join("mfg-unlocker"));
     }
-    dirs.into_iter()
+    dirs
+}
+
+/// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
+/// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
+/// folders from [`mfg_search_dirs`].
+fn mfg_candidates() -> Vec<PathBuf> {
+    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return vec![explicit];
+    }
+    mfg_search_dirs()
+        .into_iter()
         .flat_map(|dir| [dir.join("winmm.dll"), dir.join("MFGUnlocker.dll")])
         .collect()
 }
@@ -357,6 +368,40 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+#[cfg(test)]
+mod mfg_search_tests {
+    use super::*;
+
+    #[test]
+    fn search_dirs_include_darner_mfg_unlocker_layout() {
+        let dirs = mfg_search_dirs();
+        let has_suffix = |needle: &str| {
+            dirs.iter().any(|d| {
+                d.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| {
+                        w[0].eq_ignore_ascii_case("darner")
+                            && w[1].eq_ignore_ascii_case(needle)
+                    })
+            })
+        };
+        // Always look under LocalAppData when the env var is set (CI / Windows).
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            assert!(has_suffix("mfg"), "{dirs:?}");
+            assert!(has_suffix("mfg-unlocker"), "{dirs:?}");
+        }
+        assert!(
+            mfg_candidates().iter().any(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("MFGUnlocker.dll"))
+            }),
+            "candidates should name MFGUnlocker.dll: {dirs:?}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod fg_choice_tests {

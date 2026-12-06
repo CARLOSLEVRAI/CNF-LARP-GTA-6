@@ -1207,9 +1207,10 @@ const GTA5_PRESET: &[(&str, &str)] = &[
     ("move_left", "A"),
     ("move_right", "D"),
     ("walk", "G"),
-    // Space -> A (jump / climb; handbrake in a vehicle). Not `jump` (that is X).
+    // Space -> A (jump / climb; handbrake in a vehicle): the ini's `sprint`.
     ("sprint", "SPACE"),
-    ("jump", "none"),
+    // The ini's `jump` is X, which is melee in this game: Mouse3 / B.
+    ("jump", "MOUSE3, B"),
     // Shift -> L3 (run). Not `sprint` (that is A).
     ("crouch", "SHIFT"),
     // Ctrl -> B (crouch / rest; headlights in a vehicle, superseded by headlights=H).
@@ -1221,8 +1222,6 @@ const GTA5_PRESET: &[(&str, &str)] = &[
     ("cover", "Q"),
     ("look_behind", "C"),
     ("focus", "CAPSLOCK"),
-    // Mouse3 / B -> X (melee). This game has no dedicated reload button.
-    ("melee", "MOUSE3, B"),
     ("confirm", "ENTER"),
     ("cancel", "BACKSPACE"),
     ("view", "V, M"),
@@ -1918,6 +1917,10 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     }
 }
 
+fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
+    vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -2319,22 +2322,21 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, true), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (B).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
     }
 
     #[test]
     fn gta5_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_map(Profile::Gta5));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -2353,12 +2355,12 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Keyboard B and Mouse3 are melee (X).
         assert_eq!(press(b'B'), X);
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights.
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);

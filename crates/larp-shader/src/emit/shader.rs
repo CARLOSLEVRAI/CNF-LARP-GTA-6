@@ -1298,7 +1298,29 @@ impl Shader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+    use crate::emit::lower::{heap_first_lane_for, skip_procedural_for, with_lane_pairs};
+
+    /// Pure decision table for `LARP_RT_SKIP_PROCEDURAL`: translated ray
+    /// queries keep the console's flags unless the host is the AMD one the
+    /// translator was told of, or the switch says otherwise.
+    #[test]
+    fn skip_procedural_decision_table() {
+        let cases = [
+            // (is_amd, env_override, expected)
+            (false, None, false),
+            (true, None, true),
+            (false, Some(""), false),
+            (true, Some("  "), true),
+            (false, Some("1"), true),
+            (false, Some(" 1 "), true),
+            (true, Some("0"), false),
+            (true, Some(" 0 "), false),
+            (false, Some("yes"), false),
+        ];
+        for (is_amd, override_val, expected) in cases {
+            assert_eq!(skip_procedural_for(is_amd, override_val), expected, "is_amd={is_amd} override={override_val:?}");
+        }
+    }
 
     /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows
     /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.

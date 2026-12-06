@@ -1511,7 +1511,7 @@ fn next() -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// On AMD the default is capped at 8: the driver's compiler (amdxc64)
+/// On AMD on native Windows the default is capped at 8: the driver's compiler (amdxc64)
 /// crashes under parallel load (larp #208). An explicit
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
@@ -1538,14 +1538,14 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    if asked.is_none() && amd_host() {
+    if asked.is_none() && !crate::host::on_wine() && amd_host() {
         workers = workers.min(8);
         while_held = while_held.min(8);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+            "host pipeline workers: AMD default on Windows capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -1784,15 +1784,16 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref() {
-        Some("1") => Some(false),
-        Some("0") => Some(true),
-        _ => None,
-    });
-    let skip_on_amd = asked.unwrap_or_else(|| {
-        static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
-        *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
+    // Only ever on an AMD card: `1` keeps the shader, `0` leaves it out under
+    // Wine too, unset leaves it out on native Windows (where amdxc64 compiles).
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip_on_amd = *SKIP.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+            Some("1") => false,
+            Some("0") => amd,
+            _ => amd && !crate::host::on_wine(),
+        }
     });
     skip_on_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
@@ -1947,7 +1948,9 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
-        if warm_bad_disabled() {
+        // The list is the guard's: read where the guard is on, and on the hosts
+        // it is on for by default (an AMD card on native Windows), nowhere else.
+        if warm_bad_disabled() || !(guard_on() || !crate::host::on_wine() && amd_host()) {
             return Default::default();
         }
         let listed = super::blobs::dir()
@@ -1965,11 +1968,20 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught
-/// (`LARP_COMPILER_GUARD=0`: not).
+/// Whether the driver's compiler crashes are caught: by default on an AMD
+/// card on native Windows, whose compiler it was written for (other cards
+/// and Wine run as they did, without the handler). `LARP_COMPILER_GUARD=1`:
+/// asked for on any host ([`guard_start`] still installs the handler only
+/// where `amdxc64.dll` is loaded); `0`: not.
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        // (Wine first: under it the host is not asked for, which `worker_count`
+        // takes care not to make before its time)
+        _ => !crate::host::on_wine() && amd_host(),
+    })
 }
 
 /// Worker threads that can be told apart by the guard, over the run.

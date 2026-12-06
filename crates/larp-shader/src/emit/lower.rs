@@ -2016,8 +2016,8 @@ pub(super) fn host_is_amd() -> bool {
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
-/// is made).
-fn coherent_views_enabled() -> bool {
+/// is made). Part of the shader cache's key.
+pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),
@@ -2036,6 +2036,23 @@ pub fn bvh_fences_enabled() -> bool {
         Some("1") => true,
         Some("0") => false,
         _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// `LARP_RT_SKIP_PROCEDURAL`: whether translated ray queries add
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` to the console's flags (see
+/// `rayquery.rs`). On by default where [`set_host_amd`] said so (an AMD card on
+/// native Windows), as the other AMD forms are; `1` turns it on for any host,
+/// `0` off. Part of the shader cache's key.
+pub fn skip_procedural_enabled() -> bool {
+    skip_procedural_for(host_is_amd(), std::env::var("LARP_RT_SKIP_PROCEDURAL").ok().as_deref())
+}
+
+pub(super) fn skip_procedural_for(is_amd: bool, env_override: Option<&str>) -> bool {
+    match env_override.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd,
     }
 }
 

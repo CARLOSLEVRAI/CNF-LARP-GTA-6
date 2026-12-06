@@ -1246,6 +1246,10 @@ static WAITING: Condvar = Condvar::new();
 fn pacer_wake_event() -> Option<HANDLE> {
     static WAKE: OnceLock<Option<usize>> = OnceLock::new();
     (*WAKE.get_or_init(|| {
+        // Only the pacer under Wine waits on it: Windows makes none.
+        if !crate::host::on_wine() {
+            return None;
+        }
         // SAFETY: plain auto-reset event creation.
         unsafe { CreateEventW(None, false, false, None) }
             .ok()
@@ -1279,8 +1283,14 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        // SAFETY: plain auto-reset event creation.
-        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        // The event is waited on under Wine only (`wait`): native Windows makes
+        // none, as before, and without one `wait` polls.
+        let event = if crate::host::on_wine() {
+            // SAFETY: plain auto-reset event creation.
+            unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default()
+        } else {
+            HANDLE::default()
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1461,8 +1471,16 @@ impl Presenting {
         if unsafe { self.fence.GetCompletedValue() } >= self.sent {
             return;
         }
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid() && unsafe { self.fence.SetEventOnCompletion(self.sent, self.event) }.is_ok() {
+        // SAFETY: our fence and event (reset first: an earlier wait that timed
+        // out may have left it signalled); wait at most 2 seconds.
+        if crate::host::on_wine()
+            && !self.event.is_invalid()
+            && unsafe {
+                let _ = ResetEvent(self.event);
+                self.fence.SetEventOnCompletion(self.sent, self.event)
+            }
+            .is_ok()
+        {
             // SAFETY: live event handle with finite timeout.
             unsafe { WaitForSingleObject(self.event, 2000) };
             return;
@@ -2386,17 +2404,24 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
-    // SAFETY: per-thread auto-reset event for fence completion waits.
-    let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
+    // Under Wine the pacer waits on the fence's completion event; native
+    // Windows looks every half millisecond, as it always did.
+    let fence_event = if crate::host::on_wine() {
+        // SAFETY: per-thread auto-reset event for fence completion waits.
+        unsafe { CreateEventW(None, false, false, None) }.ok()
+    } else {
+        None
+    };
     let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Waits via GPU fence
-        // completion event (falling back to 500 us wait only if unavailable);
-        // waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
+        // each follows the one before by a whole step. Looked at every half
+        // millisecond (under Wine: waited for on the fence's completion
+        // event instead); waited for and shifted by at most
+        // `anchor_wait_cap` (`interval / (each + 1) - margin`), so the title's
+        // own picture (`Kept`, queued at `interval * each / (each + 1)`) always
         // stays strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
@@ -2452,10 +2477,11 @@ fn pacer() {
                 presenting = held(&PRESENTING);
                 continue;
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, (most - took).min(Duration::from_micros(500)))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                // Native Windows polls every 500 us, as it always did; under
+                // Wine (no fence event made) the wait also ends at the anchor.
+                let poll = Duration::from_micros(500);
+                let cap = if crate::host::on_wine() { (most - took).min(poll) } else { poll };
+                presenting = WAITING.wait_timeout(presenting, cap).unwrap_or_else(|e| e.into_inner()).0;
                 continue;
             }
         }

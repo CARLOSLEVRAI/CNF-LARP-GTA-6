@@ -977,19 +977,20 @@ pub(crate) enum Wait {
 }
 
 fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// Whether buffer-only copy waits (`Wait::BufferCopyBefore` / `Wait::BufferCopyAfter`)
 /// narrow `SYNC_ALL` to buffer/shader/copy/RT stages so active `RENDER_TARGET` and
-/// `DEPTH_STENCIL` work is not drained (`LARP_SCOPED_COPY_BARRIER`, default on).
-/// Setting `LARP_SCOPED_COPY_BARRIER=0` restores legacy full `SYNC_ALL` waits for A/B testing.
+/// `DEPTH_STENCIL` work is not drained (`LARP_SCOPED_COPY_BARRIER=1`, opt-in / default off).
+/// Leaving `LARP_SCOPED_COPY_BARRIER` unset (or `0`/`off`/`false`/`no`) preserves legacy
+/// full `SYNC_ALL` waits.
 pub(crate) fn scoped_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_scoped_copy_barriers(std::env::var("LARP_SCOPED_COPY_BARRIER").ok().as_deref());
-        if !on {
-            tracing::info!("barriers: LARP_SCOPED_COPY_BARRIER=0, falling back to full SYNC_ALL buffer copy waits");
+        if on {
+            tracing::info!("barriers: LARP_SCOPED_COPY_BARRIER=1, using scoped buffer copy waits");
         }
         on
     })
@@ -1744,15 +1745,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scoped_copy_barriers_env_defaults_on_and_honors_disable_values() {
-        assert!(parse_scoped_copy_barriers(None));
-        assert!(parse_scoped_copy_barriers(Some("")));
-        assert!(parse_scoped_copy_barriers(Some("1")));
-        assert!(parse_scoped_copy_barriers(Some("true")));
+    fn scoped_copy_barriers_env_defaults_off_and_honors_enable_values() {
+        assert!(!parse_scoped_copy_barriers(None));
+        assert!(!parse_scoped_copy_barriers(Some("")));
         assert!(!parse_scoped_copy_barriers(Some("0")));
         assert!(!parse_scoped_copy_barriers(Some("off")));
         assert!(!parse_scoped_copy_barriers(Some("FALSE")));
         assert!(!parse_scoped_copy_barriers(Some(" no ")));
+        assert!(!parse_scoped_copy_barriers(Some("invalid")));
+        assert!(parse_scoped_copy_barriers(Some("1")));
+        assert!(parse_scoped_copy_barriers(Some("on")));
+        assert!(parse_scoped_copy_barriers(Some("TRUE")));
+        assert!(parse_scoped_copy_barriers(Some(" yes ")));
     }
 
     #[test]
@@ -1796,7 +1800,7 @@ mod tests {
                 assert_eq!(before.access[0] & rt_access, 0);
             }
 
-            // Fallback when LARP_SCOPED_COPY_BARRIER=0 matches legacy full SYNC_ALL.
+            // Default off (LARP_SCOPED_COPY_BARRIER unset or 0) matches legacy full SYNC_ALL.
             let fb_before = Wait::BufferCopyBefore.global_for(false, raytracing);
             let fb_after = Wait::BufferCopyAfter.global_for(false, raytracing);
             assert_eq!(fb_before.sync, [SYNC_ALL, SYNC_COPY]);

@@ -753,11 +753,11 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// Maximum mesh output storage (bytes) eligible for default adaptive `LARP_MESH_LS32=1`
-    /// (`MeshLs32::Auto`): compact depth/shadow/lightweight geometry meshes (`<= 8 KiB`) fold
-    /// cleanly to 1 warp (`[32, 1, 1]`) for higher SM occupancy, whereas heavy high-attribute
-    /// G-Buffer / foliage meshes (`> 8 KiB`) remain at `[128, 1, 1]` so output-buffer-capped
-    /// SMs keep 4 active warps per workgroup.
+    /// Maximum mesh output storage (bytes) eligible for opt-in adaptive `LARP_MESH_LS32=auto`
+    /// (`1`/`on`/`true`/`yes`, [`super::MeshLs32::Auto`]): compact depth/shadow/lightweight
+    /// geometry meshes (`<= 8 KiB`) fold cleanly to 1 warp (`[32, 1, 1]`) for higher SM occupancy,
+    /// whereas heavy high-attribute G-Buffer / foliage meshes (`> 8 KiB`) remain at `[128, 1, 1]`
+    /// so output-buffer-capped SMs keep 4 active warps per workgroup.
     const MESH_LS32_AUTO_MAX_OUTPUT_BYTES: u64 = 8192;
 
     /// Attempts to fold a proven-safe 1D mesh shader (`threads = 32 * passes`, `passes in 2..=4`)

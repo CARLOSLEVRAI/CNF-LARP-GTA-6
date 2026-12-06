@@ -1,0 +1,171 @@
+name: Release
+
+# Pushing a version tag (vX.Y.Z) builds larp once, packs the Windows and
+# Linux/Proton zips and publishes them as that version's single release.
+# Release tags are repository-admin only (see CONTRIBUTING.md). The release
+# notes are the tag's message: `git tag -a --cleanup=verbatim v1.2.0 -F notes.md`
+# (without `--cleanup=verbatim` git drops every line that starts with `#`).
+#
+# "Run workflow" builds and publishes an existing tag again (the zips of the
+# release are replaced, its notes are kept). It also takes a test tag, a
+# version with a suffix (v1.2.0-test1), whose push starts no run of this
+# workflow: that one is published as a pre-release, to try the workflow
+# without a release that users are offered.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish again (v1.2.0), or a test tag to publish as a pre-release (v1.2.0-test1)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+# Each job asks for what it needs.
+permissions: {}
+
+jobs:
+  release:
+    name: Build, Package & Publish
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Check the tag name
+        shell: bash
+        run: |
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$TAG is a version tag."
+          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.]*$ ]]; then
+            echo "::notice::$TAG is a test tag: it is published as a pre-release."
+            echo "PRERELEASE=1" >> "$GITHUB_ENV"
+          else
+            echo "::error::'$TAG' is not a version tag (vMAJOR.MINOR.PATCH) or a test tag (vMAJOR.MINOR.PATCH-suffix)."
+            exit 1
+          fi
+
+      # The token stays out of .git/config: the build scripts and tests that
+      # cargo runs below must not be able to write to the repository.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag is on main
+        shell: bash
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::$TAG is not on main: releases are built from main only."
+            exit 1
+          fi
+
+      # For a pushed tag, and for a tag published again whose release does not
+      # exist yet (a first run that failed). An existing release keeps the
+      # notes it has, which may have been edited on the release page since.
+      - name: Read the release notes from the tag message
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ] && gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG exists: its notes are kept."
+            exit 0
+          fi
+          # The checkout leaves a lightweight copy of the tag: fetch the real one.
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          if [ "$(git cat-file -t "refs/tags/$TAG")" = "tag" ]; then
+            # The message without the tag's headers and without a signature.
+            git cat-file tag "refs/tags/$TAG" \
+              | sed '1,/^$/d; /^-----BEGIN [A-Z ]*SIGNATURE-----$/,$d' > "$RUNNER_TEMP/notes.md"
+            echo "Notes: $(wc -l < "$RUNNER_TEMP/notes.md") lines from the message of $TAG."
+          else
+            echo "::warning::$TAG is not an annotated tag, so the release gets no hand-written notes. Add them on the release page."
+          fi
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      # bin\D3D12, bin\dlss, bin\fsr and the MSVC runtime are third-party
+      # files that are not in the repository: they are carried over from the
+      # Windows FULL zip of the newest other release that has one. Without
+      # them there would be no FULL zips, in this release and in every later
+      # one, so the run stops instead.
+      - name: Fetch the third-party runtime of the previous release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+                    --limit 30 --json tagName --jq '.[].tagName')"
+          prev=""; zip=""
+          for t in $tags; do
+            [ "$t" = "$TAG" ] && continue
+            zip="$(gh release view "$t" --repo "$GITHUB_REPOSITORY" --json assets \
+                     --jq '[.assets[].name | select(test("^larp-.*-windows.*-FULL\\.zip$"))][0] // empty')"
+            if [ -n "$zip" ]; then prev="$t"; break; fi
+          done
+          if [ -z "$prev" ]; then
+            echo "::error::No earlier release has a Windows FULL zip to take the third-party runtime from (see docs/releases.md)."
+            exit 1
+          fi
+          echo "Third-party runtime from $prev ($zip)."
+          gh release download "$prev" --repo "$GITHUB_REPOSITORY" --pattern "$zip" --dir "$RUNNER_TEMP/base"
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+            "$RUNNER_TEMP/base/$zip" "$RUNNER_TEMP/base"
+
+      - name: Pack the zips
+        shell: bash
+        run: |
+          python tools/release/package.py --version "$TAG" --exe target/release/larp.exe \
+            --shaders target/shader-replace --out dist --base "$RUNNER_TEMP/base/Larp"
+
+      - name: Publish the release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $publish = @{ Version = $env:TAG; Assets = 'dist'; Repo = $env:GITHUB_REPOSITORY }
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          if (Test-Path $notes) { $publish.Notes = $notes }
+          if ($env:PRERELEASE -eq '1') { $publish.Prerelease = $true }
+          & tools\release\publish.ps1 @publish
+
+  # A release published with GITHUB_TOKEN raises no `release` event, so the
+  # Codeberg mirror (mirror.yml) would never hear of it: it is started by name,
+  # with the tag. The release is out by now; a mirror that does not start is a
+  # warning, not a failed release. A job of its own, so that the right to start
+  # workflows is not held while the build and the tests run.
+  mirror:
+    name: Start the Codeberg mirror
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start mirror.yml with the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh workflow run mirror.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG" \
+            || echo "::warning::mirror.yml was not started: run it by hand with tag $TAG."

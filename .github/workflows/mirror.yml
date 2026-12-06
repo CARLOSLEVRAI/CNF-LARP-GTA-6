@@ -6,7 +6,14 @@ on:
     tags: ['v*']
   release:
     types: [published]
+  # A release that a workflow publishes with GITHUB_TOKEN raises no `release`
+  # event, so release.yml starts this one by name and says which tag.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published release whose notes and zips to mirror as well
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -52,7 +59,7 @@ jobs:
           fi
 
   mirror-release:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' || inputs.tag != ''
     needs: mirror-git
     name: Mirror GitHub Release assets to Codeberg
     runs-on: ubuntu-latest
@@ -62,14 +69,16 @@ jobs:
         env:
           CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-          NAME: ${{ github.event.release.name }}
-          PRERELEASE: ${{ github.event.release.prerelease }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           if [ -z "$CODEBERG_TOKEN" ]; then
             echo "CODEBERG_TOKEN secret not configured yet; skipping release mirror."
             exit 0
           fi
+          # Name and pre-release mark as the release has them now (started by
+          # name there is no release event to read them from).
+          NAME=$(gh release view "$TAG" -R "${{ github.repository }}" --json name --jq '.name')
+          PRERELEASE=$(gh release view "$TAG" -R "${{ github.repository }}" --json isPrerelease --jq '.isPrerelease')
           mkdir -p /tmp/rel
           gh release download "$TAG" -R "${{ github.repository }}" -D /tmp/rel
           BODY=$(gh release view "$TAG" -R "${{ github.repository }}" --json body --jq '.body')
@@ -86,12 +95,30 @@ jobs:
           if [ -z "$REL_ID" ]; then
             REL_ID=$(curl -sS -H "Authorization: token ${CODEBERG_TOKEN}" \
               "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/tags/${TAG}" | jq -r '.id // empty')
+            # The release is on Codeberg already (its zips were published
+            # again): its notes, which list the zips' hashes, follow.
+            if [ -n "$REL_ID" ]; then
+              curl -sS -X PATCH \
+                -H "Authorization: token ${CODEBERG_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d "$PAYLOAD" \
+                "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/${REL_ID}" >/dev/null || true
+            fi
           fi
 
           if [ -n "$REL_ID" ]; then
+            # What the release holds already: a zip mirrored again takes the
+            # place of the one of the same name instead of sitting next to it.
+            curl -sS -H "Authorization: token ${CODEBERG_TOKEN}" \
+              "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/${REL_ID}/assets" > /tmp/assets.json || true
             for f in /tmp/rel/*; do
               [ -f "$f" ] || continue
               fname=$(basename "$f")
+              for old in $(jq -r --arg n "$fname" \
+                  'if type == "array" then .[] else empty end | select(.name == $n) | .id' /tmp/assets.json 2>/dev/null || true); do
+                curl -sS -X DELETE -H "Authorization: token ${CODEBERG_TOKEN}" \
+                  "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/${REL_ID}/assets/${old}" >/dev/null || true
+              done
               curl -sS -X POST \
                 -H "Authorization: token ${CODEBERG_TOKEN}" \
                 -F "attachment=@${f}" \

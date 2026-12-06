@@ -1,0 +1,17 @@
+UPDATE ZIP - READ FIRST
+=======================
+This zip UPDATES an existing Larp folder. It is NOT a first install.
+
+What it contains: bin\larp.exe, bin\shader-replace, the launch scripts
+(configure.cmd, series-x.cmd, series-s.cmd, bin\launch.ps1,
+bin\configure.ps1) and controls.example.ini.
+
+First time installing? STOP - download the FULL zip instead
+(larp-@VERSION@-windows-FULL.zip, or -linux-proton-FULL.zip on Linux).
+The FULL zip is the complete Larp folder including bin\dlss,
+bin\fsr and bin\D3D12, which this update does not carry.
+
+Updating: extract this zip OVER your existing Larp folder and let it
+replace files. Your options.ini, controls.ini, cache\, data\ and
+game-dir.txt are not in this zip and stay untouched.
+Then launch series-x.cmd / series-s.cmd as usual.

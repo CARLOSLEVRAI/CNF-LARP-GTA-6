@@ -861,6 +861,23 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
+    // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
+    // set, the world's load) has its quad mask variant queued with it, so
+    // that the hold and the load make both. Without it, on a start with no
+    // list of variants (a new install) each variant's first draw compiled
+    // it from nothing on the draw thread. `shared` and the queue hand back
+    // the one already queued or made, so a variant is never queued twice.
+    if quad_prewarm()
+        && !PHASES_DONE.load(Ordering::Relaxed)
+        && let Some(g) = p.graphics.as_deref()
+        && g.takes_quad_mask()
+    {
+        let q = shared(Pending::quad_of(&p));
+        if q.made.get().is_none() {
+            queue(&q);
+            QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     p
 }
 
@@ -875,6 +892,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+/// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
+/// pipeline that can take the mask.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -897,7 +916,18 @@ fn listed() {
             let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+            // quad sample mask (the title's dithered fade-in), not only those
+            // an earlier run's draw asked a variant of: an unseen variant is
+            // compiled on the draw thread at its first fade-in draw, 0.3-1.8 s
+            // each (83 of one run's 93 in-play compiles). Guessing is why it
+            // is opt-in: #109 narrowed the startup prewarm to the variants
+            // used before, as guessed ones caused real creations on warm
+            // starts. `takes_quad_mask` keeps the guess to pipelines that can
+            // take the mask at all.
+            if let Some(g) = p.graphics.as_deref()
+                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+            {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
@@ -919,6 +949,32 @@ fn listed() {
     progress();
 }
 
+/// `LARP_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
+/// mask variant of every pipeline that can take the mask
+/// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in an
+/// earlier run. Opt-in: upstream's #109 narrowed the startup prewarm to
+/// previously used variants because guessing caused real creations on warm
+/// starts.
+fn quad_prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        if on {
+            tracing::info!("pipelines (LARP_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
+        }
+        on
+    })
+}
+
+/// The value of `LARP_QUAD_PREWARM`: on only for `1`.
+fn parse_quad_prewarm(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Quad mask variants queued with their pipeline's creation before the
+/// render phases (`LARP_QUAD_PREWARM`).
+static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -939,6 +995,10 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// The title's render phases are built ([`wait_until_all_made`] returned):
+/// its creations from then are in play.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -965,6 +1025,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1016,6 +1077,7 @@ fn progress() {
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
@@ -1554,6 +1616,17 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_quad_prewarm_is_on_only_for_one() {
+        assert!(!parse_quad_prewarm(None));
+        assert!(!parse_quad_prewarm(Some("")));
+        assert!(!parse_quad_prewarm(Some("0")));
+        assert!(!parse_quad_prewarm(Some("true")));
+        assert!(!parse_quad_prewarm(Some("11")));
+        assert!(parse_quad_prewarm(Some("1")));
+        assert!(parse_quad_prewarm(Some(" 1 ")));
     }
 
     #[test]

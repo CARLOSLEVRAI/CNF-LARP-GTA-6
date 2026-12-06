@@ -151,6 +151,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether a draw can set the quad sample mask with this pipeline (the
+    /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
+    /// depth format 20, triangles, one sample. Every quad mask variant seen
+    /// in a catalog was of such a pipeline, but most pipelines of that kind
+    /// never get one asked for.
+    pub(crate) fn takes_quad_mask(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

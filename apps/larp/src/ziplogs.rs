@@ -138,8 +138,13 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
 /// The controls file larp reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
-/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`.
-fn controls_file(explicit: Option<&str>, root: &Path, bin_dir: &Path) -> Option<PathBuf> {
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
+fn controls_file(
+    explicit: Option<&str>,
+    root: &Path,
+    bin_dir: &Path,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
     let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
     explicit
         .into_iter()
@@ -148,6 +153,7 @@ fn controls_file(explicit: Option<&str>, root: &Path, bin_dir: &Path) -> Option<
             root.join("data").join("7952987A").join("controls.ini"),
             bin_dir.join("controls.ini"),
         ])
+        .chain(cwd.map(|d| d.join("controls.ini")))
         .find(|p| p.is_file())
 }
 
@@ -193,7 +199,7 @@ pub fn run() -> Result<()> {
         add_file("options.ini".to_owned(), &options);
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir) {
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
         add_file("controls.ini".to_owned(), &controls);
     }
 
@@ -318,20 +324,26 @@ mod place_tests {
         let title = root.join("data").join("7952987A");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&title).unwrap();
-        assert_eq!(controls_file(None, &root, &bin), None);
+        assert_eq!(controls_file(None, &root, &bin, None), None);
+        // The working folder comes last, as in the game's loader.
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("controls.ini"), "w").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
         std::fs::write(bin.join("controls.ini"), "a").unwrap();
-        assert_eq!(controls_file(None, &root, &bin), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
         std::fs::write(title.join("controls.ini"), "b").unwrap();
-        assert_eq!(controls_file(None, &root, &bin), Some(title.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
         std::fs::write(root.join("controls.ini"), "c").unwrap();
-        assert_eq!(controls_file(None, &root, &bin), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(controls_file(Some(&missing), &root, &bin), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

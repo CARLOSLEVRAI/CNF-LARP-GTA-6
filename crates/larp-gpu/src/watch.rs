@@ -27,6 +27,8 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+mod ahead;
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -37,7 +39,7 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
-    ahead: Vec<(usize, usize)>,
+    ahead: ahead::Ahead,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -49,7 +51,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
-    ahead: Vec::new(),
+    ahead: ahead::Ahead::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -127,7 +129,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead.raw, ranges);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -208,14 +210,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.contains(first, last) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
         }
     }
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead.raw, ranges);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -329,8 +331,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+        .contains(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -348,7 +349,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if j.ahead.contains(first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -361,7 +362,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if j.ahead.contains(first, last) {
         return Some((
             j.ahead_asked,
             j.written

@@ -2224,8 +2224,11 @@ fn create() -> windows::core::Result<Host> {
                     source = "env";
                 }
                 _ if !is_uma && on_wine() => {
-                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
-                    // identify integrated APUs via DXGI adapter memory sizes.
+                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT,
+                    // so D3D12 says "not UMA" for them. Their DXGI memory sizes look like an
+                    // APU's, but so do a 4 GiB discrete card's on a PC with enough memory: the
+                    // sizes alone do not overrule D3D12. They are said, with the switch that
+                    // turns the UMA paths on.
                     if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
@@ -2234,8 +2237,12 @@ fn create() -> windows::core::Result<Host> {
                             && shared >= (4u64 << 30)
                             && shared >= vram.saturating_mul(2)
                         {
-                            is_uma = true;
-                            source = "wine-dxgi-apu";
+                            tracing::info!(
+                                vram_mb = vram >> 20,
+                                shared_mb = shared >> 20,
+                                "host device: the adapter's memory sizes are those of an APU or of a small discrete card, and D3D12 does not report UMA: taken as discrete (LARP_UMA=1 turns the UMA paths on for a handheld or an iGPU)"
+                            );
+                            source = "wine-dxgi-ambiguous";
                         }
                     }
                 }
@@ -6609,20 +6616,18 @@ fn hand_back(back: &[Declared]) {
 }
 
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
-/// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
+/// to avoid cross-queue SDMA copies and fence waits.
 const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
 
 /// Whether small non-readback buffer copies in `GRAPHICS` submissions inline
-/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES`: `0` disables,
-/// `1` forces, unset defaults to enabled on UMA hosts).
-fn inline_small_copies(host: &Host) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    asked.unwrap_or_else(|| host.is_uma())
+/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES=1`; off unless
+/// asked for, on every host). An inlined copy has no barrier before it that
+/// orders the earlier shader reads and writes of its destination, which the
+/// copy queue's fence gave: until it has one this is not a default, on UMA
+/// hosts either.
+fn inline_small_copies() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_INLINE_SMALL_COPIES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// How often `sweep()` runs behind flights: every `SWEEP_SETTLE_MS` (5 s) when
@@ -7073,7 +7078,7 @@ impl Host {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             // Summed and looked up only where small copies are inlined at all
-            // (UMA hosts): a discrete card pays nothing for the question.
+            // (`LARP_INLINE_SMALL_COPIES=1`): nobody else pays for the question.
             let total_bytes = || -> u64 {
                 pieces
                     .iter()
@@ -7088,7 +7093,7 @@ impl Host {
                         <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS]
             };
             let can_inline = queue == crate::queues::GRAPHICS
-                && inline_small_copies(self)
+                && inline_small_copies()
                 && total_bytes() <= INLINE_COPY_MAX_BYTES
                 && copy_queue_idle();
 
@@ -7356,7 +7361,7 @@ impl Host {
     }
 
     /// Records small non-readback copies directly onto the `GRAPHICS` queue
-    /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
+    /// (`LARP_INLINE_SMALL_COPIES=1`) so no SDMA copy queue submission or cross-queue fence is needed.
     fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
         if copies.is_empty() {
             return true;

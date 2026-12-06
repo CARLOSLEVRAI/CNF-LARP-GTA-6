@@ -1,4 +1,6 @@
-name: CI
+# Style and script checks. Building and testing live in ci.yml (see #739), so
+# this workflow deliberately has no build/test job and cannot collide with it.
+name: Lint
 
 on:
   push:
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: lint-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -53,15 +55,6 @@ jobs:
             if ($lf -ne $crlf) { $bad += "$($f.Name): bare LF line ending" }
           }
           if ($bad) { $bad | ForEach-Object { Write-Error $_ }; exit 1 }
-
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo check (locked)
-        run: cargo check --workspace --all-targets --locked
 
   # Advisory until the tree is known to be clippy-clean on CI; flip
   # the step's continue-on-error to false (and add -D warnings) once it is.

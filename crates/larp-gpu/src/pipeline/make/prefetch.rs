@@ -3,7 +3,7 @@
 mod plan;
 use super::{HOLD, LISTED_QUEUED, MAKING, NOT_QUEUED, Pending, QUEUE, SHARED, WAITING};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{
     Mutex, OnceLock,
     mpsc::{self, SyncSender},
@@ -19,8 +19,12 @@ pub(super) fn enabled() -> bool {
     TX.get().is_some() && !STOP.load(Relaxed)
 }
 
+fn requested(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 pub(in crate::pipeline) fn start(dir: &Path) {
-    if std::env::var("LARP_PSO_LOOKAHEAD").as_deref() != Ok("1")
+    if !requested(std::env::var("LARP_PSO_LOOKAHEAD").ok().as_deref())
         || std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0")
     {
         return;
@@ -53,7 +57,45 @@ pub(in crate::pipeline) fn stop() {
     }
 }
 
-pub(super) fn used(p: &Pending, elapsed: Duration) {
+// Exactly one first ask (asked CAS) and one successful publication (made.set).
+// The second event reports the sample, even when the first draw ran out of
+// budget and never asks again. Only the value in this atomic crosses threads.
+#[derive(Default)]
+pub(super) struct FirstUse(AtomicU64);
+
+impl FirstUse {
+    const READY: u64 = u64::MAX;
+
+    fn ask(&self, now_us: u64) -> Option<Duration> {
+        // Zero means neither event has happened. Reserve it even at epoch 0.
+        let old = self.0.compare_exchange(0, now_us + 1, Relaxed, Relaxed);
+        (old == Err(Self::READY)).then_some(Duration::ZERO)
+    }
+
+    fn complete(&self, now_us: u64) -> Option<Duration> {
+        match self.0.swap(Self::READY, Relaxed) {
+            0 | Self::READY => None,
+            // Zero cost is reserved for an object ready before its first ask.
+            stamp => Some(Duration::from_micros(
+                now_us.saturating_sub(stamp - 1).max(1),
+            )),
+        }
+    }
+}
+
+pub(super) fn first_ask(p: &Pending) {
+    if let Some(cost) = p.first_use.ask(crate::host::now_us()) {
+        used(p, cost);
+    }
+}
+
+pub(super) fn completed(p: &Pending) {
+    if let Some(cost) = p.first_use.complete(crate::host::now_us()) {
+        used(p, cost);
+    }
+}
+
+fn used(p: &Pending, elapsed: Duration) {
     if let Some(tx) = TX.get() {
         // Full channel: discard the hint. No I/O or waiting for space at a draw.
         let _ = tx.try_send((p.key.clone(), elapsed));
@@ -180,6 +222,77 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookahead_trims_the_opt_in_switch() {
+        for value in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(requested(Some(value)));
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some(" 0 "),
+            Some("false"),
+            Some("01"),
+        ] {
+            assert!(!requested(value));
+        }
+    }
+
+    #[test]
+    fn a_dropped_first_draw_is_ranked_when_the_worker_finishes_without_a_retry() {
+        use super::super::{WAIT_BUDGET, run_with_frame_budget};
+        let spent = Mutex::new((0, Duration::ZERO));
+        let sample = FirstUse::default();
+        run_with_frame_budget(&spent, WAIT_BUDGET, 1, |_| {
+            assert_eq!(sample.ask(0), None);
+            run_with_frame_budget(&spent, WAIT_BUDGET, 1, |_| panic!("no budget left"));
+        });
+        let cost = sample.complete(650_000).unwrap();
+        assert_eq!(cost, Duration::from_millis(650));
+        let key = "a".repeat(32);
+        let mut ranking = plan::Plan::default();
+        ranking.used(&key, cost);
+        assert_eq!(plan::Plan::parse(&ranking.encode()).order(), [key]);
+    }
+
+    #[test]
+    fn a_budget_timeout_and_retry_keep_the_original_ask_time() {
+        let sample = FirstUse::default();
+        assert_eq!(sample.ask(10_000), None);
+        assert_eq!(sample.ask(18_000), None);
+        assert_eq!(sample.complete(41_000), Some(Duration::from_millis(31)));
+        assert_eq!(sample.complete(45_000), None);
+    }
+
+    #[test]
+    fn an_unasked_prefetch_only_counts_when_used() {
+        let sample = FirstUse::default();
+        assert_eq!(sample.complete(100), None);
+        assert_eq!(sample.ask(800), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn racing_first_ask_and_publication_report_once() {
+        let sample = FirstUse::default();
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                gate.wait();
+                sample.complete(42_000)
+            });
+            gate.wait();
+            let ask = sample.ask(10_000);
+            let made = worker.join().unwrap();
+            assert!(
+                matches!((ask, made), (Some(Duration::ZERO), None))
+                    || (ask, made) == (None, Some(Duration::from_millis(32)))
+            );
+        });
+    }
+
     #[test]
     fn respects_queue_ownership_and_releases_failed_guesses() {
         let p = Pending::new(Vec::new(), None);

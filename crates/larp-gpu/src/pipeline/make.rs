@@ -49,6 +49,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    first_use: prefetch::FirstUse,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -83,6 +84,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            first_use: prefetch::FirstUse::default(),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -102,6 +104,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            first_use: prefetch::FirstUse::default(),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -200,7 +203,10 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let sample = made.is_some() && !compute && prefetch::enabled();
+            if self.made.set(made).is_ok() && sample {
+                prefetch::completed(self);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -352,8 +358,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
-    let measure = first && prefetch::enabled() && !p.computes();
-    let began = (measure && p.made.get().is_none()).then(Instant::now);
+    if first && prefetch::enabled() && !p.computes() {
+        prefetch::first_ask(p);
+    }
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
@@ -376,11 +383,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    let result = p.made.get()?.as_ref();
-    if measure && result.is_some() {
-        prefetch::used(p, began.map_or(Duration::ZERO, |t| t.elapsed()));
-    }
-    result
+    p.made.get()?.as_ref()
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

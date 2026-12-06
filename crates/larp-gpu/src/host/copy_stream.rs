@@ -148,7 +148,7 @@ mod tests {
             v[1] = bad;
             assert!(!linear(v.len(), &|i| v[i]));
         }
-        assert_eq!(prepare(0, |_| unreachable!(), true).len(), 0);
+        assert_eq!(prepare(0, |_| unreachable!(), Vec::new).len(), 0);
     }
 
     #[test]

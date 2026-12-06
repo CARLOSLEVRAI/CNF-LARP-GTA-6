@@ -19,12 +19,13 @@ pub(super) fn enabled() -> bool {
     TX.get().is_some() && !STOP.load(Relaxed)
 }
 
-fn requested(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+fn requested(value: Option<&str>, all_resident: bool) -> bool {
+    !all_resident && value.map(str::trim) == Some("1")
 }
 
 pub(in crate::pipeline) fn start(dir: &Path) {
-    if !requested(std::env::var("LARP_PSO_LOOKAHEAD").ok().as_deref())
+    let switch = std::env::var("LARP_PSO_LOOKAHEAD").ok();
+    if !requested(switch.as_deref(), super::keep_graphics_pipelines())
         || std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0")
     {
         return;
@@ -224,9 +225,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_residency_does_not_start_a_redundant_worker() {
+        assert!(!requested(Some("1"), true));
+    }
+
+    #[test]
     fn lookahead_trims_the_opt_in_switch() {
         for value in ["1", "1 ", " 1", "\t1\r\n"] {
-            assert!(requested(Some(value)));
+            assert!(requested(Some(value), false));
         }
         for value in [
             None,
@@ -237,7 +243,7 @@ mod tests {
             Some("false"),
             Some("01"),
         ] {
-            assert!(!requested(value));
+            assert!(!requested(value, false));
         }
     }
 

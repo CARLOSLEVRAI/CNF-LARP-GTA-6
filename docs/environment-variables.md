@@ -81,6 +81,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `1` (any non-empty value except `0`) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+| `LARP_DEPTH_OF_FIELD` | `0`, `1`, `off`, `on` | `1` (`on`) | *Experimental.* `0` turns the title's depth of field off, so everything stays in focus (also the `F10` `depth_of_field` row). Applies at the next start, when the programs it changes are translated again once. Ported from Darner. |
+| `LARP_VIGNETTE` | `0`, `1`, `off`, `on` | `1` (`on`) | *Experimental.* `0` turns the vignette of the final picture off; that pass then uses its translation instead of the faster replacement shader (also the `F10` `vignette` row). Applies at the next start. Ported from Darner. |
+| `LARP_AIM_VIGNETTE` | `0`, `1`, `off`, `on` | `1` (`on`) | *Experimental.* `0` turns off the darker vignette, and the exposure shift, when aiming or moving fast (also the `F10` `aim_vignette` row). Applies at the next start. Game build 1.0.2.1 only. Ported from Darner. |
+| `LARP_DARK_EDGES` | `0`, `1`, `off`, `on` | `1` (`on`) | *Experimental, partial.* `0` turns off the darker top, bottom and sides of the picture; as with `LARP_VIGNETTE=0`, the final pass then uses its translation instead of the faster replacement shader (also the `F10` `dark_edges` row). Applies at the next start. About half of the composite variants keep them, so square blocks can show; set it back to `1` if they do. Ported from Darner. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

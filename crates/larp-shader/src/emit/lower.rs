@@ -3065,6 +3065,49 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The scalar a `v_readlane_b32` of a constant lane reads where its VGPR value was made by
+    /// `v_writelane_b32` of constant lanes, followed back to the write of that lane. Lane
+    /// writes and reads go by no EXEC, so in straight code the lane holds what was written.
+    /// (`None` past a join or any other write of the VGPR.)
+    fn spilled(&self, inst: &Inst) -> Option<Value> {
+        let p = self.x.p;
+        let constant = |op: Option<&Operand>| match *op? {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        let lane = constant(f.src.get(1))?;
+        let Some(&Operand::Vector { reg, .. }) = f.src.first() else {
+            return None;
+        };
+        let mut v = inst.read(Reg::V(reg))?;
+        // (a chain of one VGPR's lane writes is at most a wave long)
+        for _ in 0..64 {
+            let b = *self.def_block.get(&v)?;
+            let w = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|x| x.1 == v))?;
+            let Fields::Valu(g) = &w.fields else {
+                return None;
+            };
+            if w.name() != "v_writelane_b32" || g.sdwa.is_some() || g.dpp.is_some() {
+                return None;
+            }
+            let Some(Operand::Vector { reg, .. }) = g.dst else {
+                return None;
+            };
+            if constant(g.src.get(1))? == lane {
+                return match *g.src.first()? {
+                    Operand::Scalar { code, .. } if code != NULL => w.read(Reg::S(code)),
+                    _ => None,
+                };
+            }
+            v = w.read(Reg::V(reg))?;
+        }
+        None
+    }
+
     /// A `v_readlane` of a constant lane after a whole-wave section ([`super::wave::Section::reads`]):
     /// the scalar is what the simulation found that lane to hold.
     fn section_read(&mut self, b: usize, i: usize, shape: super::wave::Shape) {
@@ -10702,7 +10745,19 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // An SGPR spilled to a lane of a VGPR and read back (the compiler's spill of a
+                // descriptor's dwords and of loaded scalars to lanes of one VGPR): the scalar
+                // written there, where the VGPR as a whole has no value (a lane holds a dword
+                // no number stands for, a root descriptor's address, say).
+                let a = match s(self, 0) {
+                    Ok(a) => a,
+                    Err(why) => {
+                        let x = self.spilled(inst).ok_or(why)?;
+                        let x = self.i32_of(x)?;
+                        return int(self, x);
+                    }
+                };
+                let lane = s(self, 1)?;
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {

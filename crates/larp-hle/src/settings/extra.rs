@@ -6,8 +6,9 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
+
+use crate::modules::gameinput::mouse;
 
 use super::State;
 use super::menu;
@@ -91,73 +92,57 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
+/// Whether changing option `i` takes effect immediately in this run.
+pub(super) fn live_now(i: usize) -> bool {
+    let o = &STARTS[i];
+    match o.key {
+        "display_mode" | "sensitivity" | "invert_y" | "wheel_invert" => true,
+        "vehicle_auto_center" => crate::vehicle::auto_center_hook_active(),
+        _ => false,
     }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
 }
 
-fn controls_value(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(controls_path()).ok()?;
-    text.lines().find_map(|l| {
-        let t = l.split([';', '#']).next()?.trim();
-        let (k, v) = t.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
-    })
-}
-
-/// `key = to` in `controls.ini`, its other lines kept.
-fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    let path = controls_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut found = false;
-    let mut out: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            if k.is_some_and(|k| k.eq_ignore_ascii_case(key)) {
-                found = true;
-                format!("{key} = {to}")
-            } else {
-                l.to_owned()
-            }
+fn nearest_f32_choice(values: &[(&str, &str)], cur: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, _)), (_, (b, _))| {
+            let da = a.parse::<f32>().map_or(f32::INFINITY, |v| (v - cur).abs());
+            let db = b.parse::<f32>().map_or(f32::INFINITY, |v| (v - cur).abs());
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         })
-        .collect();
-    if !found {
-        out.push(format!("{key} = {to}"));
-    }
-    std::fs::write(path, out.join("\r\n") + "\r\n")
+        .map_or(0, |(idx, _)| idx)
 }
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
-    let kept = match o.store {
-        Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
-    };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+    match o.store {
+        Store::Menu => menu::value(s, o.key)
+            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+            .unwrap_or(0),
+        Store::Controls => match o.key {
+            "vehicle_auto_center" => {
+                let want = mouse::vehicle_auto_center_mode().ini_value();
+                o.values.iter().position(|(v, _)| *v == want).unwrap_or(0)
+            }
+            "sensitivity" => nearest_f32_choice(o.values, mouse::look_sensitivity()),
+            "invert_y" => usize::from(mouse::look_invert_y()),
+            "wheel_invert" => usize::from(mouse::wheel_invert()),
+            _ => 0,
+        },
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
-    match STARTS[i].first {
+    let o = &STARTS[i];
+    if o.store == Store::Controls {
+        // `mouse::LiveStore` lets `controls.ini` and live F10 edits override
+        // `LARP_MOUSE_*` / `LARP_WHEEL_*` / `LARP_VEHICLE_AUTO_CENTER`.
+        return false;
+    }
+    match o.first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
@@ -179,8 +164,23 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            // Route through `mouse::LiveStore` so changes take effect live and stay
+            // synchronized with classic `F10 -> Controls`, `[`/`]`, and `F8` (Issue #371).
+            let res = match o.key {
+                "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(
+                    mouse::AutoCenterMode::parse(value).unwrap_or_default(),
+                ),
+                "sensitivity" => mouse::set_sensitivity(value.parse::<f32>().unwrap_or(1.0)),
+                "invert_y" => mouse::set_invert_y(value == "1"),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+                _ => Ok(mouse::controls_path()),
+            };
+            if let Err(e) = res {
                 println!("settings       menu: controls.ini not written ({e})");
+            }
+            if live_now(i) {
+                println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+                return;
             }
         }
     }
@@ -291,5 +291,21 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn sensitivity_choice_matches_live_float_values() {
+        let idx = start("sensitivity").expect("sensitivity option exists");
+        let vals = STARTS[idx].values;
+        assert_eq!(vals[nearest_f32_choice(vals, 1.00)].0, "1");
+        assert_eq!(vals[nearest_f32_choice(vals, 2.00)].0, "2");
+        assert_eq!(vals[nearest_f32_choice(vals, 0.50)].0, "0.5");
+        assert_eq!(vals[nearest_f32_choice(vals, 1.48)].0, "1.5");
+        for key in ["sensitivity", "invert_y", "wheel_invert"] {
+            let i = start(key).expect(key);
+            assert!(live_now(i), "{key} should apply live");
+            assert!(!fixed(i), "{key} should remain editable via LiveStore");
+        }
+        assert!(!fixed(start("vehicle_auto_center").expect("vehicle_auto_center")));
     }
 }

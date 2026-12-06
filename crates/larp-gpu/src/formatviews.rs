@@ -45,16 +45,37 @@ pub(crate) fn pair(written: u32, read: u32) -> bool {
     CASTS.contains(&(written, read))
 }
 
+/// `LARP_CAST_VOLUMES=1`: volumes (3D textures) take the pair table's
+/// casts too. Without it a volume's views placed in another format keep
+/// the alias copy (`crate::texture::alias`): one compute pass reading a
+/// volume through the cast took 1.80 ms a frame against 0.42 ms on the copy
+/// (cool_fox's timing runs).
+pub(crate) fn cast_volumes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CAST_VOLUMES").is_some_and(|v| v == "1"))
+}
+
+/// Whether a texture of resource `dimension` is cast by the pair table:
+/// any but a volume, and a volume with `volumes` ([`cast_volumes`]).
+pub(crate) fn pairs_cast(dimension: u32, volumes: bool) -> bool {
+    const VOLUME: u32 = 4;
+    dimension != VOLUME || volumes
+}
+
 /// The formats outside its family a host texture of `format` (the host's),
-/// with resource `flags` and `samples`, is made castable to: those the pair
-/// table pairs with its format, for a texture shaders write (unordered
-/// access) that is no depth texture and has one sample; and the title's own
-/// castable list `title` (`crate::resource::create_committed3`), in the
-/// host's formats.
-pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
+/// with resource `flags`, `samples` and `dimension`, is made castable to:
+/// those the pair table pairs with its format, for a texture shaders write
+/// (unordered access) that is no depth texture, has one sample and is no
+/// volume ([`pairs_cast`]); and the title's own castable list `title`
+/// (`crate::resource::create_committed3`), in the host's formats.
+pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, dimension: u32, title: &[u32]) -> Vec<u32> {
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
-    let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
+    let mut casts: Vec<u32> = if flags & UNORDERED != 0
+        && flags & DEPTH == 0
+        && samples <= 1
+        && pairs_cast(dimension, cast_volumes())
+    {
         CASTS.iter().filter(|c| c.0 == format).map(|c| c.1).collect()
     } else {
         Vec::new()
@@ -191,4 +212,32 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNORDERED: u32 = 0x4;
+    const TEXTURE2D: u32 = 3;
+    const VOLUME: u32 = 4;
+
+    #[test]
+    fn volumes_keep_the_copy_unless_asked() {
+        assert!(pairs_cast(TEXTURE2D, false));
+        assert!(pairs_cast(TEXTURE2D, true));
+        assert!(!pairs_cast(VOLUME, false));
+        assert!(pairs_cast(VOLUME, true));
+    }
+
+    #[test]
+    fn casts_for_leaves_volumes_out_of_the_pair_table() {
+        assert_eq!(casts_for(42, UNORDERED, 1, TEXTURE2D, &[]), [67]);
+        let volume = casts_for(42, UNORDERED, 1, VOLUME, &[]);
+        if cast_volumes() {
+            assert_eq!(volume, [67]);
+        } else {
+            assert!(volume.is_empty());
+        }
+    }
 }

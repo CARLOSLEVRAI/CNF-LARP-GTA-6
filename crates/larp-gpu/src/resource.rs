@@ -1417,7 +1417,8 @@ pub(crate) enum Left {
     /// A shape [`alias_of`] would not take either.
     Shape,
     /// The texture's host copy is not castable to the format (made before
-    /// the rule, without the host's answer, or refused).
+    /// the rule, without the host's answer, or refused), or it is a volume
+    /// (`crate::formatviews::cast_volumes`).
     NotCastable,
 }
 
@@ -1446,6 +1447,11 @@ pub(crate) fn cast_at(
         }
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
+        }
+        // A volume keeps the copy even where the title's own castable list
+        // names the format (`crate::formatviews::pairs_cast`).
+        if !crate::formatviews::pairs_cast(w.dimension, crate::formatviews::cast_volumes()) {
+            return Some(Err(Left::NotCastable));
         }
         written
     };
@@ -2253,7 +2259,7 @@ fn host_texture(
         return Some((texture, Box::default()));
     };
     let device = host.device10()?;
-    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, d.dimension, title);
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
@@ -2746,7 +2752,7 @@ pub(crate) extern "system" fn create_at_address(
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
+                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, d.dimension, &[])
             } else {
                 Vec::new()
             };

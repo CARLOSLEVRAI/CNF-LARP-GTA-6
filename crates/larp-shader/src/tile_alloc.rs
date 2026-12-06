@@ -164,7 +164,7 @@ fn match_site(
     let mut lo = None;
     let mut rfl = None;
     let mut hi = None;
-    let mut add_slot = false;
+    let mut add_slot = None;
 
     for (i, inst) in insts.iter().enumerate().take(end).skip(add_idx + 1) {
         let name = inst.name().unwrap_or("");
@@ -215,7 +215,7 @@ fn match_site(
                 dwords: 1,
             })
         {
-            add_slot = true;
+            add_slot = Some(i);
             break;
         }
     }
@@ -223,14 +223,29 @@ fn match_site(
     let (lo_idx, lo_v) = lo?;
     let (rfl_idx, base_s) = rfl?;
     let (hi_idx, hi_v) = hi?;
-    if !add_slot {
-        return None;
-    }
+    let slot_idx = add_slot?;
 
     // Nothing between the atomic add and v_mbcnt_hi writes `res_v`.
     if insts[add_idx + 1..hi_idx]
         .iter()
         .any(|inst| writes_vgpr(inst, wave64, res_v))
+    {
+        return None;
+    }
+
+    // Nor may the values the matched operations leave live be clobbered
+    // before their last use: `lo_v` until v_mbcnt_hi reads it, `base_s`
+    // and `hi_v` until v_add_nc_u32 does. A write in between would leave
+    // the slot computed from a value the match did not see.
+    if insts[lo_idx + 1..hi_idx]
+        .iter()
+        .any(|inst| writes_vgpr(inst, wave64, lo_v))
+        || insts[rfl_idx + 1..slot_idx]
+            .iter()
+            .any(|inst| writes_sgpr(inst, wave64, base_s))
+        || insts[hi_idx + 1..slot_idx]
+            .iter()
+            .any(|inst| writes_vgpr(inst, wave64, hi_v))
     {
         return None;
     }
@@ -277,6 +292,32 @@ fn writes_vgpr(inst: &Instruction, wave64: bool, target: u8) -> bool {
                 && overlaps_vgpr(Some(data), target)
         }
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } | Fields::Exp { .. } => false,
+    }
+}
+
+fn writes_sgpr(inst: &Instruction, wave64: bool, target: u8) -> bool {
+    fn is_sgpr(op: Option<Operand>, target: u8) -> bool {
+        matches!(op, Some(Operand::Scalar { code, .. }) if code == target)
+    }
+    let name = inst.name().unwrap_or("");
+    match inst.fields(wave64) {
+        Fields::Valu(v) => is_sgpr(v.dst, target) || is_sgpr(v.carry, target),
+        Fields::Sop { dst, .. } => is_sgpr(dst, target),
+        Fields::Ds { dst, .. } => is_sgpr(dst, target),
+        Fields::Flat { dst, .. } => is_sgpr(dst, target),
+        Fields::Buffer { data, cache, .. } => {
+            (name.contains("_load_") || (name.contains("_atomic_") && cache.glc))
+                && is_sgpr(data, target)
+        }
+        Fields::Image { data, cache, .. } => {
+            (name.starts_with("image_load")
+                || name.starts_with("image_sample")
+                || name.starts_with("image_gather")
+                || name.starts_with("image_get_")
+                || (name.contains("_atomic_") && cache.glc))
+                && is_sgpr(Some(data), target)
+        }
+        Fields::Sopp { .. } | Fields::Smem { .. } | Fields::Exp { .. } | Fields::Vintrp { .. } => false,
     }
 }
 
@@ -539,5 +580,41 @@ mod tests {
         let orig = clobber.clone();
         assert!(!patch_code(HwStage::Cs, true, &mut clobber));
         assert_eq!(clobber, orig);
+    }
+
+    #[test]
+    fn rejects_clobbered_live_values() {
+        // A write to lo_v between v_mbcnt_lo and v_mbcnt_hi: the slot would
+        // be computed from a value the match did not see.
+        let mut clobber_lo = Vec::new();
+        append_alloc_block(&mut clobber_lo, 0, SITE_0);
+        push_words(&mut clobber_lo, &[v_cmpx_ne_u32(2, 0), s_cbranch_execz(11)]);
+        push_words(&mut clobber_lo, &[s_bcnt1_i32_b64_exec(12), S_WAITCNT_0, v_mov_b32_sgpr(14, 12)]);
+        push_words(&mut clobber_lo, &buffer_atomic_add_glc(14, 1, 8, 32));
+        push_words(&mut clobber_lo, &[S_WAITCNT_0]);
+        push_words(&mut clobber_lo, &vop3_2src(0x365, 15, 126, 128));
+        push_words(&mut clobber_lo, &[v_mov_b32_sgpr(15, 2)]); // clobbers lo_v
+        push_words(&mut clobber_lo, &[v_readfirstlane_b32(13, 14)]);
+        push_words(&mut clobber_lo, &vop3_2src(0x366, 16, 127, 256 + 15));
+        push_words(&mut clobber_lo, &[v_add_nc_u32_vop2(17, 13, 16), S_ENDPGM]);
+        let orig = clobber_lo.clone();
+        assert!(!patch_code(HwStage::Cs, true, &mut clobber_lo));
+        assert_eq!(clobber_lo, orig);
+
+        // A write to base_s between v_readfirstlane_b32 and v_add_nc_u32.
+        let mut clobber_base = Vec::new();
+        append_alloc_block(&mut clobber_base, 0, SITE_0);
+        push_words(&mut clobber_base, &[v_cmpx_ne_u32(2, 0), s_cbranch_execz(11)]);
+        push_words(&mut clobber_base, &[s_bcnt1_i32_b64_exec(12), S_WAITCNT_0, v_mov_b32_sgpr(14, 12)]);
+        push_words(&mut clobber_base, &buffer_atomic_add_glc(14, 1, 8, 32));
+        push_words(&mut clobber_base, &[S_WAITCNT_0]);
+        push_words(&mut clobber_base, &vop3_2src(0x365, 15, 126, 128));
+        push_words(&mut clobber_base, &[v_readfirstlane_b32(13, 14)]);
+        push_words(&mut clobber_base, &vop3_2src(0x366, 16, 127, 256 + 15));
+        push_words(&mut clobber_base, &[v_readfirstlane_b32(13, 14)]); // clobbers base_s
+        push_words(&mut clobber_base, &[v_add_nc_u32_vop2(17, 13, 16), S_ENDPGM]);
+        let orig = clobber_base.clone();
+        assert!(!patch_code(HwStage::Cs, true, &mut clobber_base));
+        assert_eq!(clobber_base, orig);
     }
 }

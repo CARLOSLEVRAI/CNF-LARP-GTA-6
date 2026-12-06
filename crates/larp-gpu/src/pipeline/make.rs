@@ -651,6 +651,9 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Every millisecond a title thread spent in a pipeline wait, sampled or not.
+static BLOCKED_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -709,6 +712,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    BLOCKED_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -722,6 +726,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
                 nth,
+                created_in_play = MADE_HERE.load(Ordering::Relaxed),
+                blocked_ms_total = BLOCKED_MS.load(Ordering::Relaxed),
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
@@ -765,6 +771,8 @@ fn end_episode() {
             s = format_args!("{:.1}", took.as_secs_f64()),
             pipelines_made_meanwhile = made_so_far().saturating_sub(e.made),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed).saturating_sub(e.here),
+            created_in_play = MADE_HERE.load(Ordering::Relaxed),
+            blocked_ms_total = BLOCKED_MS.load(Ordering::Relaxed),
             waits = e.waits,
             longest_s = format_args!("{:.1}", e.longest.as_secs_f64()),
             still_being_made = waiting(),
@@ -995,6 +1003,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
+    BLOCKED_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1336,6 +1345,7 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let waited = started.elapsed().min(left);
+    BLOCKED_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -1683,6 +1693,8 @@ fn say_drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+            created_in_play = MADE_HERE.load(Ordering::Relaxed),
+            blocked_ms_total = BLOCKED_MS.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),

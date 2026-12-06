@@ -415,9 +415,8 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             },
         );
         y += row;
-        // Reflex with the estimated latency (as the large panel's: the processor's and the card's
-        // times and half a frame).
-        let latency = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
+        // Reflex with the estimated latency (the same estimate as the large panel's).
+        let latency = s.latency_ms();
         let reflex = match e.reflex {
             Some(true) => format!("On \u{00b7} {latency:.1} ms"),
             Some(false) => tr("panel.off").to_owned(),

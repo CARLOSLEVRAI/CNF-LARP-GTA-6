@@ -9,6 +9,9 @@ pub(super) struct Snapshot {
     pub(super) gpu_ms: f64,
     pub(super) gpu_pct: u32,
     pub(super) submit_ms: f64,
+    /// Of a frame, the ms the title slept for Reflex and the ms of the present.
+    pub(super) sleep_ms: f64,
+    pub(super) present_ms: f64,
     pub(super) low1_fps: f64,
     pub(super) draws: u64,
     /// The mean of the draws over the whole time open (in play only).
@@ -81,6 +84,28 @@ pub(super) struct Snapshot {
     pub(super) worst_session: f32,
     #[allow(dead_code)] // (kept for the figures the large panel shows)
     pub(super) session_s: u64,
+}
+
+impl Snapshot {
+    /// The milliseconds of a frame the card was busy (the share of its clock), not the time the
+    /// submitting thread waited for it.
+    pub(super) fn gpu_busy_ms(&self) -> f64 {
+        self.frame_ms * f64::from(self.gpu_pct.min(100)) / 100.0
+    }
+
+    /// The milliseconds of a frame the processor side worked: the frame less what it spent asleep
+    /// for Reflex, waiting for the card and in the present (never under the submitting thread's own
+    /// work).
+    pub(super) fn cpu_busy_ms(&self) -> f64 {
+        (self.frame_ms - self.sleep_ms - self.gpu_ms - self.present_ms).max(self.submit_ms)
+    }
+
+    /// The response estimated from those two figures, one after the other (the panels' one
+    /// estimate: the stages overlap, and the real input-to-screen time also depends on the frame
+    /// queue, which is not measured).
+    pub(super) fn latency_ms(&self) -> f64 {
+        self.cpu_busy_ms() + self.gpu_busy_ms()
+    }
 }
 
 pub(super) fn gib(bytes: u64) -> f64 {

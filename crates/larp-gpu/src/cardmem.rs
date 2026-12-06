@@ -239,9 +239,28 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+const TIGHT_VRAM_BYTES: u64 = 8 << 30;
+
+fn is_tight_budget(budget: Option<u64>, asked: u64) -> bool {
+    if let Some(b) = budget {
+        return b <= TIGHT_VRAM_BYTES;
+    }
+    asked != 0 && asked <= TIGHT_VRAM_BYTES
+}
+
+fn place_limit(budget: u64) -> u64 {
+    if budget <= TIGHT_VRAM_BYTES { budget / 10 * 6 } else { budget / 10 * 8 }
+}
+
+/// Whether the card's effective VRAM budget is tight (<= 8 GiB).
+pub(crate) fn tight_vram() -> bool {
+    is_tight_budget(figures().map(|f| f.budget), ASKED.load(Relaxed))
+}
+
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let limit = place_limit(f.budget);
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -325,11 +344,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
-        )
+        let (block, small_block) =
+            crate::texheap::chosen_block_sizes().unwrap_or((crate::texheap::BLOCK, crate::texheap::BLOCK));
+        let sizes = if small_block == block {
+            format!("{} MB", mb(block))
+        } else {
+            format!("{} MB ({} MB on 4 KiB)", mb(block), mb(small_block))
+        };
+        format!("; the streamed textures' heaps: {blocks} of {sizes}, {} MB in heaps of one texture", mb(all.saturating_sub(pooled)))
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -351,4 +373,48 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+
+#[cfg(test)]
+mod tight_vram_tests {
+    use super::*;
+
+    #[test]
+    fn tight_vram_boundary_and_asked_fallback() {
+        let eight_gib = 8u64 << 30;
+        // Live figures() budget boundary: <= 8 GiB is tight, > 8 GiB is not.
+        assert!(is_tight_budget(Some(7200 << 20), 0));
+        assert!(is_tight_budget(Some(eight_gib), 0));
+        assert!(!is_tight_budget(Some(eight_gib + 1), 0));
+        assert!(!is_tight_budget(Some(12u64 << 30), 7200 << 20));
+
+        // Fallback to ASKED when figures() is unavailable.
+        assert!(!is_tight_budget(None, 0));
+        assert!(is_tight_budget(None, 7200 << 20));
+        assert!(is_tight_budget(None, eight_gib));
+        assert!(!is_tight_budget(None, eight_gib + 1));
+    }
+
+    /// The texture pools' heaps follow the 8 GiB boundary, by the live
+    /// budget or the launch's when there are no figures.
+    #[test]
+    fn texture_pool_heaps_follow_the_8_gib_boundary() {
+        let eight_gib = 8u64 << 30;
+        let tight = (16u64 << 20, 8u64 << 20);
+        let wide = (crate::texheap::BLOCK, crate::texheap::BLOCK);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(Some(eight_gib), 0)), tight);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(Some(eight_gib + 1), 0)), wide);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, eight_gib)), tight);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, eight_gib + 1)), wide);
+        assert_eq!(crate::texheap::block_sizes(is_tight_budget(None, 0)), wide);
+    }
+
+    #[test]
+    fn place_limit_switches_between_60_and_80_percent_at_8_gib() {
+        let eight_gib = 8u64 << 30;
+        assert_eq!(place_limit(eight_gib), eight_gib / 10 * 6);
+        assert_eq!(place_limit(eight_gib + 1), (eight_gib + 1) / 10 * 8);
+        assert_eq!(place_limit(12u64 << 30), (12u64 << 30) / 10 * 8);
+    }
 }

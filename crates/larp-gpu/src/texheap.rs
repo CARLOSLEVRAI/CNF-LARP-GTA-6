@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        small_block: u64,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -65,8 +71,22 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+/// The size of the pools' heaps, chosen once with the allocator: that of
+/// the textures that are no targets and of the targets (textures larger
+/// are given a heap of their own), and that of the textures placed on
+/// 4 KiB. [`BLOCK`] for every pool, but 16 MiB and 8 MiB where the card's
+/// budget is 8 GiB or less (`tight`, `crate::cardmem::tight_vram`).
+pub(crate) fn block_sizes(tight: bool) -> (u64, u64) {
+    if tight { (16 << 20, 8 << 20) } else { (BLOCK, BLOCK) }
+}
+
+/// The allocator and its pools (the shim's `Heaps`), kept for the run, with
+/// the size of the pools' heaps ([`block_sizes`]).
+struct Allocator {
+    heaps: *mut c_void,
+    block: u64,
+    small_block: u64,
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -84,17 +104,19 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    let mut heaps = std::ptr::null_mut();
+                    let (block, small_block) = block_sizes(crate::cardmem::tight_vram());
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, small_block, &mut heaps).ok()?;
+                    Ok(Allocator { heaps, block, small_block })
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB ({} MB for \
+                         those on 4 KiB) in the layer's pools, a heap made while the card's budget allows",
+                        allocator.block >> 20,
+                        allocator.small_block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,12 +142,12 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(allocator.block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
         larp_d3d12ma_texture(
-            allocator.0,
+            allocator.heaps,
             host.device.as_raw(),
             desc,
             state.0,
@@ -172,8 +194,14 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.heaps, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// The size of the pools' heaps the allocator was made with
+/// ([`block_sizes`]); `None` before the first texture.
+pub(crate) fn chosen_block_sizes() -> Option<(u64, u64)> {
+    ALLOCATOR.get()?.as_ref().map(|a| (a.block, a.small_block))
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -184,8 +212,27 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        larp_d3d12ma_blocks(allocator.heaps, &mut count, &mut pooled);
+        larp_d3d12ma_bytes(allocator.heaps, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pools keep heaps of 64 MiB over a budget of 8 GiB, in every pool
+    /// (those on 4 KiB too); on 8 GiB or less, 16 MiB and 8 MiB. Every size
+    /// is whole 64 KiB, D3D12's heap alignment.
+    #[test]
+    fn pool_heaps_are_smaller_only_on_a_tight_budget() {
+        assert_eq!(block_sizes(false), (BLOCK, BLOCK));
+        assert_eq!(block_sizes(true), (16 << 20, 8 << 20));
+        for tight in [false, true] {
+            let (block, small_block) = block_sizes(tight);
+            assert!(small_block <= block && block <= BLOCK);
+            assert!(block.is_multiple_of(64 << 10) && small_block.is_multiple_of(64 << 10));
+        }
+    }
 }

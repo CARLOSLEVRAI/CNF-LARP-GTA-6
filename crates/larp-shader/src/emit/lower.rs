@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -260,6 +260,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Computed barycentrics i and j as raw bits, by interpolation mode
+    /// ([`Lower::computed_barycentric`]).
+    bary_made: HashMap<u8, [V; 2]>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1974,6 +1977,69 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Whether the host cannot read `SV_Barycentrics` ([`set_computed_barycentrics`]).
+static COMPUTED_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host's driver refuses pixel shaders that read `SV_Barycentrics`
+/// (NVIDIA 621.24 and 621.47 on an RTX 5080 do, while reporting the feature:
+/// `larp_gpu::baryprobe`), so the weights are computed instead
+/// ([`computed_barycentrics`]). Set before anything is translated; part of
+/// the shader cache's key.
+pub fn set_computed_barycentrics(on: bool) {
+    COMPUTED_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether barycentric weights are computed from the clip positions of the
+/// triangle's vertices instead of read from `SV_Barycentrics`: the host's
+/// driver cannot read them ([`set_computed_barycentrics`]), or
+/// `LARP_COMPUTED_BARYCENTRICS=1` asks (`0` forbids).
+///
+/// Every stage with a position output then also writes the position to
+/// [`CLIP_NAME`] 0 and 1 (rows [`CLIP_ROWS`]: the stages are translated
+/// apart, so the rows are fixed), and a pixel program that reads a
+/// barycentric declares the first interpolated (P, the pixel's clip
+/// position) and the second constant (p0, p1, p2 with `attributeAtVertex`,
+/// which such a driver does compile). With d = P - p0, e1 = p1 - p0,
+/// e2 = p2 - p0 and n = e1 x e2, over (x, y, w):
+/// i = (d x e2) . n / n . n and j = (e1 x d) . n / n . n,
+/// the weights of vertices 1 and 2, perspective-correct as clip space is
+/// linear in them. The screen-linear ones are i w1 / s and j w2 / s with
+/// s = (1 - i - j) w0 + i w1 + j w2.
+pub fn computed_barycentrics() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| match std::env::var("LARP_COMPUTED_BARYCENTRICS").ok()?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| COMPUTED_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The semantic of the two copies of the position ([`computed_barycentrics`]).
+pub(crate) const CLIP_NAME: &str = "LARPCLIP";
+/// Their rows, the last two a signature has.
+pub(crate) const CLIP_ROWS: [u32; 2] = [30, 31];
+
+/// The two copies of the position a stage with a position output writes
+/// ([`computed_barycentrics`]), or why they cannot be added to `outputs`.
+pub(crate) fn clip_outputs(outputs: &[SigElement]) -> Result<[SigElement; 2], &'static str> {
+    if outputs.iter().any(|e| e.row.is_some_and(|r| r + 1 > CLIP_ROWS[0])) {
+        return Err("outputs in the rows the clip positions for computed barycentrics take");
+    }
+    Ok([0u32, 1].map(|index| SigElement {
+        name: CLIP_NAME.into(),
+        index,
+        kind: 0,
+        comp: 9,
+        interp: if index == 0 { 2 } else { 1 },
+        row: Some(CLIP_ROWS[index as usize]),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    }))
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2689,6 +2755,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            bary_made: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -3850,6 +3917,9 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if computed_barycentrics() {
+            return self.computed_barycentric(mode, index);
+        }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
@@ -3890,6 +3960,106 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// Barycentric `index` (0 i, 1 j) of interpolation mode `mode`, computed
+    /// from the clip positions the stage before writes
+    /// ([`computed_barycentrics`]), as raw bits; made once per mode, in the
+    /// entry block.
+    fn computed_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        if let Some(made) = self.bary_made.get(&mode) {
+            return Val::I32(made[usize::from(index)]);
+        }
+        // P is evaluated where the mode evaluates (centre, centroid or
+        // sample), always with perspective.
+        let at = match mode {
+            2 | 4 => 2,
+            3 | 5 => 3,
+            _ => 6,
+        };
+        let mut ids = [0usize; 2];
+        for (k, interp) in [(0usize, at), (1, 1)] {
+            let found = self.s.inputs.iter().position(|e| e.name == CLIP_NAME && e.index == k as u32);
+            ids[k] = match found {
+                Some(id) if self.s.inputs[id].interp == interp => id,
+                Some(_) => return Val::Missing("computed barycentrics evaluated at two places"),
+                None => {
+                    if self.s.inputs.iter().any(|e| e.name != CLIP_NAME && e.row.is_some_and(|r| r + 1 > CLIP_ROWS[0])) {
+                        return Val::Missing("inputs in the rows the clip positions for computed barycentrics take");
+                    }
+                    self.s.inputs.push(SigElement {
+                        name: CLIP_NAME.into(),
+                        index: k as u32,
+                        kind: 0,
+                        comp: 9,
+                        interp,
+                        row: Some(CLIP_ROWS[k]),
+                        col: 0,
+                        cols: 4,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+        }
+        let entry = self.s.entry;
+        let f32t = self.s.t.f32;
+        // (x, y, w) of P and of the three vertices.
+        const XYW: [u8; 3] = [0, 1, 3];
+        let mut loaded = Vec::with_capacity(3);
+        for col in XYW {
+            let Val::I32(bits) = self.load_any_input(ids[0], col) else {
+                return Val::Missing("an input");
+            };
+            loaded.push(self.s.m.cast(entry, Cast::Bitcast, bits, f32t));
+        }
+        let p: [V; 3] = [loaded[0], loaded[1], loaded[2]];
+        let vertex: [[V; 3]; 3] = [0u8, 1, 2].map(|k| XYW.map(|col| self.vertex_input(ids[1], col, k)));
+        let m = &mut self.s.m;
+        let sub = |m: &mut Module, a: [V; 3], b: [V; 3]| [0, 1, 2].map(|c| m.bin(entry, Bin::Sub, a[c], b[c]));
+        let cross = |m: &mut Module, a: [V; 3], b: [V; 3]| {
+            [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
+                let l = m.bin(entry, Bin::Mul, a[u], b[v]);
+                let r = m.bin(entry, Bin::Mul, a[v], b[u]);
+                m.bin(entry, Bin::Sub, l, r)
+            })
+        };
+        let dot = |m: &mut Module, a: [V; 3], b: [V; 3]| {
+            let x = m.bin(entry, Bin::Mul, a[0], b[0]);
+            let y = m.bin(entry, Bin::Mul, a[1], b[1]);
+            let z = m.bin(entry, Bin::Mul, a[2], b[2]);
+            let xy = m.bin(entry, Bin::Add, x, y);
+            m.bin(entry, Bin::Add, xy, z)
+        };
+        let d = sub(m, p, vertex[0]);
+        let e1 = sub(m, vertex[1], vertex[0]);
+        let e2 = sub(m, vertex[2], vertex[0]);
+        let n = cross(m, e1, e2);
+        let nn = dot(m, n, n);
+        let de2 = cross(m, d, e2);
+        let e1d = cross(m, e1, d);
+        let i_n = dot(m, de2, n);
+        let j_n = dot(m, e1d, n);
+        let mut i = m.bin(entry, Bin::SDiv, i_n, nn);
+        let mut j = m.bin(entry, Bin::SDiv, j_n, nn);
+        if matches!(mode, 4 | 5 | 7) {
+            // Screen-linear: each weight by its vertex's w, renormalised.
+            let one = m.f32(1f32.to_bits());
+            let ij = m.bin(entry, Bin::Add, i, j);
+            let b0 = m.bin(entry, Bin::Sub, one, ij);
+            let t0 = m.bin(entry, Bin::Mul, b0, vertex[0][2]);
+            let t1 = m.bin(entry, Bin::Mul, i, vertex[1][2]);
+            let t2 = m.bin(entry, Bin::Mul, j, vertex[2][2]);
+            let t01 = m.bin(entry, Bin::Add, t0, t1);
+            let s = m.bin(entry, Bin::Add, t01, t2);
+            i = m.bin(entry, Bin::SDiv, t1, s);
+            j = m.bin(entry, Bin::SDiv, t2, s);
+        }
+        let i32t = self.s.t.i32;
+        let made = [i, j].map(|w| self.s.m.cast(entry, Cast::Bitcast, w, i32t));
+        self.bary_made.insert(mode, made);
+        Val::I32(made[usize::from(index)])
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -13696,6 +13866,15 @@ impl<'a> Lower<'a> {
             };
             if let Some((id, col)) = found {
                 stores.push((id, col, value, None));
+            }
+            // The position again, for the pixel stage's computed
+            // barycentrics ([`computed_barycentrics`]).
+            if e.target == Target::Position(0) {
+                for (id, o) in outputs.iter().enumerate() {
+                    if o.name == CLIP_NAME {
+                        stores.push((id, ch, value, None));
+                    }
+                }
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {

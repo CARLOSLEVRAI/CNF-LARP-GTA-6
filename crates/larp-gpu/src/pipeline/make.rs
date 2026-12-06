@@ -37,6 +37,50 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The host refused a pipeline on this thread for want of memory
+    /// ([`note_graphics_error`]) since [`Pending::make`] last cleared it.
+    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host refused for want of memory: the system's commit
+/// limit reached (the driver's compiler commits as it works), not a
+/// pipeline it cannot make.
+pub(super) fn out_of_memory(error: &windows::core::Error) -> bool {
+    error.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+}
+
+/// A host refusal of a pipeline or root signature. One for want of memory
+/// is noted for [`Pending::make`], which makes it again later instead of
+/// keeping the refusal, and stops making graphics pipelines nothing has
+/// asked for.
+pub(super) fn note_graphics_error(error: &windows::core::Error) {
+    if out_of_memory(error) {
+        // (Not where the driver refuses SV_Barycentrics with this answer:
+        // `crate::baryprobe`. Making it again gets the same.)
+        OUT_OF_MEMORY.set(!crate::baryprobe::refused());
+        if !DEFER_GRAPHICS_WARMUP.swap(true, Ordering::Relaxed) {
+            tracing::warn!("graphics pipeline memory exhausted: deferring speculative graphics compiles to first draw");
+        }
+    }
+}
+
+/// Pipelines the host refused for want of memory and that are to be made
+/// again ([`Pending::make`]).
+static OUT_OF_MEMORY_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Refusals for want of memory after which one is kept ([`Pending::make`]).
+const MOST_RETRIES: u32 = 6;
+
+/// Frames a pipeline refused for want of memory waits before it is made
+/// again, after its `tries`th refusal: half a second at 60, doubling, at
+/// most ten seconds.
+fn retry_frames(tries: u32) -> u64 {
+    (30u64 << tries.saturating_sub(1).min(5)).min(600)
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -58,6 +102,10 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Refusals for want of memory, and the frame before which it is not
+    /// made again ([`Pending::make`], [`ready`]).
+    out_of_memory: std::sync::atomic::AtomicU32,
+    retry_at: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -80,6 +128,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            out_of_memory: std::sync::atomic::AtomicU32::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -98,6 +148,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
+            out_of_memory: std::sync::atomic::AtomicU32::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -144,9 +196,11 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
+        OUT_OF_MEMORY.set(false);
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
+        let defer = warming && DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed);
+        let (mut made, passed) = if defer { (None, true) } else { super::blobs::unless_on_disk(warming, host) };
+        if passed || (warming && made.is_none() && DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed)) {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -163,6 +217,40 @@ impl Pending {
                 return;
             }
             made = host();
+        }
+        // The driver's compiler also answers this for a program it cannot
+        // compile at all (one at every start, memory free): after
+        // `MOST_RETRIES` the refusal is kept as the answer.
+        if made.is_none() && OUT_OF_MEMORY.take() && self.out_of_memory.load(Ordering::Relaxed) < MOST_RETRIES {
+            // Refused for want of memory: not kept as the answer. It stands
+            // as not queued, so waiters stop waiting and a draw asking after
+            // `retry_at` queues it again.
+            let tries = self.out_of_memory.fetch_add(1, Ordering::Relaxed) + 1;
+            let wait = retry_frames(tries);
+            self.retry_at.store(crate::frame::current() + wait, Ordering::Relaxed);
+            {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            }
+            if OUT_OF_MEMORY_RETRIES.fetch_add(1, Ordering::Relaxed) < 16 || tries.is_power_of_two() {
+                tracing::warn!(
+                    pipeline = %self.key,
+                    tries,
+                    retry_in_frames = wait,
+                    "pipeline: refused for want of memory, to be made again"
+                );
+            }
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
+        if self.out_of_memory.load(Ordering::Relaxed) != 0 && made.is_some() {
+            tracing::info!(
+                pipeline = %self.key,
+                tries = self.out_of_memory.load(Ordering::Relaxed),
+                "pipeline: made after refusals for want of memory"
+            );
         }
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || {
@@ -197,6 +285,14 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Refused for want of memory and not queued again yet: nothing is
+    /// making it, so a wait for it ends.
+    fn backed_off(&self) -> bool {
+        self.made.get().is_none()
+            && self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+            && self.out_of_memory.load(Ordering::Relaxed) != 0
     }
 
     /// Whether it is a compute pipeline.
@@ -328,6 +424,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
+    }
+    if p.made.get().is_none() && frame < p.retry_at.load(Ordering::Relaxed) {
+        // Refused for want of memory a moment ago ([`Pending::make`]).
+        return None;
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -495,7 +595,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.backed_off() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -801,7 +901,7 @@ fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.backed_off() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;

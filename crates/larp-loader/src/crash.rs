@@ -361,7 +361,23 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if FATAL.contains(&record.ExceptionCode) {
+        // Driver-handled compiler breakpoints can recur thousands of times
+        // at the same address. Keep the first stack and all terminal reports.
+        if record.ExceptionCode == EXCEPTION_BREAKPOINT {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static DRIVER_SITE: AtomicUsize = AtomicUsize::new(0);
+            let site = record.ExceptionAddress as usize;
+            if site != 0 && DRIVER_SITE.load(Ordering::Relaxed) == site {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if module_of(site).is_some_and(|name| {
+                name.split('+').next().is_some_and(|dll| dll.eq_ignore_ascii_case("nvgpucomp64.dll"))
+            }) && DRIVER_SITE.swap(site, Ordering::Relaxed) == site {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        }
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
     }

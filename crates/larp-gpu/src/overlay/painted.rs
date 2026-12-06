@@ -580,14 +580,20 @@ fn paint_loop(from: Receiver<Ask>) {
         }
         // The card's memory asked once for the figures and the extras.
         // (None for the small panel, and for the medium one with the parts that show it hidden.)
-        let wants_memory = size == Size::Medium
-            && [
+        let wants_memory = match size {
+            Size::Small | Size::Off => false,
+            Size::Medium => [
                 super::panels::Part::System,
                 super::panels::Part::Pools,
                 super::panels::Part::MiniGraphs,
             ]
             .into_iter()
-            .any(super::panels::shows);
+            .any(super::panels::shows),
+            // (The card's column shows it, and the response's "limited by" can name it.)
+            Size::Large => [super::panels::Part::LargeGpu, super::panels::Part::LargeResponse]
+                .into_iter()
+                .any(super::panels::shows),
+        };
         let groups = if wants_memory { crate::host::host().and_then(|h| h.video_memory_groups()) } else { None };
         let mut s = if size == Size::Small {
             frozen.small_snapshot(&rates)

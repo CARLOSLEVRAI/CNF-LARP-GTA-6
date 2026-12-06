@@ -196,6 +196,10 @@ struct ConvolutionState {
     /// stream's output is zero, and the convolution is not run (the title
     /// activates one stream per emitter and most are silent at any moment).
     silent_blocks: usize,
+    /// Whether quiet blocks are skipped. Always on in a run; a test turns it
+    /// off to hold the same response's always-convolve output beside it and
+    /// prove the skip inaudible.
+    skip_silence: bool,
 }
 
 impl ConvolutionState {
@@ -235,6 +239,7 @@ impl ConvolutionState {
             ring_head: 0,
             fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
             silent_blocks: 0,
+            skip_silence: true,
         })
     }
 
@@ -246,7 +251,7 @@ impl ConvolutionState {
         // `x == 0.0` test never fired. Only the ring advances, with a zero
         // block, so a later sound does not convolve audio from before.
         let peak = input[..BLOCK_SIZE].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        if peak < SILENCE {
+        if peak < SILENCE && self.skip_silence {
             self.silent_blocks += 1;
             if self.silent_blocks > self.num_partitions {
                 let head = self.ring_head * HALF_BINS;
@@ -685,4 +690,62 @@ mod tests {
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
+    /// The skip has to be inaudible, not merely cheap: after an impulse, every
+    /// quiet block up to the response's whole length must give the same output
+    /// as the always-convolve path, the skip may engage only past it, and a
+    /// later impulse must carry nothing from before the silence.
+    #[test]
+    fn silence_skip_matches_the_always_convolve_path_through_the_tail() {
+        // Three partitions with energy in each, so the tail runs on past the
+        // block that was fed.
+        let mut ir = vec![0.0f32; 3 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 8] = 0.5;
+        ir[2 * FFT_SIZE + 2 * 16] = 0.25;
+
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut skipping = ConvolutionState::from_desc(&desc).expect("three partitions");
+        let mut reference = ConvolutionState::from_desc(&desc).expect("three partitions");
+        reference.skip_silence = false;
+        assert_eq!(skipping.num_partitions, 3);
+
+        let mut impulse = vec![0.0f32; BLOCK_SIZE];
+        impulse[0] = 1.0;
+        let zeros = vec![0.0f32; BLOCK_SIZE];
+        let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+
+        // The impulse itself.
+        skipping.process(&impulse, &mut a, [1.0, 1.0]);
+        reference.process(&impulse, &mut b, [1.0, 1.0]);
+        assert_eq!(a, b, "the impulse differs from the always-convolve path");
+
+        // Quiet blocks: identical for as long as the tail lasts, then both are
+        // silent. The skip is only allowed to engage once the response's whole
+        // length has been fed.
+        for block in 0..skipping.num_partitions + 2 {
+            skipping.process(&zeros, &mut a, [1.0, 1.0]);
+            reference.process(&zeros, &mut b, [1.0, 1.0]);
+            assert_eq!(
+                a, b,
+                "quiet block {block} differs from the always-convolve path"
+            );
+            if block + 1 > skipping.num_partitions {
+                assert!(
+                    a.iter().all(|&s| s == 0.0),
+                    "block {block} is past the tail and must be silent"
+                );
+            }
+        }
+
+        // A new impulse is heard, and nothing from before the silence comes
+        // back with it.
+        skipping.process(&impulse, &mut a, [1.0, 1.0]);
+        reference.process(&impulse, &mut b, [1.0, 1.0]);
+        assert_eq!(a, b, "the impulse after the silence differs");
+        assert!(
+            a.iter().any(|s| s.abs() > 1e-6),
+            "the impulse after the silence must be heard"
+        );
+    }
 }
+

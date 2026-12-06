@@ -30,7 +30,7 @@ Choose whichever workflow you prefer:
 
 - **`devenv`**: run `devenv shell` in the repository root, or invoke the bundled commands (`larp-build`, `larp-setup`, `larp-run`, `larp-check`).
 - **`direnv`**: run `direnv allow` once so entering the repository directory loads `devenv` automatically (falling back to `use flake` when `devenv` is not installed).
-- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable).
+- **`nix develop` / scripts directly**: the scripts under `linux/` automatically enter `nix develop` when `nix` is installed, the checkout has a `flake.nix` and any tool is missing (set `LARP_NO_NIX_AUTO=1` to disable). They keep a copy of `flake.nix` and `flake.lock` in `nix-flake/<hash>/` under the cache directory (`LARP_LINUX_CACHE`; by default `~/.cache/larp`, or `$LARP_HOME/cache` when `LARP_HOME` is set) and start the shell from that copy.
 
 ### Arch / Fedora / Debian & Ubuntu
 
@@ -109,7 +109,7 @@ Once configured, you can start the game simply with:
 
 ## MAKO Frame Generation (optional)
 
-[MAKO Renderer](https://github.com/eugeniosegala/MAKO) is a Vulkan layer that generates frames outside `larp`, between vkd3d-proton and the screen, from the finished frames (no depth or motion vectors from the title; any card; needs no upscaler). `larp` loads nothing of it: it only sets MAKO's rate, from the `F10` menu's **Frame generation: off / 2x / 3x / 4x**, and MAKO takes a change within a quarter of a second. The menu's **Frame generator** has two entries for it, each a profile of its own in MAKO's settings file, with its own settings:
+[MAKO Renderer](https://github.com/eugeniosegala/MAKO) is a Vulkan layer that generates frames outside `larp`, between vkd3d-proton and the screen, from the finished frames (no depth or motion vectors from the title; any card; needs no upscaler). `larp` loads nothing of it: it only sets MAKO's rate, from the `F10` menu's **Frame generation: off / 2x … 5x** (MAKO's most is 5x; the menu's 6x asks it for 5x), and MAKO takes a change within a quarter of a second. The menu's **Frame generator** has two entries for it, each a profile of its own in MAKO's settings file, with its own settings:
 
 | Entry | Profile | What generates |
 |---|---|---|

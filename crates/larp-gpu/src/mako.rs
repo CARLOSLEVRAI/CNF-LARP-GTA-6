@@ -43,9 +43,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The most frames asked of MAKO to one of the title's: the menu's 4x.
-/// (MAKO's own most is 5x.)
-const MOST: u32 = 3;
+/// The most frames asked of MAKO to one of the title's: its own most, a
+/// `multiplier` of 5 (5x). The menu's 6x asks it for that.
+const MOST: u32 = 4;
 
 /// MAKO's record is read again this long after it was last read.
 const READ_AGAIN: Duration = Duration::from_secs(1);
@@ -84,11 +84,11 @@ impl Kind {
         }
     }
 
-    /// Its name in a sentence.
+    /// Its name in a sentence of the menu's status line, in any language.
     fn long(self) -> &'static str {
         match self {
             Kind::Mako => "MAKO FG",
-            Kind::Lsfg => "Lossless Scaling's model (LSFG), run by MAKO,",
+            Kind::Lsfg => "LSFG (MAKO)",
         }
     }
 }
@@ -289,7 +289,7 @@ pub(crate) fn status(count: u32) -> String {
     if let Some(why) = &held(&ASKED).failed {
         return larp_core::i18n::format("status.not_there", &[&format!("MAKO's file: {why}")]);
     }
-    match generating() {
+    let mut said = match generating() {
         Some((kind, Ok(each))) => {
             larp_core::i18n::format("status.fg_mako_runs", &[&kind.long(), &each, &(each + 1)])
         }
@@ -298,8 +298,17 @@ pub(crate) fn status(count: u32) -> String {
             &[&kind.long(), &kind.profile()],
         ),
         Some((kind, Err(why))) => {
-            larp_core::i18n::format("status.not_there", &[&format!("{}: {why}", kind.name())])
+            return larp_core::i18n::format(
+                "status.not_there",
+                &[&format!("{}: {why}", kind.name())],
+            );
         }
-        None => String::new(),
+        None => return String::new(),
+    };
+    // More was asked for than MAKO makes (the menu's 6x).
+    if count > MOST {
+        said.push(' ');
+        said.push_str(&larp_core::i18n::format("status.fg_most", &[&(MOST + 1)]));
     }
+    said
 }

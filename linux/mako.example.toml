@@ -8,8 +8,8 @@
 #          its own model)
 # MAKO takes its profile when the game starts: linux/run.sh names the one of
 # the generator the menu last saved. larp.exe sets the two live values of the
-# profile it runs (Frame generation: off, 2x, 3x, 4x) and switches the other
-# profile off:
+# profile it runs (Frame generation: off, 2x to 5x; the menu's 6x is MAKO's
+# 5x) and switches the other profile off:
 #   frame_generation_enabled   false is MAKO's 0x: the game's frames as they are
 #   multiplier                 the total output rate, 2 to 5
 # Everything else is yours, each profile on its own: edit it here, or with

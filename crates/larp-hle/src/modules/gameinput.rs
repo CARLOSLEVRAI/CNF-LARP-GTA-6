@@ -1586,7 +1586,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
+        /// This poll's XInput slots and PlayStation HID pads, taken at slot 0.
+        poll: super::playstation::Poll,
     }
 
     impl Source for Host {
@@ -1605,13 +1606,16 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
-                } else {
-                    super::playstation::pads()
-                };
+                // The slots XInput lists now decide the whole poll: the
+                // empty-slot thread can list a pad at any moment.
+                let xinput = std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed));
+                self.poll = super::playstation::Poll::start(
+                    super::playstation::mode(),
+                    xinput,
+                    super::playstation::pads,
+                );
             }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
+            if self.poll.asks_xinput(slot) {
                 let mut state = XINPUT_STATE::default();
                 let asked = Instant::now();
                 // SAFETY: room for the state.
@@ -1627,13 +1631,11 @@ mod host {
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
+                self.poll.xinput_gone(slot);
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            if let Some((ps_id, ps_pad)) = self.poll.hid_pad(slot) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);

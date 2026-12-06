@@ -313,3 +313,29 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+
+    // Absent entry: never skipped, even while warming.
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Populate entry on disk.
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+
+    // Not warming (a draw requested it): must not skip.
+    let (skipped, passed) = unless_on_disk(false, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(!skipped);
+    assert!(!passed);
+
+    // Warming with entry present: skips early before CreateRootSignature / PSO build.
+    let before = PASSED_OVER.load(Relaxed);
+    let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
+    assert!(skipped);
+    assert!(passed);
+    assert!(PASSED_OVER.load(Relaxed) > before);
+}

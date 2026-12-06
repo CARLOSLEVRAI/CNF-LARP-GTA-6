@@ -191,13 +191,46 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// `LARP_MATCH_MONITOR=1`: the size of the primary display's current mode
+/// when it is smaller than 4K (the title's output then is the monitor's, not
+/// 3840x2160 shown scaled down); `None` when off or it cannot be read.
+fn monitor_size() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        if !std::env::var("LARP_MATCH_MONITOR").is_ok_and(|v| !matches!(v.trim(), "" | "0")) {
+            return None;
+        }
+        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+        // SAFETY: a plain query into a zeroed record of its own size.
+        let (w, h) = unsafe {
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
+                return None;
+            }
+            (mode.dmPelsWidth, mode.dmPelsHeight)
+        };
+        let size = (1280..3840).contains(&w).then_some((w, h));
+        tracing::info!(?size, width = w, height = h, "settings: LARP_MATCH_MONITOR asks for the monitor's size");
+        size
+    })
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
+            .find_map(|name| std::env::var(name).ok())
+            .or_else(|| monitor_size().map(|(w, h)| format!("{w}x{h}")))?
+    } else if matches!(s.target, Target::UpscalerScale) {
+        // The render size stays what the default makes of a 4K output
+        // (1920 wide) while the output is the monitor's.
+        std::env::var(var).ok().or_else(|| {
+            let explicit = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"].into_iter().any(|name| std::env::var_os(name).is_some());
+            monitor_size().filter(|_| !explicit).map(|(w, _)| format!("{:.4}", 1920.0 / f64::from(w)))
+        })?
     } else {
         std::env::var(var).ok()?
     };

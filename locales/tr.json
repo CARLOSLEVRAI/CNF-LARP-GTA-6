@@ -6,6 +6,7 @@
         "tr-CY"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] {0} GB video belleği ve oyunun varsayılan 4K çıkışı: düşük kare hızı bekleyin. data/<title>/settings.ini içinde resolution = 1920x1080 ve upscaler = dlss veya fsr ayarlayın ya da F10 menüsünden seçin (bkz. docs/low-vram-preset.md). LARP_NO_ADVISOR=1 bunu gizler.",
         "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader yığını varsayılan 512 MiB (0x887A0005 Device Lost çökmelerine yol açabilir).",
         "advisor.ram_below_rated": "[advisor] Masaüstü RAM {0} MT/s hızında çalışıyor (nominal {1} MT/s — BIOS'ta XMP/EXPO kapalı görünüyor).",

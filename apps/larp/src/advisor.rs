@@ -4,6 +4,8 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Whether the main GPU has 8 GiB of video memory or less while the title still renders at
+//!    its default 4K output (no `resolution` chosen in `settings.ini` or `LARP_RESOLUTION`).
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
@@ -27,8 +29,76 @@ pub fn check() {
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "{}",
+            larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
     }
+
+    // 3. Small video memory + default 4K output.
+    if let Some(gb) = low_vram_gb() {
+        if !resolution_chosen() {
+            eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
+        }
+    }
+}
+
+/// Video memory of the main hardware adapter, in whole GiB, when it is `LOW_VRAM_GIB` or less.
+#[cfg(windows)]
+fn low_vram_gb() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        // Adapter 0 is the one Windows prefers; skip software (WARP) adapters.
+        let desc = factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        is_low_vram(desc.DedicatedVideoMemory as u64)
+    }
+}
+
+/// Cards at or under this much video memory struggle at the title's default 4K output.
+const LOW_VRAM_GIB: u64 = 8;
+
+/// `Some(whole GiB, rounded)` when `bytes` is a real but small amount of video memory.
+/// Integrated GPUs report a few hundred MiB here, so under 2 GiB is not advised on.
+fn is_low_vram(bytes: u64) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    let gib = (bytes + GIB / 2) / GIB;
+    (2..=LOW_VRAM_GIB).contains(&gib).then_some(gib)
+}
+
+/// True when the user already picked a resolution: `LARP_RESOLUTION`, or a non-default
+/// `resolution` in any `data/<title>/settings.ini`.
+fn resolution_chosen() -> bool {
+    if std::env::var_os("LARP_RESOLUTION").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(data) = std::env::var_os("LARP_DATA_DIR") else {
+        return false;
+    };
+    let Ok(dirs) = std::fs::read_dir(data) else {
+        return false;
+    };
+    dirs.flatten().any(|d| {
+        std::fs::read_to_string(d.path().join("settings.ini"))
+            .is_ok_and(|text| ini_resolution_set(&text))
+    })
+}
+
+/// True when `text` has a `resolution = <value>` line whose value is not `default`.
+fn ini_resolution_set(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split([';', '#']).next().unwrap_or("").trim();
+        line.split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("resolution")
+                && !v.trim().is_empty()
+                && !v.trim().eq_ignore_ascii_case("default")
+        })
+    })
 }
 
 #[cfg(not(windows))]
@@ -41,12 +111,7 @@ pub fn check() {}
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
-        ) -> u32;
+        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -114,7 +179,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated};
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -172,6 +237,34 @@ mod tests {
         // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
-        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+        assert_eq!(
+            parse_smbios_ram_below_rated(&unterminated),
+            Some((2133, 3200))
+        );
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn low_vram_thresholds() {
+        assert_eq!(is_low_vram(6 * GIB), Some(6));
+        assert_eq!(is_low_vram(8 * GIB), Some(8));
+        assert_eq!(is_low_vram(12 * GIB), None);
+        assert_eq!(
+            is_low_vram(512 << 20),
+            None,
+            "integrated GPUs are not advised on"
+        );
+    }
+
+    #[test]
+    fn ini_resolution() {
+        assert!(!ini_resolution_set("resolution = default\n"));
+        assert!(!ini_resolution_set("; resolution = 1920x1080\n"));
+        assert!(!ini_resolution_set("frame_rate = 60\n"));
+        assert!(ini_resolution_set(
+            "[picture]\nresolution = 1920x1080 ; mine\n"
+        ));
+        assert!(ini_resolution_set("Resolution=2560x1440"));
     }
 }

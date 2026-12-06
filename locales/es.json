@@ -7,6 +7,7 @@
         "es-419"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[asesor] {0} GB de memoria de vídeo y la salida 4K por defecto del juego: espera pocos FPS. Pon resolution = 1920x1080 con upscaler = dlss o fsr en data/<title>/settings.ini, o elígelo en el menú F10 (ver docs/low-vram-preset.md). LARP_NO_ADVISOR=1 lo oculta.",
         "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",

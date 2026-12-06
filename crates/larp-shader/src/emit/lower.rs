@@ -1625,9 +1625,11 @@ const MEETING_MODE: u32 = 1 | 8;
 /// every way into and out of such a region passes a block all lanes run, and the waves meet
 /// there: before the exit of an all-lane block into a region with LDS accesses, and at the
 /// start of an all-lane block entered from one. Accesses in all-lane blocks get their own
-/// barrier as before. What that cannot order is a write and a read inside one region (blocks
-/// joined without an all-lane block between them): refused.
-/// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// barrier as before. What that cannot order is a write and a read, or a plain write and an
+/// atomic write, inside one region (blocks joined without an all-lane block between them):
+/// refused.
+/// shortcut: two plain writes (or two atomic writes) in one region are taken not to race on
+/// the same dword from both halves.
 ///
 /// `lane`: the lanes' numbers in a thread group that is one console wave ([`half_lane`]). A
 /// region that only lanes of one half of the console wave enter (lanes 0..31, or 32..63: one
@@ -1667,9 +1669,11 @@ fn lds_meetings(
             }
         }
     }
-    // per region: LDS reads, LDS writes
+    // per region: LDS reads, LDS writes (plain ds_write* vs atomic)
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut plain_writes = vec![false; n];
+    let mut atomic_writes = vec![false; n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -1684,12 +1688,17 @@ fn lds_meetings(
                 reads[r] = true;
             } else {
                 writes[r] = true;
+                if name.starts_with("ds_write") {
+                    plain_writes[r] = true;
+                } else {
+                    atomic_writes[r] = true;
+                }
             }
         }
     }
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
-    for r in (0..n).filter(|&r| reads[r] && writes[r]) {
+    for r in (0..n).filter(|&r| (reads[r] && writes[r]) || (plain_writes[r] && atomic_writes[r])) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
@@ -2613,7 +2622,10 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes
+                || (one_wave && s.lds_dwords > 0)
+                || (!host_uses_wave32() && wave == 64 && group.is_multiple_of(64))
+            {
                 s.wave_size = Some(wave);
             }
         }

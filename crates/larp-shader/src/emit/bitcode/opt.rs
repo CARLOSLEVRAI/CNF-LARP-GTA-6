@@ -643,7 +643,17 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let effect = effects[*f as usize];
+                if effect == Effect::Pure
+                    && self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                    && args.get(2).is_none_or(|&row| self.int_k(row).is_none())
+                {
+                    Effect::Reads
+                } else {
+                    effect
+                }
+            }
         }
     }
 

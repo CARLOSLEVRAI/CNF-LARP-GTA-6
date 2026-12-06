@@ -458,12 +458,16 @@ impl Shader {
         // is bounded as before.
         let bounded: Vec<V>;
         let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            // cbufferLoadLegacy: row (4096 vectors max). rawBufferLoad, rawBufferStore:
+            // bytes. bufferLoad, bufferStore: elements of at most 16 bytes.
+            // atomicCompareExchange, atomicBinOp: the first coordinate.
+            59 | 139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = match opcode {
+                    59 => 0x0FFF,
+                    68 | 69 => 0x07ff_ffff,
+                    _ => 0x7fff_ffc0,
+                };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);

@@ -68,6 +68,18 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
+/// left mouse button also presses X (melee). Needs the weapon read
+/// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
+static LMB_MELEE: AtomicBool = AtomicBool::new(false);
+/// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
+/// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
+static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Aiming a weapon on foot now (set by `mnk_pad`).
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+/// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
+static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_WALK_SCALE: f32 = 0.4;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -317,6 +329,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
     },
+    ControlMeta {
+        key: "walk",
+        aliases: &[],
+        label: "Walk (hold)",
+        about: "Hold to walk slowly: the left stick is shortened to walk_scale (LARP_WALK_SCALE, 0.4). Unbound unless set here or by LARP_WALK_KEY.",
+        default_text: "none",
+    },
 ];
 
 const MB_LEFT: u32 = 1 << 0;
@@ -342,6 +361,9 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Held: walk (the left stick shortened to `walk_scale`). None unless
+    /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
+    walk_vks: Vec<u8>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -550,6 +572,31 @@ fn default_controls_save_path() -> PathBuf {
     PathBuf::from("controls.ini")
 }
 
+/// The walk keys: `walk` in controls.ini, else `LARP_WALK_KEY`, else none.
+fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
+    let raw = custom
+        .get("walk")
+        .cloned()
+        .or_else(|| std::env::var("LARP_WALK_KEY").ok())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unbound")
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        if let Some(vk) = parse_vk(part.trim())
+            && !out.contains(&vk)
+        {
+            out.push(vk);
+        }
+    }
+    out
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -633,6 +680,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        walk_vks: walk_keys(custom),
     }
 }
 
@@ -793,7 +841,45 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
 
+        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        let env_f32 = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let lmb_melee = custom
+            .get("lmb_melee")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+        let ads_sens = custom
+            .get("ads_sensitivity")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_ADS_SENS"))
+            .unwrap_or(1.0)
+            .clamp(0.1, 2.0);
+        let walk_scale = custom
+            .get("walk_scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_WALK_SCALE"))
+            .unwrap_or(DEFAULT_WALK_SCALE)
+            .clamp(0.1, 0.95);
+        LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+        ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+
         let bindings = Arc::new(build_bindings(&custom));
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+            tracing::info!(
+                lmb_melee,
+                ads_sensitivity = ads_sens,
+                walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+                walk_scale,
+                "mouse & keyboard extras on"
+            );
+        }
         tracing::info!(
             sensitivity = sens,
             invert_y,
@@ -977,6 +1063,10 @@ pub(crate) fn format_binding(control_key: &str) -> String {
                 }
             }
         }
+        None if meta.key == "walk" => {
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
+        }
         None => meta.default_text.to_owned(),
     }
 }
@@ -1025,7 +1115,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
             if keyboard_driving { "1" } else { "0" }
         ),
     ];
-    for m in CONTROLS {
+    for m in CONTROLS.iter().filter(|m| m.key != "walk") {
         lines.push(format!("{} = {}", m.key, m.default_text));
     }
     let mut text = lines.join("\n");
@@ -1153,7 +1243,47 @@ pub(super) fn discard_motion() {
 /// also the direct camera's multiplier (`mousehook`).
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
-    f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+    effective_look_sensitivity(
+        f32::from_bits(SENS_BITS.load(Ordering::Relaxed)),
+        ads_multiplier(),
+        ARMED_AIMING.load(Ordering::Relaxed),
+    )
+}
+
+/// `base`, times `ads_mult` while aiming a weapon (`ads_sensitivity`).
+fn effective_look_sensitivity(base: f32, ads_mult: f32, armed_aiming: bool) -> f32 {
+    if armed_aiming { (base * ads_mult).max(0.01) } else { base.max(0.01) }
+}
+
+fn ads_multiplier() -> f32 {
+    match ADS_SENS_BITS.load(Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits).clamp(0.1, 2.0),
+    }
+}
+
+/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`) want the
+/// equipped weapon read (`crate::vehicle::install`).
+pub fn weapon_read_wanted() -> bool {
+    let _ = load_config();
+    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+}
+
+/// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
+/// Unknown weapon state: nothing, so hip fire never reloads.
+fn apply_lmb_melee(on_foot: bool, wheel_open: bool, mb: u32, enabled: bool, unarmed: Option<bool>, buttons: &mut u32) {
+    if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
+        *buttons |= X;
+    }
+}
+
+/// The left stick shortened to `scale` (its direction kept) while walking.
+fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
+    let len = x.hypot(y);
+    if len <= 0.001 {
+        return (x, y);
+    }
+    (x / len * scale, y / len * scale)
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center`, `LARP_VEHICLE_AUTO_CENTER`).
@@ -1591,6 +1721,7 @@ fn eval_buttons(
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
+            || cfg.walk_vks.contains(&vk)
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1740,9 +1871,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
+    // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
+    // aiming sensitivity. The weapon is read only when one of them is on.
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
+    let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
+    apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
+    ARMED_AIMING.store(
+        on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
+        Ordering::Relaxed,
+    );
+
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
+    let sens = look_sensitivity();
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
@@ -1758,11 +1900,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
     }
 
+    let mut left_x = on(cfg.move_right) - on(cfg.move_left);
+    if !driving && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+        let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
+            0 => DEFAULT_WALK_SCALE,
+            bits => f32::from_bits(bits),
+        };
+        (left_x, left_y) = walk_stick(left_x, left_y, scale);
+    }
+
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(cfg.move_right) - on(cfg.move_left),
+        left_x,
         left_y,
         right_x: rx,
         right_y: ry,
@@ -1798,6 +1949,55 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn walk_key_is_unbound_by_default_and_read_from_controls_ini() {
+        let none = build_bindings(&parse_ini_text("sprint = SHIFT\n"));
+        if std::env::var("LARP_WALK_KEY").is_err() {
+            assert!(none.walk_vks.is_empty());
+        }
+        let cfg = build_bindings(&parse_ini_text("walk = G, Mouse4\n"));
+        assert_eq!(cfg.walk_vks, vec![b'G', 0x05]);
+        let off = build_bindings(&parse_ini_text("walk = none\n"));
+        assert!(off.walk_vks.is_empty());
+    }
+
+    #[test]
+    fn walk_stick_keeps_direction_and_shortens() {
+        let (x, y) = walk_stick(1.0, 1.0, 0.4);
+        assert!((x.hypot(y) - 0.4).abs() < 1e-5);
+        assert!((x - y).abs() < 1e-6);
+        let (x, y) = walk_stick(0.0, -1.0, 0.4);
+        assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
+        assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ads_sensitivity_scales_only_while_aiming_armed() {
+        assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
+        assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lmb_melee_only_on_foot_unarmed_and_when_on() {
+        let run = |on_foot, wheel, mb, enabled, unarmed| {
+            let mut b = 0;
+            apply_lmb_melee(on_foot, wheel, mb, enabled, unarmed, &mut b);
+            b & X != 0
+        };
+        assert!(run(true, false, MB_LEFT, true, Some(true)));
+        assert!(!run(true, false, MB_LEFT, false, Some(true)));
+        assert!(!run(true, false, MB_LEFT, true, Some(false)));
+        assert!(!run(true, false, MB_LEFT, true, None));
+        assert!(!run(false, false, MB_LEFT, true, Some(true)));
+        assert!(!run(true, true, MB_LEFT, true, Some(true)));
+        assert!(!run(true, false, MB_RIGHT, true, Some(true)));
+    }
+
+    #[test]
+    fn reset_text_leaves_walk_to_the_environment() {
+        assert!(!parse_ini_text(&default_controls_ini_text(false)).contains_key("walk"));
     }
 
     #[test]
@@ -1838,6 +2038,7 @@ mod tests {
             move_right: b'D',
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            walk_vks: Vec::new(),
         }
     }
 

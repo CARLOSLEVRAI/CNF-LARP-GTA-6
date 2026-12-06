@@ -2065,36 +2065,45 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod constant_span_tests {
-    use super::{Sent, constant_span};
+    use super::{State, constant_span};
 
     #[test]
-    fn list_invalidation_requires_a_full_write_only_for_affected_slots() {
-        let mut list = Sent::default();
+    fn root_changes_and_list_reset_invalidate_cached_words() {
+        let mut state = State::default();
         let a = [1, 2, 3, 4];
         let b = [1, 9, 3, 4];
-        assert_eq!(list.update_constants(false, 0, &a), 0..4);
-        assert_eq!(list.update_constants(false, 1, &a), 0..4);
-        assert_eq!(list.update_constants(true, 0, &a), 0..4);
-        assert_eq!(list.update_constants(false, 0, &b), 1..2);
-        assert_eq!(list.update_constants(false, 0, &b), 0..0);
+        // Stand in only for the D3D12 call. Use the real signature cache,
+        // invalidation operations and range selection on both bind points.
+        state.bind_root_if_changed(false, 1, || {});
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &a), 0..4);
+        state.bind_root_if_changed(false, 1, || panic!("same signature rebound"));
+        assert_eq!(state.sent.update_constants(false, 0, &b), 1..2);
+        assert_eq!(state.sent.update_constants(false, 0, &b), 0..0);
 
         // An isolated word write invalidates just its parameter.
-        list.forget(false, 0);
-        assert_eq!(list.update_constants(false, 0, &b), 0..4);
-        assert_eq!(list.update_constants(false, 1, &a), 0..0);
-        assert_eq!(list.update_constants(true, 0, &a), 0..0);
+        state.sent.forget(false, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..0);
 
-        // A new graphics root signature invalidates all graphics parameters.
-        list.begin(false);
-        assert_eq!(list.update_constants(false, 0, &a), 0..4);
-        assert_eq!(list.update_constants(false, 1, &a), 0..4);
-        assert_eq!(list.update_constants(true, 0, &b), 1..2);
-        list.begin(true);
-        assert_eq!(list.update_constants(true, 0, &b), 0..4);
-        assert_eq!(list.update_constants(false, 0, &a), 0..0);
+        // A graphics signature change leaves the compute arguments intact.
+        state.bind_root_if_changed(false, 2, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &b), 1..2);
+        state.host_compute_lost();
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..0);
 
-        // A new list cannot inherit a previous list's cached constants.
-        assert_eq!(Sent::default().update_constants(false, 0, &a), 0..4);
+        // Reset and reuse the same list, signatures and values.
+        state.reset(std::ptr::null());
+        state.bind_root_if_changed(false, 2, || {});
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
     }
 
     #[test]
@@ -2144,6 +2153,14 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
+        if self.host_roots[usize::from(compute)] != root {
+            set();
+            self.host_roots[usize::from(compute)] = root;
+            self.sent.begin(compute);
+        }
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
@@ -3119,7 +3136,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3128,9 +3145,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
-        }
+        });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {

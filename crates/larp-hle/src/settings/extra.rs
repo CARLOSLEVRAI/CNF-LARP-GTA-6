@@ -62,14 +62,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: None,
     },
     Start {
@@ -112,6 +112,13 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "panel_mini_graphs", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_MINI_GRAPHS") },
     Start { key: "panel_cost", store: Store::Menu, values: OFF_ON, first: Some("LARP_PANEL_COST") },
     Start { key: "panel_submit", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SUBMIT") },
+    Start { key: "panel_large_fps", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_FPS") },
+    Start { key: "panel_large_time", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_TIME") },
+    Start { key: "panel_large_info", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_INFO") },
+    Start { key: "panel_large_picture", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_PICTURE") },
+    Start { key: "panel_large_gpu", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_GPU") },
+    Start { key: "panel_large_cpu", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_CPU") },
+    Start { key: "panel_large_response", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_LARGE_RESPONSE") },
     Start {
         key: "display_mode",
         store: Store::Menu,

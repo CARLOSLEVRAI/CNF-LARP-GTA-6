@@ -30,10 +30,18 @@ pub enum Part {
     Cost = 9,
     /// The frame's time by what the submitting thread did (medium).
     Submit = 10,
+    /// The large panel's top columns.
+    LargeFps = 11,
+    LargeTime = 12,
+    LargeInfo = 13,
+    LargePicture = 14,
+    LargeGpu = 15,
+    LargeCpu = 16,
+    LargeResponse = 17,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 11] = [
+pub const PARTS: [(Part, &str); 18] = [
     (Part::SmallDetail, "panel_small_detail"),
     (Part::FpsGraph, "panel_fps_graph"),
     (Part::FrameGraph, "panel_frame_graph"),
@@ -45,6 +53,13 @@ pub const PARTS: [(Part, &str); 11] = [
     (Part::MiniGraphs, "panel_mini_graphs"),
     (Part::Cost, "panel_cost"),
     (Part::Submit, "panel_submit"),
+    (Part::LargeFps, "panel_large_fps"),
+    (Part::LargeTime, "panel_large_time"),
+    (Part::LargeInfo, "panel_large_info"),
+    (Part::LargePicture, "panel_large_picture"),
+    (Part::LargeGpu, "panel_large_gpu"),
+    (Part::LargeCpu, "panel_large_cpu"),
+    (Part::LargeResponse, "panel_large_response"),
 ];
 
 const UNREAD: u32 = u32::MAX;

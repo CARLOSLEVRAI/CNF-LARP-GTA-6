@@ -142,10 +142,14 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     let _ = r.to_paint.send((snapshot, extra, size));
 }
 
-/// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off.
+/// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off, and
+/// the bars along the edges unless it is the large one.
 pub(super) fn sized(size: Size) {
     if size == Size::Off {
         *RECORDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if size != Size::Large {
+        super::hide_edges();
     }
 }
 
@@ -434,18 +438,30 @@ fn paint_loop(from: Receiver<Ask>) {
         extra.vram_history = histories[2].iter().copied().collect();
         extra.fps_history = histories[3].iter().copied().collect();
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
-        let mut canvas = if size == Size::Small {
-            small::paint(&s, s.height)
-        } else {
-            medium::paint(&s, &extra, s.height)
-        };
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
-        LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-            && super::perf::size() == size
-        {
-            super::show_painted_in_corner(shows(strip));
+        match size {
+            Size::Large => {
+                let (top, bottom) = strips(&s, &extra);
+                if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    && super::perf::size() == Size::Large
+                {
+                    super::show_on_edges(shows(top), shows(bottom));
+                }
+            }
+            _ => {
+                let mut canvas = if size == Size::Small {
+                    small::paint(&s, s.height)
+                } else {
+                    medium::paint(&s, &extra, s.height)
+                };
+                shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+                let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+                LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    && super::perf::size() == size
+                {
+                    super::show_painted_in_corner(shows(strip));
+                }
+            }
         }
     }
 }
@@ -478,6 +494,11 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     }
 }
 
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Premultiplied RGBA bytes as straight-alpha pixels.
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
@@ -495,6 +516,70 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 }
 
 /// The two bars for `s`, split from the one canvas they are painted on.
+fn strips(s: &Snapshot, e: &medium::Extra) -> (Strip, Strip) {
+    let mut canvas = paint::paint_overlay(s, e, s.width, s.height);
+    // One graph alone takes the bottom bar's whole width: drawn wider and cut to its half; none,
+    // and there is no bottom bar.
+    let (fps, frames) = (
+        super::panels::shows(super::panels::Part::FpsGraph),
+        super::panels::shows(super::panels::Part::FrameGraph),
+    );
+    if !(fps && frames) {
+        let (top_h, bot_h) = paint::overlay_heights(s.width, s.height);
+        let (_, k) = paint::panel_scale(s.width, s.height);
+        let w = canvas.w;
+        for row in top_h..canvas.h {
+            let at = (row * w * 4) as usize;
+            canvas.px[at..at + (w * 4) as usize].fill(0);
+        }
+        if fps || frames {
+            let (from, to) = if fps {
+                (20.0f32, 776.0f32)
+            } else {
+                (805.0, 1664.0)
+            };
+            let kx = w as f32 / (to - from);
+            let full_w = (1672.0 * kx).ceil() as u32;
+            let mut bar = canvas::Canvas::new(full_w, bot_h);
+            bar.k = k;
+            paint::bottom_graphs(&mut bar, s, kx, k, -668.0 * k, true, 1.25);
+            let x0 = (from * kx) as u32;
+            let keep = if fps { (0.0, 770.0) } else { (765.0, 1672.0) };
+            let (l, r) = (
+                ((keep.0 * kx) as u32).saturating_sub(x0),
+                ((keep.1 * kx) as u32).saturating_sub(x0),
+            );
+            for row in 0..bot_h {
+                for col in l..r.min(w).min(full_w.saturating_sub(x0)) {
+                    let src = ((row * full_w + x0 + col) * 4) as usize;
+                    let dst = (((top_h + row) * w + col) * 4) as usize;
+                    canvas.px[dst..dst + 4].copy_from_slice(&bar.px[src..src + 4]);
+                }
+            }
+        } else {
+            canvas.h = top_h;
+            canvas.px.truncate((w * top_h * 4) as usize);
+        }
+    }
+    let (top_h, bot_h) = paint::overlay_heights(s.width, s.height);
+    let w = canvas.w;
+    // As the author's shade: darkest at each bar's outer edge, never under half of that.
+    let strength = 0.9 * super::panels::opacity();
+    shade(&mut canvas.px, w, |y| {
+        let edge = if (y as u32) < top_h {
+            1.0 - y as f32 / top_h.max(1) as f32
+        } else {
+            (y as u32 - top_h) as f32 / bot_h.max(1) as f32
+        };
+        strength * (0.5 + 0.5 * smoothstep(0.0, 0.6, edge))
+    });
+    let straight = straight(&canvas.px);
+    let split = (w * top_h) as usize;
+    let top = Arc::new((w, top_h, straight[..split].to_vec()));
+    let bottom = Arc::new((w, canvas.h - top_h, straight[split..].to_vec()));
+    (top, bottom)
+}
+
 /// A painter for the overlay giving `strip`, if it was painted for that output.
 fn shows(strip: Strip) -> super::Painter {
     let painted_for = output();
@@ -558,7 +643,14 @@ pub(crate) mod tests {
         s.cores_pct = (0..16).map(|i| 20.0 + (i * 13 % 70) as f32).collect();
         s.sys_ram_used_gb = 14.2;
         s.sys_ram_total_gb = 32.0;
-        s.hw = sensors::Reading { cpu_ghz: Some(4.5) };
+        s.hw = sensors::Reading {
+            cpu_ghz: Some(4.5),
+            temperature: Some(64),
+            watts: Some(171),
+            mhz: Some(2730),
+            reasons: Some(4),
+            ..Default::default()
+        };
         s
     }
 

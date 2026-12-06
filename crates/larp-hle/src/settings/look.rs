@@ -111,6 +111,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+panel_cost",
                 ],
             ),
+            (
+                "look.section.panel_large",
+                &[
+                    "+panel_large_fps",
+                    "+panel_large_time",
+                    "+panel_large_info",
+                    "+panel_large_picture",
+                    "+panel_large_gpu",
+                    "+panel_large_cpu",
+                    "+panel_large_response",
+                ],
+            ),
             ("look.section.panel_graphs", &["+panel_fps_graph", "+panel_frame_graph"]),
         ],
     ),

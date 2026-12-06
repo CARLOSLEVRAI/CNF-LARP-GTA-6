@@ -10,25 +10,27 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium or large.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Large = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Large,
             _ => Size::Off,
         }
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the
+/// Presses of F9 so far (the size is this modulo 4, [`Size::of`]), with the
 /// environment's start size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -42,6 +44,7 @@ fn toggles() -> u32 {
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
+        "large" | "big" => Size::Large,
         _ => Size::Medium,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
@@ -80,11 +83,11 @@ fn poll_key() {
     }
 }
 
-/// The next size: small, medium, off, and small again.
+/// The next size: small, medium, large, off, and small again.
 pub fn toggle() {
     toggles();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-    if now == Size::Off {
+    if matches!(now, Size::Off | Size::Large) {
         super::hide_corner();
     }
     super::painted::sized(now);
@@ -93,12 +96,12 @@ pub fn toggle() {
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
     let t = toggles();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + 4 - t % 4) % 4;
     if ahead == 0 {
         return;
     }
     TOGGLES.store(t + ahead, Ordering::Release);
-    if size == Size::Off {
+    if matches!(size, Size::Off | Size::Large) {
         super::hide_corner();
     }
     super::painted::sized(size);

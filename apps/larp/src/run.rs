@@ -661,7 +661,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 22] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 29] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -673,6 +673,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
+            "large" => Some("large"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -727,6 +728,13 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "midnight" => Some("midnight"),
             _ => None,
         }),
+        ("panel_large_fps", "LARP_PANEL_LARGE_FPS", |v| (v == "0").then_some("0")),
+        ("panel_large_time", "LARP_PANEL_LARGE_TIME", |v| (v == "0").then_some("0")),
+        ("panel_large_info", "LARP_PANEL_LARGE_INFO", |v| (v == "0").then_some("0")),
+        ("panel_large_picture", "LARP_PANEL_LARGE_PICTURE", |v| (v == "0").then_some("0")),
+        ("panel_large_gpu", "LARP_PANEL_LARGE_GPU", |v| (v == "0").then_some("0")),
+        ("panel_large_cpu", "LARP_PANEL_LARGE_CPU", |v| (v == "0").then_some("0")),
+        ("panel_large_response", "LARP_PANEL_LARGE_RESPONSE", |v| (v == "0").then_some("0")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

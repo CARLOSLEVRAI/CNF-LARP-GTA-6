@@ -1,4 +1,5 @@
 // Ported from the author's own panel (crates/darner-gpu/src/host/hud.rs, their Darner branch).
+#![allow(dead_code)]
 
 use super::sensors;
 
@@ -78,23 +79,120 @@ pub(super) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+/// The screen's rate from the title's, the frames DLSS Frame
+/// Generation says were presented in `seconds` (0 times: it is off), and
+/// whether AMD's adds one to each: the frames shown for each rendered one,
+/// whether it is AMD's, and frames a second.
+fn screen_rate(
+    title_frames: u64,
+    shown_frames: u64,
+    seconds: f64,
+    dlss_times: u32,
+    amd_on: bool,
+) -> ((u32, bool), f64) {
+    let title = title_frames as f64 / seconds.max(0.001);
+    if amd_on {
+        // (AMD's does not say what it presented: one added to each.)
+        return ((2, true), 2.0 * title);
+    }
+    if dlss_times > 1 && shown_frames > 0 {
+        return (
+            (dlss_times, false),
+            shown_frames as f64 / seconds.max(0.001),
+        );
+    }
+    ((0, false), title)
+}
+
 // The bars' palette.
 
+/// The reference picture's size: every place below is taken from it and scaled to the
+/// buffer's width.
+const REF_W: f32 = 1672.0;
+/// The bars' rows in the reference: the top one, and the bottom one's first.
+const REF_TOP_H: f32 = 168.0;
+/// The new column (after the frame rate) and the rest, in the reference's pixels.
+const SIDE_AT: f32 = 238.0;
 const REST_AT: f32 = 498.0;
 /// The last column (the frame now and the session's percentiles), in the reference's pixels.
 const END_AT: f32 = 1640.0;
 /// The column of the picture and the draws (after the time on target), its width.
 const INFO_W: f32 = 225.0;
 const REF_BOT_Y: f32 = 668.0;
+const REF_BOT_H: f32 = 921.0 - 668.0;
+
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
 pub(super) const O_SOFT: [u8; 3] = [251, 243, 237];
 /// Labels, beside their white figures.
 pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
+/// A small note beside a title.
+pub(super) const O_SOFT_NOTE: [u8; 3] = [251, 243, 237];
 /// Something switched off.
 pub(super) const O_OFF: [u8; 3] = [184, 156, 192];
 pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
 pub(super) const O_AMBER: [u8; 3] = [242, 181, 64];
 pub(super) const O_RED: [u8; 3] = [232, 70, 58];
+
+/// The panel's two scales on a picture of that size, from the reference's pixels: across
+/// (the columns and graphs always take the whole width) and down (letters and heights). Up to
+/// 16:9 both are the same; on a wider picture the one down is that of the 16:9 picture of its
+/// height, so that the bars never cover more than half of it, and the letters keep their shape.
+pub(super) fn panel_scale(width: u32, height: u32) -> (f32, f32) {
+    let across = width as f32 / REF_W;
+    (
+        across,
+        across.min(height as f32 * 16.0 / 9.0 / REF_W) * COMPACT * super::super::panels::scale(),
+    )
+}
+
+/// How much lower than the reference the bars are (their letters and rows with them).
+const COMPACT: f32 = 0.72;
+
+/// The heights in buffer rows of the two bars on a picture of that size.
+pub(super) fn overlay_heights(width: u32, height: u32) -> (u32, u32) {
+    let (_, k) = panel_scale(width, height);
+    (
+        (REF_TOP_H * k).round() as u32,
+        (REF_BOT_H * k).round() as u32,
+    )
+}
+
+fn short_model(name: &str) -> String {
+    let mut n = name.to_owned();
+    for (cut, with) in [
+        ("(R)", ""),
+        ("(TM)", ""),
+        ("NVIDIA ", ""),
+        ("GeForce ", ""),
+        (" GPU", ""),
+        ("Intel ", ""),
+        (" Processor", ""),
+    ] {
+        n = n.replace(cut, with);
+    }
+    n.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn title_case(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut c = lower.chars();
+    c.next()
+        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+        .unwrap_or_default()
+}
+
+/// The upscaler as the panel names it: DLSS with its mode when DLSS serves (`dlss`, its mode),
+/// else the title's own FSR.
+pub(super) fn upscaler_label(dlss: Option<String>) -> String {
+    match dlss {
+        None => "FSR".to_owned(),
+        Some(mode) if mode.eq_ignore_ascii_case("dlaa") => "DLAA".to_owned(),
+        Some(mode) => format!("DLSS {}", title_case(&mode)).trim_end().to_owned(),
+    }
+}
+
+/// How dark the light black ground of the thread and memory bars is (0 to 1).
+const BAR_SHADE: f32 = 0.35;
 
 /// Which of the boxes (left, middle, right), `tall` high and in order of preference, can be
 /// shown: each one that keeps `apart` from those already taken.
@@ -128,12 +226,46 @@ fn frame_scale(usual: f32) -> f32 {
         .unwrap_or(SCALE_TOPS[SCALE_TOPS.len() - 1])
 }
 
+/// What a changing figure's size is fitted to: `usual`, the widest value expected (all
+/// eights), or the text itself with eights for its digits when it is longer; so that the size does
+/// not jump as the digits change.
+fn steady(text: &str, usual: &str) -> String {
+    let eights: String = text
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '8' } else { c })
+        .collect();
+    if eights.chars().count() > usual.chars().count() {
+        eights
+    } else {
+        usual.to_owned()
+    }
+}
+
 /// A duration as the panel writes it: milliseconds, seconds from one second on.
 fn duration_text(ms: f32) -> String {
     if ms < 999.95 {
         format!("{ms:.1} ms")
     } else {
         format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+/// A bar's colour by how full it is (0 to 100), for memory and threads: calm enough for white
+/// figures over it.
+fn level_color(pct: f32) -> [u8; 3] {
+    match pct {
+        p if p >= 92.0 => [150, 62, 54],
+        p if p >= 75.0 => [140, 108, 44],
+        _ => [120, 64, 128],
+    }
+}
+
+/// A temperature's colour: cyan while cool, amber when warm, red near the limit.
+fn temperature_color(celsius: f32) -> [u8; 3] {
+    match celsius {
+        c if c >= 83.0 => O_RED,
+        c if c >= 70.0 => O_AMBER,
+        _ => O_CYAN,
     }
 }
 
@@ -221,6 +353,670 @@ pub(super) fn rates(
         .collect()
 }
 
+/// The panel as the user drew it (in English, the names in place of GPU / CPU / MEMORY,
+/// RAM above VRAM): a picture `width` wide, the top bar's rows then the bottom bar's.
+/// The largest size (up to `max`) at which `t` is at most `room` pixels wide.
+fn fit_size(c: &super::canvas::Canvas, t: &str, weight: i32, room: f32, max: f32, k: f32) -> f32 {
+    let mut size = max;
+    while size > 8.0 && c.measure(size * k, weight, t) > room {
+        size -= 0.5;
+    }
+    size
+}
+
+pub(super) fn paint_overlay(
+    s: &Snapshot,
+    e: &super::medium::Extra,
+    width: u32,
+    height: u32,
+) -> super::canvas::Canvas {
+    use super::canvas::{Align, Canvas};
+    // (`k` for letters and everything down; `kx` for where things go across.)
+    let (kx, k) = panel_scale(width, height);
+    let (top_h, bot_h) = overlay_heights(width, height);
+    let mut c = Canvas::new(width, top_h + bot_h);
+    c.k = k;
+    // Positions in the reference's pixels; `by` is the bottom bar's offset in the picture.
+    let x = |v: f32| v * kx;
+    let _x_full = x;
+    let y = |v: f32| v * k;
+    let by = top_h as f32 - REF_BOT_Y * k;
+    let line = 1.0f32.max(k.round());
+    // Text: its middle at `mid` (the cell's top is about 0.6 of the size above it).
+    let _text = |c: &mut Canvas,
+                 px: f32,
+                 mid: f32,
+                 size: f32,
+                 weight: i32,
+                 color: [u8; 3],
+                 align: Align,
+                 t: &str| {
+        c.text(
+            x(px),
+            mid - size * k * 0.62,
+            size * k,
+            weight,
+            color,
+            1.0,
+            align,
+            t,
+        )
+    };
+    // The top bar: the columns shown (from the menu), each in its own room, the room shared out by
+    // each one's usual width; letters smaller when they are many.
+    use super::super::panels::{self, Part};
+    let wanted: Vec<(Part, f32)> = [
+        (Part::LargeFps, 208.0),
+        (Part::LargeTime, 280.0),
+        (Part::LargeInfo, 240.0),
+        (Part::LargePicture, 320.0),
+        (Part::LargeGpu, 265.0),
+        (Part::LargeCpu, 336.0),
+        (Part::LargeResponse, 195.0),
+    ]
+    .into_iter()
+    .filter(|(p, _)| panels::shows(*p))
+    .collect();
+    let (from, to) = (30.0f32, END_AT);
+    let whole: f32 = wanted.iter().map(|w| w.1).sum::<f32>().max(1.0);
+    // (Each column at most a third wider than with all seven sharing the bar: with few, they
+    // keep their figures by their labels, and the group sits in the middle.)
+    let spread = ((to - from) / whole).min(1.15);
+    // (Letters as drawn up to the usual six columns' room; smaller past it, never larger.)
+    let kt = k * (1.25 * spread / ((to - from) / 1609.0)).min(1.15);
+    let ty = |v: f32| y(19.0 + (v - 30.0) * (127.0 / 113.0));
+    let tt = |c: &mut Canvas,
+              px: f32,
+              mid: f32,
+              size: f32,
+              weight: i32,
+              color: [u8; 3],
+              align: Align,
+              t: &str| {
+        c.text(
+            x(px),
+            mid - size * kt * 0.62,
+            size * kt,
+            weight,
+            color,
+            1.0,
+            align,
+            t,
+        )
+    };
+    let fit = |c: &Canvas, t: &str, weight: i32, room: f32, max: f32| {
+        fit_size(c, t, weight, room, max, kt)
+    };
+    let dash = |v: String| if s.counted { v } else { "--".to_owned() };
+    let times = s.generation.0;
+    let mut at = from + ((to - from) - whole * spread).max(0.0) / 2.0;
+    let mut rooms = Vec::new();
+    for (part, w) in &wanted {
+        rooms.push((*part, at, at + w * spread));
+        at += w * spread;
+    }
+    if !wanted.is_empty() {
+        for (_, _, r) in rooms.iter().take(rooms.len() - 1) {
+            c.rect(x(*r), y(9.0), line, y(140.0), O_WHITE, 0.32);
+        }
+        c.rect(x(30.0), y(160.0), x(END_AT - 30.0), line, O_WHITE, 0.45);
+    }
+    let low01 = if s.p999_ms > 0.0 {
+        1000.0 / f64::from(s.p999_ms)
+    } else {
+        s.low1_fps
+    };
+    for (part, l0, r0) in rooms {
+        let (l, r) = (l0 + 16.0, r0 - 14.0);
+        match part {
+            Part::LargeFps => {
+                // The rate, large, with the generation's badge; the average; the lows; the session.
+                let l = l0 + 25.0;
+                let avg = dash(format!("{:.1}", s.fps_avg));
+                let (badge, tint, figure) = if times == 0 {
+                    (tr("panel.fg_off").to_owned(), O_OFF, O_WHITE)
+                } else {
+                    (format!("FG \u{00d7}{times}"), O_CYAN, O_CYAN)
+                };
+                let bw = c.measure(14.0 * kt, 700, tr("panel.fg_off")) / kx + 10.0;
+                let bx = r - 2.5 - bw;
+                let (shown, usual) = if times == 0 {
+                    (format!("{:.1}", s.fps), "88.8")
+                } else {
+                    (format!("{:.0}", s.screen_fps), "888")
+                };
+                const UNIT: f32 = 0.62;
+                let wide = |size: f32| {
+                    (c.measure(size * kt, 700, &steady(&shown, usual))
+                        + c.measure(size * UNIT * kt, 600, " FPS"))
+                        / kx
+                };
+                let mut size = 40.0f32;
+                while size > 20.0 && wide(size) > bx - l - 5.0 {
+                    size -= 1.0;
+                }
+                tt(&mut c, l, y(22.0), size, 700, figure, Align::Left, &shown);
+                let after = l + c.measure(size * kt, 700, &shown) / kx;
+                tt(
+                    &mut c,
+                    after,
+                    y(22.0 + 0.46 * size * (1.0 - UNIT)),
+                    size * UNIT,
+                    600,
+                    figure,
+                    Align::Left,
+                    " FPS",
+                );
+                let baseline = y(22.0 + 0.46 * size + 0.7).round();
+                let cap_top = (baseline - y(0.7 * size * UNIT)).round();
+                c.round_outline(
+                    x(bx),
+                    cap_top,
+                    x(bw),
+                    baseline - cap_top,
+                    (3.0 * kt).max(3.0),
+                    line,
+                    tint,
+                );
+                let mid = (cap_top + baseline) / 2.0 - y(0.109 * 13.0);
+                tt(
+                    &mut c,
+                    bx + bw / 2.0,
+                    mid,
+                    13.0,
+                    700,
+                    tint,
+                    Align::Center,
+                    &badge,
+                );
+                let mut ax = l + 2.0;
+                let parts: Vec<(String, bool)> = if times == 0 {
+                    vec![(format!("{} ", tr("panel.average")), true), (avg, false)]
+                } else {
+                    vec![
+                        (format!("{} ", tr("panel.base")), true),
+                        (format!("{:.0}", s.fps), false),
+                        (format!(" \u{00b7} {} ", tr("panel.avg")), true),
+                        (avg, false),
+                    ]
+                };
+                for (part, label) in parts {
+                    let (weight, color) = if label {
+                        (400, O_LABEL)
+                    } else {
+                        (600, O_WHITE)
+                    };
+                    tt(
+                        &mut c,
+                        ax,
+                        ty(61.0),
+                        17.0,
+                        weight,
+                        color,
+                        Align::Left,
+                        &part,
+                    );
+                    ax += c.measure(17.0 * kt, weight, &part) / kx;
+                }
+                let low001 = if s.p9999_ms > 0.0 {
+                    1000.0 / f64::from(s.p9999_ms)
+                } else {
+                    low01
+                };
+                for (at, label, low) in [
+                    (84.0, tr("panel.low1"), s.low1_fps),
+                    (102.0, tr("panel.low01"), low01),
+                    (120.0, tr("panel.low001"), low001),
+                ] {
+                    tt(
+                        &mut c,
+                        l + 2.0,
+                        ty(at),
+                        16.0,
+                        400,
+                        O_LABEL,
+                        Align::Left,
+                        label,
+                    );
+                    tt(
+                        &mut c,
+                        r,
+                        ty(at),
+                        15.0,
+                        600,
+                        O_WHITE,
+                        Align::Right,
+                        &dash(format!("{low:.0}")),
+                    );
+                }
+                c.rect(x(l + 2.0), ty(131.5), x(r - l - 2.0), line, O_WHITE, 0.24);
+                let session = format!("{}:{:02}", s.session_s / 60, s.session_s % 60);
+                tt(
+                    &mut c,
+                    l + 2.0,
+                    ty(140.5),
+                    16.0,
+                    400,
+                    O_LABEL,
+                    Align::Left,
+                    tr("panel.session"),
+                );
+                tt(
+                    &mut c,
+                    r,
+                    ty(140.5),
+                    15.0,
+                    600,
+                    O_WHITE,
+                    Align::Right,
+                    &session,
+                );
+            }
+            Part::LargeTime => {
+                // The time at 30 and 60 fps or better, severe stutters, the longest pause.
+                let half = (r - l - 17.0) / 2.0;
+                let heading = if times == 0 {
+                    tr("panel.time_at_fps")
+                } else {
+                    tr("panel.time_at_base_fps")
+                };
+                let size = fit(&c, heading, 600, x(r - l) * 0.7, 22.0);
+                tt(
+                    &mut c,
+                    l,
+                    ty(30.0),
+                    size,
+                    600,
+                    O_WHITE,
+                    Align::Left,
+                    heading,
+                );
+                tt(
+                    &mut c,
+                    r,
+                    ty(31.5),
+                    14.0,
+                    400,
+                    O_SOFT_NOTE,
+                    Align::Right,
+                    tr("panel.session"),
+                );
+                for (cx, label, share) in [
+                    (l, "\u{2265}30", s.on_target),
+                    (r - half, "\u{2265}60", s.on_target60),
+                ] {
+                    tt(&mut c, cx, ty(61.0), 18.0, 400, O_SOFT, Align::Left, label);
+                    let after = cx + c.measure(18.0 * kt, 400, label) / kx + 9.0;
+                    tt(
+                        &mut c,
+                        after,
+                        ty(60.0),
+                        26.0,
+                        700,
+                        O_CYAN,
+                        Align::Left,
+                        &dash(format!("{share:.0}%")),
+                    );
+                    c.rect(x(cx), ty(78.0), x(half), line, O_WHITE, 0.7);
+                    if s.counted {
+                        c.rect(
+                            x(cx),
+                            ty(77.0),
+                            x(half) * share / 100.0,
+                            line * 3.0,
+                            O_CYAN,
+                            1.0,
+                        );
+                    }
+                }
+                for (at, label, value) in [
+                    (94.0, tr("panel.severe_stutters"), format!("{}", s.stalls)),
+                    (
+                        138.0,
+                        tr("panel.longest_pause"),
+                        dash(duration_text(s.worst_session)),
+                    ),
+                ] {
+                    tt(&mut c, l, ty(at), 15.0, 600, O_WHITE, Align::Left, label);
+                    tt(&mut c, r, ty(at), 20.0, 700, O_WHITE, Align::Right, &value);
+                }
+                tt(
+                    &mut c,
+                    l,
+                    ty(115.0),
+                    15.0,
+                    400,
+                    O_LABEL,
+                    Align::Left,
+                    tr("panel.stutter_rule"),
+                );
+            }
+            Part::LargeInfo => {
+                // The output's size, the upscaler and the draws.
+                let res = format!("{} \u{00d7} {}", s.width, s.height);
+                let size = fit(&c, &res, 700, x(r - l), 32.0) - 2.0;
+                tt(&mut c, l, ty(30.0), size, 700, O_WHITE, Align::Left, &res);
+                let api = format!("DX12 \u{00b7} {}", s.upscaler);
+                let size = fit(&c, &api, 400, x(r - l), 17.0);
+                tt(&mut c, l, ty(57.0), size, 400, O_SOFT, Align::Left, &api);
+                let average = if s.draws_avg > 0 {
+                    format!("{}", s.draws_avg)
+                } else {
+                    "--".to_owned()
+                };
+                for (at, label, value) in [
+                    (84.0, tr("panel.draw_calls"), format!("{}", s.draws)),
+                    (111.0, tr("panel.avg_draws"), average),
+                    (138.0, tr("panel.dropped_calls"), format!("{}", s.skipped)),
+                ] {
+                    tt(&mut c, l, ty(at), 17.0, 400, O_SOFT, Align::Left, label);
+                    tt(&mut c, r, ty(at), 17.0, 600, O_SOFT, Align::Right, &value);
+                }
+            }
+            Part::LargePicture => {
+                // The picture and the game, two to a row.
+                let size = fit(&c, tr("panel.picture"), 600, x(r - l), 22.0);
+                tt(
+                    &mut c,
+                    l,
+                    ty(30.0),
+                    size,
+                    600,
+                    O_WHITE,
+                    Align::Left,
+                    tr("panel.picture"),
+                );
+                if !e.build.is_empty() {
+                    let size = fit(&c, &e.build, 400, x(r - l) * 0.55, 13.0);
+                    tt(
+                        &mut c,
+                        r,
+                        ty(31.5),
+                        size,
+                        400,
+                        O_SOFT_NOTE,
+                        Align::Right,
+                        &e.build,
+                    );
+                }
+                let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
+                let items: [(&str, String, [u8; 3]); 8] = [
+                    (
+                        tr("panel.scene"),
+                        e.scene.map_or(tr("panel.native").to_owned(), |(w, h)| {
+                            format!("{w}\u{00d7}{h}")
+                        }),
+                        O_WHITE,
+                    ),
+                    (
+                        tr("panel.upscaler"),
+                        if s.upscaler.is_empty() {
+                            tr("panel.off").to_owned()
+                        } else {
+                            s.upscaler.clone()
+                        },
+                        O_WHITE,
+                    ),
+                    (
+                        "FG",
+                        if e.generator.is_empty() {
+                            tr("panel.off").to_owned()
+                        } else {
+                            format!("{} \u{00d7}{times}", e.generator)
+                        },
+                        if e.generator.is_empty() {
+                            O_OFF
+                        } else {
+                            O_CYAN
+                        },
+                    ),
+                    (
+                        "Reflex",
+                        match e.reflex {
+                            Some(true) => format!("{lat:.0} ms"),
+                            Some(false) => tr("panel.off").to_owned(),
+                            None => "--".to_owned(),
+                        },
+                        O_WHITE,
+                    ),
+                    (
+                        "HDR",
+                        e.hdr_nits
+                            .map_or(tr("panel.off").to_owned(), |n| format!("{n:.0} nits")),
+                        O_WHITE,
+                    ),
+                    (
+                        "RT",
+                        if e.rays {
+                            tr("panel.on")
+                        } else {
+                            tr("panel.off")
+                        }
+                        .to_owned(),
+                        if e.rays { O_CYAN } else { O_OFF },
+                    ),
+                    (tr("panel.console"), e.console.replace("Xbox ", ""), O_WHITE),
+                    (
+                        tr("panel.shaders"),
+                        match e.compiling {
+                            Some((m, q)) => format!("{}", m + q),
+                            None => tr("panel.ready").to_owned(),
+                        },
+                        if e.compiling.is_some() {
+                            O_AMBER
+                        } else {
+                            O_OFF
+                        },
+                    ),
+                ];
+                let half = (r - l - 14.0) / 2.0;
+                for (i, (label, value, tint)) in items.iter().enumerate() {
+                    let at = [57.0, 84.0, 111.0, 138.0][i / 2];
+                    let cl = if i % 2 == 0 { l } else { l + half + 14.0 };
+                    let cr = cl + half;
+                    let lw = c.measure(16.0 * kt, 400, label) / kx;
+                    tt(&mut c, cl, ty(at), 16.0, 400, O_LABEL, Align::Left, label);
+                    let size = fit(&c, value, 600, x(cr - cl - lw - 6.0), 17.0);
+                    tt(&mut c, cr, ty(at), size, 600, *tint, Align::Right, value);
+                }
+            }
+            Part::LargeGpu | Part::LargeCpu => {
+                let gpu = part == Part::LargeGpu;
+                let h = &s.hw;
+                let name = short_model(if gpu { &s.gpu_name } else { &s.cpu_name });
+                c.face = super::canvas::Face::Names;
+                let size = fit(&c, &name, 600, x(r - l), 23.0);
+                tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, &name);
+                c.face = super::canvas::Face::Plain;
+                let rows = if gpu {
+                    [
+                        (tr("panel.usage"), format!("{}%", s.gpu_pct), O_WHITE),
+                        (
+                            tr("panel.temp"),
+                            h.temperature
+                                .map_or("-- \u{00b0}C".to_owned(), |t| format!("{t} \u{00b0}C")),
+                            h.temperature
+                                .map_or(O_WHITE, |t| temperature_color(t as f32)),
+                        ),
+                        (
+                            tr("panel.power"),
+                            h.watts.map_or("-- W".to_owned(), |w| format!("{w} W")),
+                            O_WHITE,
+                        ),
+                        (
+                            tr("panel.clock"),
+                            h.mhz.map_or("-- MHz".to_owned(), |m| format!("{m} MHz")),
+                            O_WHITE,
+                        ),
+                    ]
+                } else {
+                    [
+                        (tr("panel.usage"), format!("{:.0}%", s.cpu_pct), O_WHITE),
+                        (
+                            tr("panel.threads"),
+                            format!("{}", s.cores_pct.len()),
+                            O_WHITE,
+                        ),
+                        (tr("panel.game"), format!("{:.0}%", e.cpu_game_pct), O_WHITE),
+                        (
+                            tr("panel.clock"),
+                            h.cpu_ghz
+                                .map_or("-- GHz".to_owned(), |g| format!("{g:.2} GHz")),
+                            O_WHITE,
+                        ),
+                    ]
+                };
+                for (at, (label, value, color)) in [52.0, 96.0, 118.0, 140.0].into_iter().zip(rows)
+                {
+                    let (size, weight) = if label == tr("panel.usage") {
+                        (21.0, 700)
+                    } else {
+                        (18.0, 600)
+                    };
+                    tt(&mut c, l, ty(at), 18.5, 400, O_LABEL, Align::Left, label);
+                    tt(&mut c, r, ty(at), size, weight, color, Align::Right, &value);
+                }
+                let bars = c.measure(18.5 * kt, 400, tr("panel.usage")).max(c.measure(
+                    18.5 * kt,
+                    400,
+                    "VRAM",
+                )) + 10.0 * kt;
+                let share_room = c.measure(21.0 * kt, 700, "100%") + 9.0 * kt;
+                let bar_rows =
+                    |at: f32| (ty(at - 6.0).round(), (ty(at + 10.0) - ty(at - 6.0)).round());
+                let cores = s.cores_pct.len().min(64);
+                if !gpu && cores > 0 {
+                    let left = (x(l) + bars).round();
+                    let right = (x(r) - share_room).round();
+                    let (top, tall) = bar_rows(52.0);
+                    let bottom = top + tall;
+                    let gap = kt.round().max(1.0);
+                    let step = (right - left + gap) / cores as f32;
+                    for (i, &pct) in s.cores_pct.iter().take(cores).enumerate() {
+                        let bx = left + (i as f32 * step).round();
+                        let bw = (left + ((i + 1) as f32 * step).round() - gap - bx).max(1.0);
+                        let fill = (pct.clamp(0.0, 100.0) / 100.0) * (bottom - top);
+                        c.rect(bx, top, bw, tall, [0, 0, 0], BAR_SHADE);
+                        c.rect(bx, bottom - fill, bw, fill, level_color(pct), 1.0);
+                    }
+                }
+                let (label, pct, amount) = if gpu {
+                    let (used, budget) = s.vram_local.unwrap_or((0, 0));
+                    let cap = s.vram_dedicated.unwrap_or(budget);
+                    let vp = if cap > 0 {
+                        used as f64 / cap as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                    (
+                        "VRAM",
+                        vp as f32,
+                        format!("{:.1} / {:.0} GB", gib(used), gib(cap)),
+                    )
+                } else {
+                    let rp = if s.sys_ram_total_gb > 0.0 {
+                        s.sys_ram_used_gb / s.sys_ram_total_gb * 100.0
+                    } else {
+                        0.0
+                    };
+                    (
+                        "RAM",
+                        rp as f32,
+                        format!("{:.1} / {:.0} GB", s.sys_ram_used_gb, s.sys_ram_total_gb),
+                    )
+                };
+                let at = 74.0;
+                tt(&mut c, l, ty(at), 18.5, 400, O_LABEL, Align::Left, label);
+                let bl = (x(l) + bars).round();
+                let br = (x(r) - share_room).round();
+                let (bt, bh) = bar_rows(at);
+                c.rect(bl, bt, br - bl, bh, [0, 0, 0], BAR_SHADE);
+                c.rect(
+                    bl,
+                    bt,
+                    (br - bl) * pct.clamp(0.0, 100.0) / 100.0,
+                    bh,
+                    level_color(pct),
+                    1.0,
+                );
+                let size = fit(&c, &amount, 600, br - bl - 10.0 * kt, 17.0);
+                tt(
+                    &mut c,
+                    (bl + br) / 2.0 / kx,
+                    ty(at),
+                    size,
+                    600,
+                    O_WHITE,
+                    Align::Center,
+                    &amount,
+                );
+                tt(
+                    &mut c,
+                    r,
+                    ty(at),
+                    21.0,
+                    700,
+                    O_WHITE,
+                    Align::Right,
+                    &format!("{pct:.0}%"),
+                );
+            }
+            Part::LargeResponse => {
+                let size = fit(&c, tr("panel.response"), 600, x(r - l), 22.0);
+                tt(
+                    &mut c,
+                    l,
+                    ty(30.0),
+                    size,
+                    600,
+                    O_WHITE,
+                    Align::Left,
+                    tr("panel.response"),
+                );
+                let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
+                for (at, label, value) in [
+                    (57.0, tr("panel.est_latency"), format!("{lat:.0} ms")),
+                    (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.submit_ms)),
+                    (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_ms)),
+                ] {
+                    tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
+                    tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);
+                }
+                let limiter = if s.gpu_pct >= 90 { "GPU" } else { "CPU" };
+                tt(
+                    &mut c,
+                    l,
+                    ty(138.0),
+                    15.0,
+                    700,
+                    O_AMBER,
+                    Align::Left,
+                    tr("panel.limited_by"),
+                );
+                tt(
+                    &mut c,
+                    r,
+                    ty(138.0),
+                    15.0,
+                    700,
+                    O_AMBER,
+                    Align::Right,
+                    limiter,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    bottom_graphs(&mut c, s, kx, k, by, false, 1.25);
+    c
+}
+
+/// Histogram steps for the time open: 0.1 ms each, up to 250 ms.
+
+/// The typical frame of `frames`: half of their time is spent in frames no longer than it. By
+/// time and not by count: the hundreds of very short frames at a load's edge would otherwise set it,
+/// and every ordinary frame after them would pass for a stutter.
 /// The bottom bar's two graphs (the frame rate's on the left, the frame times' on the right), with
 /// places across scaled by `kx` and down by `k` from the bar's offset `by` (the large panel's
 /// bottom bar, or the medium panel's graphs, cut in two).

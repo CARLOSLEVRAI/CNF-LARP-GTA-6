@@ -831,6 +831,8 @@ fn slot_param(b: &Binding, key: Option<u32>, mouse: bool) -> u32 {
 pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32) -> Option<u8>) -> Plan {
     let mouse = crate::nativekbm::mouse_requested();
     let mut t = table();
+    #[cfg(feature = "diagnostics")]
+    let mut planned = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
     let mut plan = Plan {
         slots: Vec::new(),
         mappings: Vec::new(),
@@ -891,6 +893,16 @@ pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32)
             }
             seqs.push(SEQ_DIRECT);
         }
+        // The value the key gives the action (`key_flags`: 0 = +1, 3 = -1, 1 = 0).
+        #[cfg(feature = "diagnostics")]
+        {
+            let value = match flags & 3 {
+                0 => 1,
+                3 => -1,
+                _ => 0,
+            };
+            planned.insert(b.id.clone(), (seqs.clone(), value));
+        }
         for slot in 0..2 {
             let param = slot_param(b, b.keys[slot], mouse);
             if param != INVALID_SOURCE {
@@ -933,6 +945,27 @@ pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32)
     }
     plan.groups = groups.into_iter().map(|(g, n, s)| (g, n, s.join(","))).collect();
     plan
+}
+
+/// Per binding id, what the last plan put in: the sequences of its
+/// mappings (the title's pad mapping's) and the value its key gives the
+/// action (+1, -1, or 0 = this way does not move it now). For
+/// `crate::keyautotest`.
+#[cfg(feature = "diagnostics")]
+static PLANNED: LazyLock<Mutex<HashMap<String, (Vec<u32>, i8)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn planned(id: &str) -> Option<(Vec<u32>, i8)> {
+    PLANNED.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
+
+/// The parameter a binding's key reaches the mapper as (Esc of the pause:
+/// 0xE8), `None` when it gets no mapping (a mouse key without the device's
+/// mouse).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mapped_param(b: &Binding, key: u32) -> Option<u32> {
+    let p = slot_param(b, Some(key), crate::nativekbm::mouse_requested());
+    (p != INVALID_SOURCE).then_some(p)
 }
 
 /// The binding's id for a mapping's index (logs).

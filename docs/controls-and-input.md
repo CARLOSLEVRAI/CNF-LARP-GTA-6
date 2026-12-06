@@ -44,6 +44,11 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 
 Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 
+With `LARP_MOUSE_CAMERA=direct`, opening the weapon, equipment, or radio wheel
+restores the normal button bindings (including Shift/A, Ctrl/LS, and Space/X) and
+pauses vehicle lean while keyboard driving is enabled. W/S still control gas/brake;
+closing the wheel restores the driving bindings automatically, without toggling F5.
+
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).

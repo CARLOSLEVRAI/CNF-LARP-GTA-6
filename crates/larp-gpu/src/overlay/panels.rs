@@ -62,6 +62,14 @@ pub const PARTS: [(Part, &str); 18] = [
     (Part::LargeResponse, "panel_large_response"),
 ];
 
+/// The parts hidden until the menu or the environment shows them.
+const ADVANCED: u32 = 1 << Part::Pools as u32
+    | 1 << Part::Pipelines as u32
+    | 1 << Part::Picture as u32
+    | 1 << Part::MiniGraphs as u32
+    | 1 << Part::Cost as u32
+    | 1 << Part::Submit as u32;
+
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
 static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
@@ -127,8 +135,9 @@ fn hidden() -> u32 {
     if h != UNREAD {
         return h;
     }
-    // (All show at first but the panel's own cost.)
-    let read = PARTS.iter().fold(1 << Part::Cost as u32, |acc, (part, key)| match var(key) {
+    // (All show at first but the advanced ones: the card's pools, the pipelines, the picture's
+    // details, the small graphs, what the submitting thread did and the panel's own cost.)
+    let read = PARTS.iter().fold(ADVANCED, |acc, (part, key)| match var(key) {
         Some(v) if off(&v) => acc | 1 << *part as u32,
         Some(_) => acc & !(1 << *part as u32),
         None => acc,

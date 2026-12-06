@@ -194,6 +194,17 @@ impl Drop for Sensors {
     }
 }
 
+impl Drop for Sensors {
+    fn drop(&mut self) {
+        if let Some(Some(all)) = self.counters {
+            // SAFETY: the query opened by `open`, not used after.
+            unsafe {
+                PdhCloseQuery(all[0] as _);
+            }
+        }
+    }
+}
+
 impl Sensors {
     fn open() -> Option<[isize; 4]> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();

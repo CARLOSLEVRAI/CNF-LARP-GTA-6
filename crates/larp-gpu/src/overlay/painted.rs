@@ -43,6 +43,8 @@ const SESS_BINS: usize = 2500;
 /// After the panel opens, frames are not counted for this long (the first
 /// frames after a load or a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
+/// The shortest while a rate is figured over.
+const MIN_RATE_MS: f64 = 100.0;
 /// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
 /// a low; the medium panel waits for as many).
 const LOWS_LEAST: usize = 100;
@@ -120,6 +122,11 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// One of the title's frames, `ms` after the last, while the large panel shows.
 pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    // The size is read again under the lock that hiding the panel takes: a present that read it
+    // before F9 turned the panel off must not make a record (and a thread) anew.
+    if super::perf::size() != size {
+        return;
+    }
     let r = held.get_or_insert_with(|| {
         USUAL.store(0, Ordering::Relaxed);
         Recorder {
@@ -160,7 +167,8 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             r.worst = r.worst.max(ms);
         }
     }
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 {
+    // (Not at the first frames: a rate over a few milliseconds is not one.)
+    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.2 < MIN_RATE_MS {
         return;
     }
     r.last_paint = now;
@@ -464,42 +472,46 @@ fn paint_loop(from: Receiver<Ask>) {
             continue;
         }
         let mut s = frozen.snapshot(now, &rates, busy);
-        let mut extra = frozen.extra();
-        s.hw = sensors.read();
-        meter.sample();
-        s.cpu_pct = meter.total_pct;
-        s.cores_pct = meter.cores_pct.clone();
-        s.cpu_name = cpu::cpu_name().to_owned();
-        let (used, total, commit_used, commit_total) = cpu::system_memory();
-        s.sys_ram_used_gb = used as f64 / (1u64 << 30) as f64;
-        s.sys_ram_total_gb = total as f64 / (1u64 << 30) as f64;
-        extra.cpu_game_pct = game.sample();
-        extra.ram_free = total.saturating_sub(used);
-        extra.commit_left = commit_total.saturating_sub(commit_used);
-        let vram_pct = extra
-            .vram
-            .map_or(0.0, |(u, _, b)| u as f32 / b.max(1) as f32 * 100.0);
-        let ram_pct = used as f32 / total.max(1) as f32 * 100.0;
-        let fps_pct = (if s.generation.0 > 1 {
-            s.screen_fps
-        } else {
-            s.fps
-        } as f32)
-            / 60.0
-            * 100.0;
-        for (h, v) in histories
-            .iter_mut()
-            .zip([s.cpu_pct, ram_pct, vram_pct, fps_pct])
-        {
-            h.push_back(v);
-            if h.len() > 60 {
-                h.pop_front();
+        let mut extra = medium::Extra::default();
+        // (The small panel shows the rate alone: none of the sensors and queries of the others.)
+        if size != Size::Small {
+            extra = frozen.extra();
+            s.hw = sensors.read();
+            meter.sample();
+            s.cpu_pct = meter.total_pct;
+            s.cores_pct = meter.cores_pct.clone();
+            s.cpu_name = cpu::cpu_name().to_owned();
+            let (used, total, commit_used, commit_total) = cpu::system_memory();
+            s.sys_ram_used_gb = used as f64 / (1u64 << 30) as f64;
+            s.sys_ram_total_gb = total as f64 / (1u64 << 30) as f64;
+            extra.cpu_game_pct = game.sample();
+            extra.ram_free = total.saturating_sub(used);
+            extra.commit_left = commit_total.saturating_sub(commit_used);
+            let vram_pct = extra
+                .vram
+                .map_or(0.0, |(u, _, b)| u as f32 / b.max(1) as f32 * 100.0);
+            let ram_pct = used as f32 / total.max(1) as f32 * 100.0;
+            let fps_pct = (if s.generation.0 > 1 {
+                s.screen_fps
+            } else {
+                s.fps
+            } as f32)
+                / 60.0
+                * 100.0;
+            for (h, v) in histories
+                .iter_mut()
+                .zip([s.cpu_pct, ram_pct, vram_pct, fps_pct])
+            {
+                h.push_back(v);
+                if h.len() > 60 {
+                    h.pop_front();
+                }
             }
+            extra.cpu_history = histories[0].iter().copied().collect();
+            extra.ram_history = histories[1].iter().copied().collect();
+            extra.vram_history = histories[2].iter().copied().collect();
+            extra.fps_history = histories[3].iter().copied().collect();
         }
-        extra.cpu_history = histories[0].iter().copied().collect();
-        extra.ram_history = histories[1].iter().copied().collect();
-        extra.vram_history = histories[2].iter().copied().collect();
-        extra.fps_history = histories[3].iter().copied().collect();
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
         match size {
             Size::Large => {

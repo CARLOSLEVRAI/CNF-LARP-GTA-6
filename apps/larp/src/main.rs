@@ -104,6 +104,9 @@ enum Command {
         /// Save translated DXIL shaders into the runtime shader cache (`cache/shaders`).
         #[arg(long, conflicts_with_all = ["validate", "pipelines", "list"])]
         save_cache: bool,
+        /// With `--save-cache`, exit 0 even when some shader containers fail to translate.
+        #[arg(long, requires = "save_cache")]
+        best_effort: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -202,13 +205,14 @@ fn main() -> Result<()> {
             list,
             jobs,
             save_cache,
+            best_effort,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs, save_cache)
+            translate::run(paths, validate, pipelines, list, jobs, save_cache, best_effort)
         }
         Command::Run {
             exe,
@@ -323,6 +327,14 @@ mod tests {
         assert!(Cli::try_parse_from(["larp", "translate", "--save-cache", "foo"]).is_ok());
         assert!(
             Cli::try_parse_from(["larp", "translate", "--save-cache", "--jobs", "4", "foo"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["larp", "translate", "--save-cache", "--best-effort", "foo"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["larp", "translate", "--best-effort", "foo"]).is_err(),
+            "--best-effort must require --save-cache"
         );
         for flag in ["--validate", "--pipelines", "--list"] {
             assert!(

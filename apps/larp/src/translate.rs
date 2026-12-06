@@ -174,12 +174,13 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
     save_cache: bool,
+    best_effort: bool,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     if save_cache {
-        return warm_cache(paths, jobs);
+        return warm_cache(paths, jobs, best_effort);
     }
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
@@ -825,13 +826,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const MAX_WARM_THREADS: usize = 32;
+
+fn warm_thread_count(jobs: Option<usize>, available: usize) -> usize {
+    jobs.unwrap_or(available).clamp(1, MAX_WARM_THREADS)
+}
+
+fn warm_cache_outcome(failed: usize, best_effort: bool) -> Result<()> {
+    if failed > 0 && !best_effort {
+        anyhow::bail!(
+            "{failed} shader container(s) failed to translate (pass --best-effort to exit 0 after partial warm-up)"
+        );
+    }
+    Ok(())
+}
+
 fn init_translation_cache(cfg: &larp_core::Config) -> Result<PathBuf> {
     let cache_dir = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_translation_cache(cache_dir.clone());
     Ok(cache_dir)
 }
 
-fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>, best_effort: bool) -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let cache_dir = init_translation_cache(&cfg)?;
     larp_hle::modules::d3d12x::probe_shader_cache_host();
@@ -842,8 +858,8 @@ fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         larp_shader::emit::view_heap_limit(),
         larp_shader::emit::view_title_limit()
     );
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = warm_thread_count(jobs, available);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::<[u8; 32]>::new());
     let done = AtomicUsize::new(0);
@@ -902,21 +918,40 @@ fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_counts();
+    let failed_count = failed.load(Ordering::Relaxed);
     println!(
         "done         {} unique of {} containers: {} already cached, {} newly translated, {} failed in {:.1}s",
         done.load(Ordering::Relaxed),
         total_found,
         hits,
         misses,
-        failed.load(Ordering::Relaxed),
+        failed_count,
         started.elapsed().as_secs_f64()
     );
-    Ok(())
+    warm_cache_outcome(failed_count, best_effort)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_thread_count_is_clamped() {
+        assert_eq!(warm_thread_count(Some(0), 16), 1);
+        assert_eq!(warm_thread_count(Some(4), 16), 4);
+        assert_eq!(warm_thread_count(Some(9999), 16), MAX_WARM_THREADS);
+        assert_eq!(warm_thread_count(None, 0), 1);
+        assert_eq!(warm_thread_count(None, 16), 16);
+        assert_eq!(warm_thread_count(None, 128), MAX_WARM_THREADS);
+    }
+
+    #[test]
+    fn warm_cache_outcome_reports_failures_unless_best_effort() {
+        assert!(warm_cache_outcome(0, false).is_ok());
+        assert!(warm_cache_outcome(0, true).is_ok());
+        assert!(warm_cache_outcome(3, false).is_err());
+        assert!(warm_cache_outcome(3, true).is_ok());
+    }
 
     #[test]
     fn init_translation_cache_ignores_blocked_default_pipelines_path() {

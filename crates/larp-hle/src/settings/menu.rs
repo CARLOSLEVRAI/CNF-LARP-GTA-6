@@ -44,13 +44,13 @@ const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Upper bound on post-close / post-rebind input swallowing so a stuck key or
 /// button can never permanently lock out input devices (#1254).
-const SWALLOW_MAX: Duration = Duration::from_millis(500);
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_millis(500);
 
 /// Tracks the specific digital inputs held when closing the F10 menu (or
 /// finishing a key rebind) so only the closing press is swallowed. Analog
 /// stick/trigger drift or unrelated keys cannot hold input blocked (#1254).
 #[derive(Clone, Debug)]
-struct Swallow {
+pub(crate) struct Swallow {
     actions: u32,
     pad_buttons: u32,
     vks: Vec<u8>,
@@ -58,7 +58,7 @@ struct Swallow {
 }
 
 impl Swallow {
-    fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
         Self {
             actions,
             pad_buttons,
@@ -67,7 +67,7 @@ impl Swallow {
         }
     }
 
-    fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
         if now >= self.deadline {
             return false;
         }

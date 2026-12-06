@@ -156,6 +156,10 @@ struct Inner {
     streams: Vec<StreamSlot>,
     sched: Mutex<Sched>,
     work_cv: Condvar,
+    /// Test-only execution gate holding workers before `execute_work_item` so
+    /// shutdown-drain tests deterministically exercise queued work after shutdown.
+    #[cfg(test)]
+    pause_gate: (Mutex<bool>, Condvar),
 }
 
 struct Control {
@@ -260,6 +264,15 @@ fn apu_worker(inner: Arc<Inner>) {
                 }
             }
         };
+
+        #[cfg(test)]
+        {
+            let (lock, cv) = &inner.pause_gate;
+            let mut paused = lock_mutex(lock);
+            while *paused {
+                paused = cv.wait(paused).unwrap_or_else(|e| e.into_inner());
+            }
+        }
 
         let result = execute_work_item(&inner, slot, stream_idx, &item, &mut pcm_scratch, &mut prev_written);
         publish_result(&inner, item.ticket, result);
@@ -470,6 +483,8 @@ pub extern "system" fn XApuConnect(
             shutdown: false,
         }),
         work_cv: Condvar::new(),
+        #[cfg(test)]
+        pause_gate: (Mutex::new(false), Condvar::new()),
     });
     let mut workers = Vec::with_capacity(n_workers);
     for i in 0..n_workers {
@@ -1513,9 +1528,11 @@ mod tests {
         // SAFETY: inside connection memory.
         unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
 
-        // Keep an `Arc` handle to inspect worker state after `XApuDisconnect` joins.
+        // Keep an `Arc` handle to inspect worker state and gate execution so
+        // `sched.shutdown = true` is deterministically set while work is queued.
         // SAFETY: `handle` is live until `XApuDisconnect` below.
         let inner = Arc::clone(&unsafe { &*handle }.inner);
+        *lock_mutex(&inner.pause_gate.0) = true;
 
         let mut expected_seq = 0u32;
         for s in 0..STREAMS {
@@ -1552,9 +1569,38 @@ mod tests {
             }
         }
 
-        // Disconnect immediately with all 64 commands still un-dequeued; every
-        // accepted command must drain and publish before workers exit.
-        assert_eq!(XApuDisconnect(handle), S_OK);
+        // Prove work is still queued in both `ready_streams` and per-stream
+        // pending queues before disconnect sets `sched.shutdown`.
+        assert_eq!(
+            lock_mutex(&inner.control).next_publish,
+            0,
+            "workers must remain gated before shutdown"
+        );
+        assert!(
+            !lock_mutex(&inner.sched).ready_streams.is_empty(),
+            "ready_streams must be non-empty when shutdown is set"
+        );
+        assert!(
+            inner.streams.iter().any(|s| !lock_mutex(&s.queue).pending.is_empty()),
+            "per-stream pending queues must be non-empty when shutdown is set"
+        );
+
+        // Start `XApuDisconnect` on another thread, wait until it sets
+        // `sched.shutdown = true`, then release the gate so workers must drain
+        // all 64 commands after shutdown.
+        let handle_addr = handle as usize;
+        let disconnect = std::thread::spawn(move || XApuDisconnect(handle_addr as *mut Connection));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !lock_mutex(&inner.sched).shutdown {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for XApuDisconnect to set shutdown"
+            );
+            std::thread::yield_now();
+        }
+        *lock_mutex(&inner.pause_gate.0) = false;
+        inner.pause_gate.1.notify_all();
+        assert_eq!(disconnect.join().unwrap(), S_OK);
 
         let total = (STREAMS * (1 + PROCS_PER_STREAM)) as u64;
         let control = lock_mutex(&inner.control);

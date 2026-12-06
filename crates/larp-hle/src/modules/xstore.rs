@@ -65,6 +65,15 @@ static QUERY_CALL: u8 = 0;
 static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 
+fn durable_is_allowed(store_id: Option<&str>, allowlist: Option<&str>) -> bool {
+    let Some(store_id) = store_id else {
+        return false;
+    };
+    allowlist.is_some_and(|ids| {
+        !ids.is_empty() && ids.split(',').any(|allowed| allowed == store_id)
+    })
+}
+
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
     tracing::debug!(what, "store call: offline");
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
@@ -148,11 +157,19 @@ extern "system" fn license_for_durables_async(
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
+    let id = text(store_id);
+    let owned = durable_is_allowed(
+        id.as_deref(),
+        std::env::var("LARP_XSTORE_LOCAL_DURABLE_IDS")
+            .ok()
+            .as_deref(),
     );
-    license_for(false, block)
+    tracing::debug!(
+        store_id = id.unwrap_or_default(),
+        owned,
+        "store: durable license"
+    );
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +427,21 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::durable_is_allowed;
+
+    const ALLOWLIST: &str = "9PN4LLBR8RCH,9PLVSSH8849X";
+
+    #[test]
+    fn durable_allowlist_is_opt_in_and_matches_exact_ids() {
+        assert!(!durable_is_allowed(Some("9PN4LLBR8RCH"), None));
+        assert!(!durable_is_allowed(Some("9PN4LLBR8RCH"), Some("")));
+        assert!(durable_is_allowed(Some("9PN4LLBR8RCH"), Some(ALLOWLIST)));
+        assert!(durable_is_allowed(Some("9PLVSSH8849X"), Some(ALLOWLIST)));
+        assert!(!durable_is_allowed(Some("unlisted"), Some(ALLOWLIST)));
+        assert!(!durable_is_allowed(Some("9pn4llbr8rch"), Some(ALLOWLIST)));
+        assert!(!durable_is_allowed(None, Some(ALLOWLIST)));
+    }
+}

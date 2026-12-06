@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -389,6 +390,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.slot_states = (0..counts[4]).map(|_| AtomicU8::new(SLOT_INACTIVE)).collect();
     S_OK
 }
 
@@ -509,11 +511,17 @@ fn rate(context: Context) -> u32 {
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Persistent scratch buffer reused across decoded frames and flushes.
+    scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
 }
+
+const SLOT_INACTIVE: u8 = 0;
+const SLOT_ACTIVE: u8 = 1;
+const SLOT_DRAINED: u8 = 2;
 
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
@@ -540,12 +548,16 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Lock-free slot state (`SLOT_INACTIVE` / `SLOT_ACTIVE` / `SLOT_DRAINED`)
+    /// so `pump` skips disabled and drained slots without taking locks.
+    slot_states: Vec<AtomicU8>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        slot_states: Vec::new(),
     };
 }
 
@@ -605,14 +617,15 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
-        // Going on from the context before it, if that one kept its carry.
-        let decoder = resume_carry(context, context.channels(), rate(context));
+        let channels = context.channels();
+        let decoder = resume_carry(context, channels, rate(context));
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         *slot = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -627,6 +640,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.slot_states[index as usize].store(SLOT_ACTIVE, Ordering::Release);
         drop(slot);
         wake_decoder();
     }
@@ -635,9 +649,12 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        self.slot_states[index as usize].store(SLOT_INACTIVE, Ordering::Release);
+        drop(slot);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -682,13 +699,33 @@ impl Xma {
 
     /// Fills every enabled context's output as far as it has room.
     fn pump(&self) {
+        if self.array == 0 {
+            return;
+        }
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
+            let state = self.slot_states[index as usize].load(Ordering::Acquire);
+            if state == SLOT_INACTIVE {
+                continue;
+            }
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            if context.field(0, 22, 5) == 0 || context.field(1, 31, 1) == 0 {
+                continue;
+            }
+            if state == SLOT_DRAINED && context.field(0, 20, 2) == 0 {
+                continue;
+            }
+            if let Some(voice) = &mut *lock(&self.voices[index as usize]) {
                 pump(context, voice);
+                let next_state = if voice.ended && voice.pcm.is_empty() {
+                    SLOT_DRAINED
+                } else {
+                    SLOT_ACTIVE
+                };
+                self.slot_states[index as usize].store(next_state, Ordering::Release);
                 active += 1;
             }
         }
@@ -770,9 +807,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             if let Some(decoder) = &mut voice.decoder
                 && !save_carry(context, decoder)
             {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -802,9 +839,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -825,7 +862,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -833,9 +870,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.scratch[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -901,6 +938,9 @@ fn voice_log(xma: &Xma) {
     *last = Some(Instant::now());
     drop(last);
     for (index, slot) in xma.voices.iter().enumerate() {
+        if xma.slot_states[index].load(Ordering::Acquire) == SLOT_INACTIVE {
+            continue;
+        }
         let Some(context) = xma.context(index as u32) else {
             continue;
         };
@@ -1622,6 +1662,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1692,6 +1733,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

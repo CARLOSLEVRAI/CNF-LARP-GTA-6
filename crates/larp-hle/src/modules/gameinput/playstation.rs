@@ -823,6 +823,50 @@ pub(super) fn reads_hid(mode: Mode, xinput_lists_a_pad: bool) -> bool {
     }
 }
 
+/// One poll's choice, slot by slot, between XInput's pads and PlayStation
+/// HID pads. It decides from which slots XInput listed at the poll's start
+/// (slot 0): an XInput pad that appears mid-poll waits for the next poll
+/// instead of showing up beside its own HID pad, which `Auto` has read
+/// already because XInput listed none.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct Poll {
+    xinput: [bool; super::PADS],
+    hid: Vec<(u64, PadState)>,
+}
+
+#[cfg(any(windows, test))]
+impl Poll {
+    /// A poll whose XInput slots are `xinput`; `hid` reads the HID pads,
+    /// and is only called when `mode` reads them beside those slots.
+    pub(super) fn start(
+        mode: Mode,
+        xinput: [bool; super::PADS],
+        hid: impl FnOnce() -> Vec<(u64, PadState)>,
+    ) -> Self {
+        let hid = if reads_hid(mode, xinput.contains(&true)) { hid() } else { Vec::new() };
+        Self { xinput, hid }
+    }
+
+    /// Whether `slot` is asked of XInput first.
+    pub(super) fn asks_xinput(&self, slot: usize) -> bool {
+        self.xinput[slot]
+    }
+
+    /// XInput has no pad in `slot` after all: it is empty for the rest of
+    /// the poll, so a HID pad can take it.
+    pub(super) fn xinput_gone(&mut self, slot: usize) {
+        self.xinput[slot] = false;
+    }
+
+    /// The HID pad for `slot` when XInput did not answer it: the HID pads
+    /// fill the empty slots in order.
+    pub(super) fn hid_pad(&self, slot: usize) -> Option<(u64, PadState)> {
+        let empty_before = self.xinput[..slot].iter().filter(|listed| !**listed).count();
+        self.hid.get(empty_before).copied()
+    }
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the runner draws PlayStation prompts at the start when it is (unless
@@ -1466,6 +1510,45 @@ mod tests {
         assert!(reads_hid(Mode::Both, false));
         assert!(!reads_hid(Mode::Off, false));
         assert!(!reads_hid(Mode::Off, true));
+    }
+
+    fn pad(buttons: u32) -> PadState {
+        PadState {
+            buttons,
+            ..PadState::default()
+        }
+    }
+
+    #[test]
+    fn an_xinput_pad_that_appears_mid_poll_waits_for_the_next_poll() {
+        // Auto, and XInput listed no pad at slot 0: the HID pad is read.
+        let poll = Poll::start(Mode::Auto, [false; super::super::PADS], || vec![(7, pad(A))]);
+        assert_eq!(poll.hid_pad(0), Some((7, pad(A))));
+        // A remapper's XInput pad for that same DualSense turns up in slot 2
+        // during the poll: the poll still sees slot 2 as empty, and the one
+        // HID pad is already in slot 0, so it does not show up twice.
+        assert!(!poll.asks_xinput(2));
+        assert_eq!(poll.hid_pad(2), None);
+        // The next poll starts with slot 2 listed: no HID pad at all.
+        let next = Poll::start(Mode::Auto, [false, false, true, false], || panic!("HID not read beside XInput in Auto"));
+        assert!(next.asks_xinput(2));
+        assert!((0..super::super::PADS).all(|slot| next.hid_pad(slot).is_none()));
+    }
+
+    #[test]
+    fn a_slot_xinput_loses_mid_poll_is_free_for_hid_pads() {
+        let mut poll = Poll::start(Mode::Both, [false, true, false, false], || vec![(7, pad(A)), (8, pad(B))]);
+        assert_eq!(poll.hid_pad(0), Some((7, pad(A))));
+        assert!(poll.asks_xinput(1));
+        poll.xinput_gone(1);
+        assert_eq!(poll.hid_pad(1), Some((8, pad(B))));
+        assert_eq!(poll.hid_pad(2), None);
+    }
+
+    #[test]
+    fn off_reads_no_hid_pad() {
+        let poll = Poll::start(Mode::Off, [false; super::super::PADS], || panic!("HID disabled"));
+        assert!((0..super::super::PADS).all(|slot| poll.hid_pad(slot).is_none()));
     }
 
     #[test]

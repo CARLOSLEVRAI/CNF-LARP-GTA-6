@@ -19,8 +19,11 @@ const ALIAS_BLOCK: usize = 64 << 10;
 /// [`SHOWN`] cache. Beyond this, [`shown`] falls back to [`VIEWS`]'s read lock.
 const SHOWN_INLINE: usize = 64;
 
-/// If `(at, len, offset)` qualifies for the block-aligned alias index, returns
-/// `(section_block, block_count)`.
+#[inline]
+fn is_whole_aligned(at: usize, len: usize, offset: u64) -> bool {
+    at.is_multiple_of(ALIAS_BLOCK) && offset.is_multiple_of(ALIAS_BLOCK as u64) && len.is_multiple_of(ALIAS_BLOCK)
+}
+
 #[inline]
 fn aligned_blocks(at: usize, len: usize, offset: u64) -> Option<(u64, usize)> {
     if !at.is_multiple_of(ALIAS_BLOCK) || !offset.is_multiple_of(ALIAS_BLOCK as u64) {
@@ -32,16 +35,16 @@ fn aligned_blocks(at: usize, len: usize, offset: u64) -> Option<(u64, usize)> {
 
 /// View-level index of one section's block-aligned mappings, bucketed by
 /// power-of-two block count (`block_count.ilog2()`).
-///
-/// Storing one entry per mapped view rather than one `BTreeSet` per 64 KiB
-/// block avoids O(len / 64 KiB) heap allocations on every view map/unmap while
-/// keeping alias queries bounded to O(active_classes * log(views_in_section)).
 #[derive(Default)]
 struct SectionIndex {
     /// Active size classes sorted by `class = block_count.ilog2()`, each
     /// mapping `(section_block, view_base) -> block_count`.
     classes: Vec<(u8, BTreeMap<(u64, usize), usize>)>,
     count: usize,
+    /// Active non-empty views in this section not fully covered by `classes`
+    /// (unaligned base/offset or non-block-multiple length). While > 0,
+    /// `insert_view` conservatively keeps `watch::views_mapped` enabled.
+    unindexed: usize,
     /// True once any two indexed views in this section overlap in section-block
     /// space; cleared whenever `count <= 1`.
     has_overlap: bool,
@@ -49,7 +52,7 @@ struct SectionIndex {
 
 impl SectionIndex {
     fn is_empty(&self) -> bool {
-        self.count == 0
+        self.count == 0 && self.unindexed == 0
     }
 
     fn overlaps_range(&self, start_block: u64, end_block: u64) -> bool {
@@ -215,18 +218,28 @@ impl Views {
     }
 
     fn add_index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) -> bool {
-        let Some((sec_block, blocks)) = aligned_blocks(at, len, offset) else {
+        if len == 0 {
             return false;
-        };
-        self.by_section.entry(section).or_default().insert(sec_block, at, blocks)
+        }
+        let index = self.by_section.entry(section).or_default();
+        if !is_whole_aligned(at, len, offset) {
+            index.unindexed += 1;
+        }
+        let overlaps = aligned_blocks(at, len, offset).is_some_and(|(blk, n)| index.insert(blk, at, n));
+        overlaps || index.unindexed > 0
     }
 
     fn remove_index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) {
-        let Some((sec_block, blocks)) = aligned_blocks(at, len, offset) else {
+        if len == 0 {
             return;
-        };
+        }
         if let Some(index) = self.by_section.get_mut(&section) {
-            index.remove(sec_block, at, blocks);
+            if !is_whole_aligned(at, len, offset) {
+                index.unindexed = index.unindexed.saturating_sub(1);
+            }
+            if let Some((sec_block, blocks)) = aligned_blocks(at, len, offset) {
+                index.remove(sec_block, at, blocks);
+            }
             if index.is_empty() {
                 self.by_section.remove(&section);
             }
@@ -294,15 +307,12 @@ impl Views {
         } else {
             self.add_span(at, len)
         };
-        let overlaps = self.add_index(at, (len, section, offset));
+        let may_alias = self.add_index(at, (len, section, offset));
         if len == 0 {
             return (spans_changed, false);
         }
-        let aligned_whole = at.is_multiple_of(ALIAS_BLOCK)
-            && offset.is_multiple_of(ALIAS_BLOCK as u64)
-            && len.is_multiple_of(ALIAS_BLOCK);
         let (end, after) = (at.saturating_add(len), at.saturating_add(1));
-        let needs_notify = !aligned_whole || overlaps || (after < end && self.views.range(after..end).next().is_some());
+        let needs_notify = may_alias || (after < end && self.views.range(after..end).next().is_some());
         (spans_changed, needs_notify)
     }
 
@@ -455,34 +465,23 @@ mod tests {
                     self.by_bytes.entry(key).or_default().insert(addr);
                 } else if let Some(set) = self.by_bytes.get_mut(&key) {
                     set.remove(&addr);
-                    if set.is_empty() {
-                        self.by_bytes.remove(&key);
-                    }
+                    if set.is_empty() { self.by_bytes.remove(&key); }
                 }
             }
         }
-
         fn insert_view(&mut self, at: usize, len: usize, section: usize, offset: u64) {
-            if let Some(old) = self.views.insert(at, (len, section, offset)) {
-                self.index(at, old, false);
-            }
+            if let Some(old) = self.views.insert(at, (len, section, offset)) { self.index(at, old, false); }
             self.index(at, (len, section, offset), true);
         }
-
         fn remove_views(&mut self, at: usize, len: usize) {
-            if len == 0 || self.views.is_empty() {
-                return;
-            }
+            if len == 0 || self.views.is_empty() { return; }
             let (end, after) = (at.saturating_add(len), at.saturating_add(1));
             let first = self.views.range(..=at).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > at).map(|(&b, _)| b);
             let gone: Vec<usize> = first.into_iter().chain((after < end).then(|| self.views.range(after..end).map(|(&b, _)| b)).into_iter().flatten()).collect();
             for base in gone {
-                if let Some(view) = self.views.remove(&base) {
-                    self.index(base, view, false);
-                }
+                if let Some(view) = self.views.remove(&base) { self.index(base, view, false); }
             }
         }
-
         fn shown(&self, at: usize, len: usize) -> bool {
             let Some(end) = at.checked_add(len.max(1)) else { return false };
             let Some((&base, &(bytes, ..))) = self.views.range(..=at).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > at) else { return false };
@@ -493,7 +492,6 @@ mod tests {
             }
             true
         }
-
         fn aliases_of_block(&self, block: usize) -> Vec<usize> {
             let Some((&base, &(_, section, offset))) = self.views.range(..=block).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > block) else { return Vec::new() };
             let key = (section, offset + (block - base) as u64);
@@ -526,25 +524,24 @@ mod tests {
         assert!(!check(&views, &cache, 0x10_0000, 1) && check(&views, &cache, 0x11_0000, ALIAS_BLOCK));
 
         // Overflow SHOWN_INLINE (> 64 spans) -> fallback, then shrink back to inline mode.
+        let slot = |i: usize| 0x1000_0000 + i * 2 * ALIAS_BLOCK;
         for i in 0..(SHOWN_INLINE + 16) {
-            views.insert_view(0x1000_0000 + i * 2 * ALIAS_BLOCK, ALIAS_BLOCK, 10, (i * ALIAS_BLOCK) as u64);
+            views.insert_view(slot(i), ALIAS_BLOCK, 10, (i * ALIAS_BLOCK) as u64);
         }
         cache.publish(&views.spans);
         assert_eq!(cache.count.load(Relaxed), usize::MAX);
-        assert!(cache.try_contains(0x1000_0000, 0x1000_0001).is_none());
+        assert!(cache.try_contains(slot(0), slot(0) + 1).is_none());
         for i in 0..(SHOWN_INLINE + 16) {
-            let b = 0x1000_0000 + i * 2 * ALIAS_BLOCK;
-            assert!(check(&views, &cache, b, ALIAS_BLOCK) && !check(&views, &cache, b + ALIAS_BLOCK, ALIAS_BLOCK));
+            assert!(check(&views, &cache, slot(i), ALIAS_BLOCK) && !check(&views, &cache, slot(i) + ALIAS_BLOCK, ALIAS_BLOCK));
         }
         for i in 20..(SHOWN_INLINE + 16) {
-            views.remove_views(0x1000_0000 + i * 2 * ALIAS_BLOCK, ALIAS_BLOCK);
+            views.remove_views(slot(i), ALIAS_BLOCK);
         }
         cache.publish(&views.spans);
         assert!((9..=SHOWN_INLINE).contains(&cache.count.load(Relaxed)));
         for i in 0..20 {
-            let b = 0x1000_0000 + i * 2 * ALIAS_BLOCK;
-            assert_eq!(cache.try_contains(b, b + ALIAS_BLOCK), Some(true));
-            assert_eq!(cache.try_contains(b + ALIAS_BLOCK, b + ALIAS_BLOCK + 1), Some(false));
+            assert_eq!(cache.try_contains(slot(i), slot(i) + ALIAS_BLOCK), Some(true));
+            assert_eq!(cache.try_contains(slot(i) + ALIAS_BLOCK, slot(i) + ALIAS_BLOCK + 1), Some(false));
         }
 
         // Cross-size-class aliases, unaligned views, and notify-skipping.
@@ -570,6 +567,17 @@ mod tests {
         }
         assert_eq!(aviews.aliases_of_block(0x4_0000_2000), reference.aliases_of_block(0x4_0000_2000));
         assert_eq!(aviews.aliases_of_block(0x1_0001_0000), reference.aliases_of_block(0x1_0001_0000));
+
+        // Aligned view added after an existing unaligned/partial view in the same
+        // section must keep `needs_notify = true` until the unindexed view is gone.
+        let mut uviews = Views::new();
+        assert!(uviews.insert_view(0x2_0000, 0x2_0000, 99, 0x1000).1);
+        assert!(uviews.insert_view(0x1_0000, 0x1_0000, 99, 0).1);
+        uviews.remove_views(0x2_0000, 0x2_0000);
+        assert!(!uviews.insert_view(0x3_0000, 0x1_0000, 99, 0x2_0000).1);
+        // Partial trailing block (`len % ALIAS_BLOCK != 0`) also keeps notify on.
+        assert!(uviews.insert_view(0x4_0000, 0x1_8000, 100, 0).1);
+        assert!(uviews.insert_view(0x6_0000, 0x1_0000, 100, 0x1_0000).1);
 
         // Global static API round-trip on an isolated high address range.
         let (base, alias, section) = (0x6A00_0000_0000usize, 0x6B00_0000_0000usize, 0x7FFF_1234usize);
@@ -605,7 +613,10 @@ mod tests {
             if next() % 10 < 5 {
                 let at = BASE + ((next() as usize) % SLOTS) * ALIAS_BLOCK;
                 let len = [1usize, 2, 3, 4, 7, 8, 16][(next() as usize) % 7] * ALIAS_BLOCK;
-                let (section, sec_off) = (((next() as usize) % 4) + 1, (next() % 24) * ALIAS_BLOCK as u64);
+                let (section, mut sec_off) = (((next() as usize) % 4) + 1, (next() % 24) * ALIAS_BLOCK as u64);
+                if next() % 10 == 0 {
+                    sec_off += 0x1000;
+                }
                 let in_place = (next() % 5) == 0 && views.views.get(&at).is_some_and(|&(old, ..)| len <= old);
                 if !in_place {
                     publish(views.remove_views(at, len).1, &views);
@@ -689,24 +700,18 @@ mod tests {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
 
-        let (mut old_ref, mut new_views, new_cache) =
-            (ReferenceViews::default(), Views::new(), ShownCache::new());
+        let (mut old_ref, mut new_views, new_cache) = (ReferenceViews::default(), Views::new(), ShownCache::new());
         for region in 0..4usize {
-            let region_base = 0x1_0000_0000usize * (region + 1);
+            let rbase = 0x1_0000_0000usize * (region + 1);
             for i in 0..375usize {
-                let (len, at, off) = (64 * ALIAS_BLOCK, region_base + i * 64 * ALIAS_BLOCK, (i * 64 * ALIAS_BLOCK) as u64);
+                let (len, at, off) = (64 * ALIAS_BLOCK, rbase + i * 64 * ALIAS_BLOCK, (i * 64 * ALIAS_BLOCK) as u64);
                 old_ref.insert_view(at, len, region + 1, off);
                 new_views.insert_view(at, len, region + 1, off);
             }
         }
         new_cache.publish(&new_views.spans);
         let (old_lock, new_lock) = (Mutex::new(old_ref), RwLock::new(new_views));
-        let probes = [
-            (0x1_1234_0000usize, 0x1000usize),
-            (0x2_3FFF_F000usize, 0x2000usize),
-            (0x4_2000_0000usize, 0x4000usize),
-            (0x9_0000_0000usize, 0x1000usize),
-        ];
+        let probes = [(0x1_1234_0000, 0x1000), (0x2_3FFF_F000, 0x2000), (0x4_2000_0000, 0x4000), (0x9_0000_0000, 0x1000)];
         let run_8t = |f: &(dyn Fn(usize, usize) -> bool + Sync)| -> Duration {
             let t = Instant::now();
             std::thread::scope(|s| {
@@ -714,8 +719,7 @@ mod tests {
                     s.spawn(|| {
                         let mut hits = 0usize;
                         for i in 0..500_000usize {
-                            let (at, len) = probes[i & 3];
-                            hits += usize::from(f(at, len));
+                            hits += usize::from(f(probes[i & 3].0, probes[i & 3].1));
                         }
                         std::hint::black_box(hits);
                     });
@@ -723,8 +727,8 @@ mod tests {
             });
             t.elapsed()
         };
-        let old_shown_dt = run_8t(&|at, len| old_lock.lock().unwrap().shown(at, len));
-        let new_shown_dt = run_8t(&|at, len| {
+        let old_shown = run_8t(&|at, len| old_lock.lock().unwrap().shown(at, len));
+        let new_shown = run_8t(&|at, len| {
             let end = at + len.max(1);
             new_cache.try_contains(at, end).unwrap_or_else(|| new_lock.read().unwrap().contains_span(at, end))
         });
@@ -740,7 +744,7 @@ mod tests {
             t.elapsed()
         };
         let mut r = ReferenceViews::default();
-        let old_map_dt = run_map(&mut |base, off, pages| {
+        let old_map = run_map(&mut |base, off, pages| {
             if pages > 1 {
                 r.remove_views(base, (pages - 1) * ALIAS_BLOCK);
             }
@@ -750,7 +754,7 @@ mod tests {
             }
         });
         let (mut v, c) = (Views::new(), ShownCache::new());
-        let new_map_dt = run_map(&mut |base, off, pages| {
+        let new_map = run_map(&mut |base, off, pages| {
             if pages > 1 && v.remove_views(base, (pages - 1) * ALIAS_BLOCK).1 {
                 c.publish(&v.spans);
             }
@@ -764,16 +768,11 @@ mod tests {
                 }
             }
         });
-
         eprintln!(
             "shown() 8T x 500k (1500 views / 6 GiB): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
              map_joined 50x64 growth (3200 steps): old={:.2} ms -> new={:.2} ms ({:.2}x)",
-            old_shown_dt.as_secs_f64() * 1e3,
-            new_shown_dt.as_secs_f64() * 1e3,
-            old_shown_dt.as_secs_f64() / new_shown_dt.as_secs_f64(),
-            old_map_dt.as_secs_f64() * 1e3,
-            new_map_dt.as_secs_f64() * 1e3,
-            old_map_dt.as_secs_f64() / new_map_dt.as_secs_f64(),
+            old_shown.as_secs_f64() * 1e3, new_shown.as_secs_f64() * 1e3, old_shown.as_secs_f64() / new_shown.as_secs_f64(),
+            old_map.as_secs_f64() * 1e3, new_map.as_secs_f64() * 1e3, old_map.as_secs_f64() / new_map.as_secs_f64(),
         );
     }
 }

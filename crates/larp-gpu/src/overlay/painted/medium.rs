@@ -95,7 +95,7 @@ const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the box's rows depend on: which figures there are (the parts that show do not count: the
 /// full height is measured with all of them), and how many pools are listed.
-fn shape(e: &Extra) -> u64 {
+pub(super) fn shape(e: &Extra) -> u64 {
     let flags = [
         e.vram.is_some(),
         e.shared.is_some(),
@@ -104,6 +104,11 @@ fn shape(e: &Extra) -> u64 {
         e.reflex.is_some(),
         e.hdr_nits.is_some(),
         e.compiling.is_some(),
+        // The mini graphs add their rows from the second sample on.
+        e.fps_history.len() > 1,
+        e.vram_history.len() > 1,
+        e.cpu_history.len() > 1,
+        e.ram_history.len() > 1,
     ];
     flags.iter().enumerate().fold(e.pools.len() as u64, |acc, (i, on)| acc | u64::from(*on) << (16 + i))
 }

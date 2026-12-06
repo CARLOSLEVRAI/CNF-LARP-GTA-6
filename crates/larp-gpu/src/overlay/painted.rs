@@ -876,6 +876,24 @@ pub(crate) mod tests {
         assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
     }
 
+    /// The medium panel's height is measured again when its mini graphs get their second sample:
+    /// they add rows then, and the height measured with one sample must not stand (the box would
+    /// not fit the screen until the next periodic measure).
+    #[test]
+    fn medium_height_is_measured_again_for_the_graphs_second_sample() {
+        let shape = |n: usize| {
+            let mut e = sample_extra();
+            e.fps_history.truncate(n);
+            e.cpu_history.truncate(n);
+            e.ram_history.truncate(n);
+            e.vram_history.truncate(n);
+            medium::shape(&e)
+        };
+        let (none, one, two) = (shape(0), shape(1), shape(2));
+        assert_eq!(none, one, "a single sample draws no graph row");
+        assert_ne!(one, two, "the second sample adds the graphs' rows");
+    }
+
     /// The small and the medium panel over a grey picture, at several screens' sizes, written
     /// where `LARP_PANEL_PICTURES` says (nothing is written without it).
     #[test]

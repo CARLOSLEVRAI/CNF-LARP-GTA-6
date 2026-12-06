@@ -509,18 +509,24 @@ fn parse_ini_text(text: &str) -> HashMap<String, String> {
 /// is not (a code page's accented letter in a comment) replaced. The keys
 /// and values are ASCII, so no binding is lost to the encoding.
 fn read_controls(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| decode_controls(&bytes))
+}
+
+/// A `controls.ini`'s bytes as text, as [`read_controls`] decodes them.
+pub(crate) fn decode_controls(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         char::decode_utf16(words)
             .map(|c| c.unwrap_or('\u{FFFD}'))
             .collect()
     };
-    Some(match bytes.as_slice() {
+    match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        _ => String::from_utf8_lossy(&bytes).into_owned(),
-    })
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {

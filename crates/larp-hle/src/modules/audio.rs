@@ -1224,7 +1224,7 @@ fn wake_decoder() {
                 .name("larp XMA decoder".into())
                 .spawn(move || {
                     // Fading voices decode to denormal floats otherwise.
-                    super::placement::console_float_mode();
+                    super::float_mode::console_float_mode();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1754,6 +1754,44 @@ mod tests {
         assert_eq!(live.field(0, 20, 1), 0, "decoder change was applied");
         assert_eq!(live.field(0, 0, 12), 9, "unrelated live fields were not overwritten");
         assert_eq!(live.field(0, 27, 5), 2);
+    }
+
+    /// A voice enabled again (without a disable between) starts with its own
+    /// buffers emptied, not new ones; disabled, it gives them back emptied.
+    #[test]
+    fn xma_reenabled_voices_reuse_cleared_buffers() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 16];
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        // 48 kHz mono.
+        state.context(0).unwrap().set(1, 3 << 27);
+        let held = |state: &Xma| {
+            let voice = lock(&state.slots[0].voice);
+            let v = voice.as_ref().unwrap();
+            (v.pcm.len(), v.frame.len(), v.pcm.capacity(), v.frame.as_ptr() as usize)
+        };
+
+        state.enable(0);
+        {
+            let mut voice = lock(&state.slots[0].voice);
+            let v = voice.as_mut().unwrap();
+            v.pcm.extend([1i16; 300]);
+            v.frame.extend([2i16; 300]);
+        }
+        let (_, _, pcm_room, frame_at) = held(&state);
+
+        state.enable(0);
+        let (pcm, frame, room, at) = held(&state);
+        assert_eq!((pcm, frame), (0, 0), "old samples are gone");
+        assert_eq!((room, at), (pcm_room, frame_at), "the same buffers, not new ones");
+
+        // (Room in the pool, as the context array makes it.)
+        lock(&BUFFERS).reserve(1);
+        state.disable(0);
+        assert!(lock(&state.slots[0].voice).is_none());
+        let spare = lock(&BUFFERS);
+        let back = spare.iter().find(|(_, f)| f.as_ptr() as usize == frame_at);
+        assert!(back.is_some_and(|(p, f)| p.is_empty() && f.is_empty()), "given back emptied");
     }
 
     #[test]

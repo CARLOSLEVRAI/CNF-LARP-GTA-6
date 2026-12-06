@@ -1437,7 +1437,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     };
     let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
     let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || cfg.focus_vks.contains(&vk)
+            || cfg.walk_vks.contains(&vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -1479,6 +1481,10 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    // F10 / other blocked input stops calling `mnk_pad`, which is what
+    // otherwise clears this. Leave it set and the F10 Controls row (and
+    // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
+    ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -1487,12 +1493,19 @@ pub(super) fn discard_motion() {
     f.last_motion = None;
 }
 
-/// The look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`; 1.0 by default),
-/// also the direct camera's multiplier (`mousehook`).
+/// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
+/// 1.0 by default). Used by F10 Controls and the `[` / `]` adjustment; this is
+/// never multiplied by `ads_sensitivity`.
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Runtime camera look: `look_sensitivity()` times `ads_sensitivity` while
+/// aiming a weapon. Used by `mnk_pad` and the direct mouse camera.
+pub fn camera_look_sensitivity() -> f32 {
     effective_look_sensitivity(
-        f32::from_bits(SENS_BITS.load(Ordering::Relaxed)),
+        look_sensitivity(),
         ads_multiplier(),
         ARMED_AIMING.load(Ordering::Relaxed),
     )
@@ -2159,7 +2172,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
-    let sens = look_sensitivity();
+    let sens = camera_look_sensitivity();
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
@@ -2381,6 +2394,14 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
+
+    #[test]
+    fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
+        ARMED_AIMING.store(true, Ordering::Relaxed);
+        discard_motion();
+        assert!(!ARMED_AIMING.load(Ordering::Relaxed));
+    }
+
 
     #[test]
     fn lmb_melee_only_on_foot_unarmed_and_when_on() {

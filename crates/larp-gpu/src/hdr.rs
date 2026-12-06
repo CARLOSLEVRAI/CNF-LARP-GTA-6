@@ -32,6 +32,19 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+fn base_paper_white() -> f32 {
+    static BASE: OnceLock<f32> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        std::env::var("LARP_HDR_PAPER_WHITE")
+            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(150.0)
+            .clamp(80.0, 500.0)
+    })
+}
+
 fn paper_white_cell() -> &'static AtomicU32 {
     static NITS: OnceLock<AtomicU32> = OnceLock::new();
     NITS.get_or_init(|| {
@@ -42,7 +55,7 @@ fn paper_white_cell() -> &'static AtomicU32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
+            .unwrap_or_else(base_paper_white)
             .clamp(80.0, 500.0);
         AtomicU32::new(val.to_bits())
     })
@@ -55,8 +68,13 @@ pub fn paper_white() -> f32 {
 
 /// Updates SDR/UI paper white brightness in nits live from settings.
 pub fn set_paper_white(nits: f32) {
-    let clamped = if nits.is_finite() { nits.clamp(80.0, 500.0) } else { 150.0 };
+    let clamped = if nits.is_finite() { nits.clamp(80.0, 500.0) } else { base_paper_white() };
     paper_white_cell().store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Restores SDR/UI paper white brightness to the base HDR value (`LARP_HDR_PAPER_WHITE` or `150`).
+pub fn reset_paper_white() {
+    paper_white_cell().store(base_paper_white().to_bits(), Ordering::Relaxed);
 }
 
 /// Peak luminance reported for the active HDR display, or `1000.0` nits.

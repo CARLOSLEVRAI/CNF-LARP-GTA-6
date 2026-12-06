@@ -3874,7 +3874,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.renodx)
+        if crate::renodx::is_active()
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.renodx)
             && ![x, y, z].contains(&0)
             && self.renodx_dispatch(list, p, [x, y, z], role)
         {
@@ -6193,7 +6194,8 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let mut renodx_replaced = false;
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            if crate::renodx::needs_blit_hook()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
                 && p.stages
                     .iter()
                     .any(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))

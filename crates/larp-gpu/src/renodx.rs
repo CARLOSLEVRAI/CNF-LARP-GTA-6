@@ -93,6 +93,8 @@ struct LiveConfig {
 
 static CONFIG: OnceLock<LiveConfig> = OnceLock::new();
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
+static PAPER_WHITE_EXPLICIT: AtomicBool = AtomicBool::new(false);
+static NEEDS_RESTORE: AtomicBool = AtomicBool::new(false);
 
 fn parse_f32(value: Option<&str>, default: f32, min: f32, max: f32) -> f32 {
     value
@@ -119,23 +121,30 @@ fn env_any(larp_name: &str, darner_name: &str) -> Option<String> {
         .or_else(|| std::env::var(darner_name).ok())
 }
 
+fn env_paper_white() -> Option<f32> {
+    env_any("LARP_RENODX_PAPER_WHITE", "DARNER_RENODX_PAPER_WHITE")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(80.0, 500.0))
+}
+
 fn config() -> &'static LiveConfig {
     CONFIG.get_or_init(|| {
         let mode = env_any("LARP_RENODX", "DARNER_RENODX").map_or(Mode::Off, |v| Mode::from_str(&v));
+        let env_pw = env_paper_white();
+        if env_pw.is_some() {
+            PAPER_WHITE_EXPLICIT.store(true, Ordering::Relaxed);
+        }
+        let pw = env_pw.unwrap_or(203.0);
+        if mode != Mode::Off || env_pw.is_some() {
+            crate::hdr::set_paper_white(pw);
+        }
         LiveConfig {
             mode: AtomicU32::new(mode as u32),
             peak: AtomicU32::new(
                 parse_peak(env_any("LARP_RENODX_PEAK", "DARNER_RENODX_PEAK").as_deref()).to_bits(),
             ),
-            paper_white: AtomicU32::new(
-                parse_f32(
-                    env_any("LARP_RENODX_PAPER_WHITE", "DARNER_RENODX_PAPER_WHITE").as_deref(),
-                    203.0,
-                    80.0,
-                    500.0,
-                )
-                .to_bits(),
-            ),
+            paper_white: AtomicU32::new(pw.to_bits()),
             exposure: AtomicU32::new(
                 parse_f32(
                     env_any("LARP_RENODX_EXPOSURE", "DARNER_RENODX_EXPOSURE").as_deref(),
@@ -207,6 +216,14 @@ pub(crate) fn mode() -> Mode {
     Mode::from_u32(config().mode.load(Ordering::Relaxed))
 }
 
+pub(crate) fn is_active() -> bool {
+    mode() != Mode::Off
+}
+
+pub(crate) fn needs_blit_hook() -> bool {
+    mode() != Mode::Off || NEEDS_RESTORE.load(Ordering::Relaxed)
+}
+
 fn peak_nits() -> f32 {
     let raw = f32::from_bits(config().peak.load(Ordering::Relaxed));
     if raw > 0.0 { raw } else { crate::hdr::max_nits() }
@@ -217,9 +234,21 @@ fn bump(cell: &AtomicU32, val: f32) {
     CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn ask_mode(mode: Option<u32>) {
-    let val = mode.unwrap_or(0).min(3);
-    config().mode.store(val, Ordering::Relaxed);
+pub fn ask_mode(mode_val: Option<u32>) {
+    let c = config();
+    let prev = Mode::from_u32(c.mode.load(Ordering::Relaxed));
+    let next = Mode::from_u32(mode_val.unwrap_or(0));
+    c.mode.store(next as u32, Ordering::Relaxed);
+    if prev != Mode::Off && next == Mode::Off && LUT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        NEEDS_RESTORE.store(true, Ordering::Relaxed);
+    } else if next != Mode::Off {
+        NEEDS_RESTORE.store(false, Ordering::Relaxed);
+    }
+    if next != Mode::Off || PAPER_WHITE_EXPLICIT.load(Ordering::Relaxed) {
+        crate::hdr::set_paper_white(f32::from_bits(c.paper_white.load(Ordering::Relaxed)));
+    } else {
+        crate::hdr::reset_paper_white();
+    }
     CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -232,14 +261,27 @@ pub fn ask_peak(nits: f64) {
     bump(&config().peak, val);
 }
 
-pub fn ask_paper_white(nits: f64) {
-    let val = if nits.is_finite() {
-        (nits as f32).clamp(80.0, 500.0)
-    } else {
-        203.0
-    };
-    bump(&config().paper_white, val);
-    crate::hdr::set_paper_white(val);
+pub fn ask_paper_white(nits: Option<f64>) {
+    let c = config();
+    match nits {
+        Some(v) if v.is_finite() => {
+            let val = (v as f32).clamp(80.0, 500.0);
+            PAPER_WHITE_EXPLICIT.store(true, Ordering::Relaxed);
+            bump(&c.paper_white, val);
+            crate::hdr::set_paper_white(val);
+        }
+        _ => {
+            let env_pw = env_paper_white();
+            PAPER_WHITE_EXPLICIT.store(env_pw.is_some(), Ordering::Relaxed);
+            let val = env_pw.unwrap_or(203.0);
+            bump(&c.paper_white, val);
+            if mode() != Mode::Off || env_pw.is_some() {
+                crate::hdr::set_paper_white(val);
+            } else {
+                crate::hdr::reset_paper_white();
+            }
+        }
+    }
 }
 
 pub fn ask_exposure(ev: f64) {
@@ -808,6 +850,9 @@ pub(crate) fn after_bake_lut(
     host_res: &ID3D12Resource,
     probe: &BakeProbe<'_>,
 ) -> bool {
+    if mode() == Mode::Off {
+        return false;
+    }
     let Some(host_ctx) = host() else {
         return false;
     };
@@ -913,6 +958,37 @@ pub(crate) fn replace_blit(
     rtv_format: DXGI_FORMAT,
     probe: Option<&BlitProbe<'_>>,
 ) -> (bool, bool) {
+    let cur_mode = mode();
+    if cur_mode == Mode::Off {
+        if !NEEDS_RESTORE.swap(false, Ordering::Relaxed) {
+            return (false, false);
+        }
+        let mut lut_guard = LUT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut touched = false;
+        if let Some(state) = lut_guard.take()
+            && crate::resource::host_resource(state.title_res)
+                .is_some_and(|r| r.as_raw() == state.host_res.as_raw())
+        {
+            let sub_all = [u32::MAX, 0, 0, 0, 0, 0];
+            let [there, back] = around(
+                &state.host_res,
+                sub_all,
+                LAYOUT_SHADER_RESOURCE,
+                ACCESS_COPY_DEST,
+            );
+            list.keep(&state.host_res);
+            list.keep(&state.orig_backup);
+            // SAFETY: live resources; orig_backup stays in COPY_SOURCE.
+            unsafe {
+                record_textures(&list.list, &[there]);
+                list.list.CopyResource(&state.host_res, &state.orig_backup);
+                record_textures(&list.list, &[back]);
+            }
+            touched = true;
+        }
+        return (false, touched);
+    }
+
     let Some(host_ctx) = host() else {
         return (false, false);
     };
@@ -936,10 +1012,9 @@ pub(crate) fn replace_blit(
     let mut blit_scale = 1.0f32;
     let has_lut;
     let cur_gen = CONFIG_GEN.load(Ordering::Relaxed);
-    let cur_mode = mode();
     let sub_all = [u32::MAX, 0, 0, 0, 0, 0];
 
-    // Rebake or restore the 3D LUT live whenever an F10 slider changed.
+    // Rebake the 3D LUT live whenever an F10 slider changed.
     {
         let mut lut_guard = LUT.lock().unwrap_or_else(|e| e.into_inner());
         has_lut = lut_guard.is_some();
@@ -949,57 +1024,39 @@ pub(crate) fn replace_blit(
                 && crate::resource::host_resource(state.title_res)
                     .is_some_and(|r| r.as_raw() == state.host_res.as_raw())
             {
-                if cur_mode == Mode::Off {
+                let mut passes = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+                if !passes.failed && passes.bake.is_none() {
+                    passes.bake = compile_bake(&host_ctx.device);
+                    if passes.bake.is_none() {
+                        passes.failed = true;
+                    }
+                }
+                if let Some(bake) = &passes.bake {
                     let [there, back] = around(
                         &state.host_res,
                         sub_all,
                         LAYOUT_SHADER_RESOURCE,
-                        ACCESS_COPY_DEST,
+                        ACCESS_UNORDERED_ACCESS,
                     );
                     list.keep(&state.host_res);
-                    list.keep(&state.orig_backup);
-                    // SAFETY: live resources; orig_backup stays in COPY_SOURCE.
-                    unsafe {
-                        record_textures(&list.list, &[there]);
-                        list.list.CopyResource(&state.host_res, &state.orig_backup);
-                        record_textures(&list.list, &[back]);
-                    }
+                    record_textures(&list.list, &[there]);
+                    dispatch_bake(
+                        list,
+                        bake,
+                        &state.uav_heap,
+                        &state.desc,
+                        &state.host_res,
+                        state.lut_scale,
+                    );
+                    record_textures(&list.list, &[back]);
                     state.baked_gen = cur_gen;
-                } else {
-                    let mut passes = PASSES.lock().unwrap_or_else(|e| e.into_inner());
-                    if !passes.failed && passes.bake.is_none() {
-                        passes.bake = compile_bake(&host_ctx.device);
-                        if passes.bake.is_none() {
-                            passes.failed = true;
-                        }
-                    }
-                    if let Some(bake) = &passes.bake {
-                        let [there, back] = around(
-                            &state.host_res,
-                            sub_all,
-                            LAYOUT_SHADER_RESOURCE,
-                            ACCESS_UNORDERED_ACCESS,
-                        );
-                        list.keep(&state.host_res);
-                        record_textures(&list.list, &[there]);
-                        dispatch_bake(
-                            list,
-                            bake,
-                            &state.uav_heap,
-                            &state.desc,
-                            &state.host_res,
-                            state.lut_scale,
-                        );
-                        record_textures(&list.list, &[back]);
-                        state.baked_gen = cur_gen;
-                        touched = true;
-                    }
+                    touched = true;
                 }
             }
         }
     }
 
-    if !has_lut || cur_mode == Mode::Off || !crate::hdr::hdr_active() {
+    if !has_lut || !crate::hdr::hdr_active() {
         return (false, touched);
     }
     let is_scrgb = match rtv_format {
@@ -1175,5 +1232,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn off_mode_gates_hooks_and_preserves_hdr_paper_white() {
+        ask_mode(None);
+        ask_paper_white(None);
+        assert!(!is_active());
+        assert!(!needs_blit_hook());
+        assert!((crate::hdr::paper_white() - 150.0).abs() < 1e-4);
+
+        ask_paper_white(Some(250.0));
+        assert!((crate::hdr::paper_white() - 250.0).abs() < 1e-4);
+
+        ask_paper_white(None);
+        assert!((crate::hdr::paper_white() - 150.0).abs() < 1e-4);
+
+        ask_mode(Some(1));
+        assert!(is_active());
+        assert!(needs_blit_hook());
+        assert!((crate::hdr::paper_white() - 203.0).abs() < 1e-4);
+
+        ask_mode(Some(0));
+        assert!(!is_active());
+        assert!((crate::hdr::paper_white() - 150.0).abs() < 1e-4);
     }
 }

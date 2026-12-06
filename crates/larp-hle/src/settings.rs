@@ -274,7 +274,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::RenoDx => larp_gpu::renodx::ask_mode(value.map(|v| v as u32)),
         Target::RenoDxPeak => larp_gpu::renodx::ask_peak(value.unwrap_or(0.0)),
-        Target::RenoDxPaperWhite => larp_gpu::renodx::ask_paper_white(value.unwrap_or(203.0)),
+        Target::RenoDxPaperWhite => larp_gpu::renodx::ask_paper_white(value),
         Target::RenoDxExposure => larp_gpu::renodx::ask_exposure(value.unwrap_or(0.0)),
         Target::RenoDxContrast => larp_gpu::renodx::ask_contrast(value.unwrap_or(1.0)),
         Target::RenoDxShadows => larp_gpu::renodx::ask_shadows(value.unwrap_or(1.0)),

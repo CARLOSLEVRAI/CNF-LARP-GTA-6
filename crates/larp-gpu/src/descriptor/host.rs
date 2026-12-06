@@ -87,8 +87,8 @@ pub(crate) struct HostHeap {
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset), one bit per slot (1: taken).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -114,22 +114,121 @@ pub(crate) struct HostHeap {
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
+    /// Title slots holding buffer views, one bit per slot. Such a view gets
+    /// its host slot (and its memory a host copy) only when something reads
+    /// it: a draw through a table, or [`HostHeap::buffer_slots`] for shaders
+    /// that pick buffers from the whole heap.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them, one bit per slot.
+    changed: Box<[std::sync::atomic::AtomicU64]>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// The indices of the set bits of `words`, ascending, from bit `from` on.
+fn set_bits(words: &[std::sync::atomic::AtomicU64], from: u32) -> impl Iterator<Item = u32> + '_ {
+    let first = (from as usize) >> 6;
+    words.iter().enumerate().skip(first).flat_map(move |(i, w)| {
+        let mut bits = w.load(std::sync::atomic::Ordering::Relaxed);
+        if i == first {
+            bits &= !0 << (from & 63);
+        }
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some(i as u32 * 64 + bit)
+        })
+    })
+}
+
+/// The first run of `n` free slots (clear bits) of `taken` in `[from, to)`,
+/// by whole words where they are all taken or all free.
+fn free_run(taken: &[u64], n: usize, from: usize, to: usize) -> Option<usize> {
+    let mut run = 0usize;
+    let mut at = from;
+    while at < to {
+        let offset = at & 63;
+        let avail = (64 - offset).min(to - at);
+        let mask = if avail == 64 { !0 } else { (1u64 << avail) - 1 };
+        let bits = taken[at >> 6] >> offset & mask;
+        if bits == 0 {
+            run += avail;
+            if run >= n {
+                return Some(at + avail - run);
+            }
+        } else if bits == mask {
+            run = 0;
+        } else {
+            for i in 0..avail {
+                if bits & 1 << i == 0 {
+                    run += 1;
+                    if run == n {
+                        return Some(at + i + 1 - n);
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        at += avail;
+    }
+    None
+}
+
+/// Sets (`take`) or clears the bits `[first, first + n)` of `taken`: how
+/// many it flipped.
+fn set_run(taken: &mut [u64], first: usize, n: usize, take: bool) -> u32 {
+    let mut flipped = 0;
+    let (mut at, end) = (first, first + n);
+    while at < end {
+        let offset = at & 63;
+        let count = (64 - offset).min(end - at);
+        let mask = (if count == 64 { !0u64 } else { (1 << count) - 1 }) << offset;
+        let word = &mut taken[at >> 6];
+        flipped += (if take { mask & !*word } else { mask & *word }).count_ones();
+        *word = if take { *word | mask } else { *word & !mask };
+        at += count;
+    }
+    flipped
+}
+
+/// Takes the first run of `n` free slots of a ring of `size` slots, looked
+/// for from `*next` on and then from the start (a run does not wrap past
+/// the end, and does not pass `*next`): its first slot. `*next` is left
+/// behind the run.
+fn take_run(taken: &mut [u64], next: &mut u32, size: usize, n: usize) -> Option<usize> {
+    let from = *next as usize;
+    let first = free_run(taken, n, from, size).or_else(|| free_run(taken, n, 0, from))?;
+    set_run(taken, first, n, true);
+    *next = ((first + n) % size) as u32;
+    Some(first)
+}
+
+/// Sets bit `index` of `words` (none past their end): whether it was set
+/// already. One atomic step: a set and a clear of one bit on two threads
+/// leave what the later of the two did, and a change of another bit of the
+/// word is not lost.
+fn bit_on(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let bit = 1u64 << (index & 63);
+    words
+        .get(index as usize >> 6)
+        .is_some_and(|w| w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
+}
+
+/// Clears bit `index` of `words`: whether it was set. One atomic step, as
+/// [`bit_on`].
+fn bit_off(words: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let bit = 1u64 << (index & 63);
+    words
+        .get(index as usize >> 6)
+        .is_some_and(|w| w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed) & bit != 0)
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -536,7 +635,11 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new((0, {
+                let mut taken = vec![0u64; (dynamic as usize).div_ceil(64)];
+                set_run(&mut taken, 0, fixed.min(dynamic) as usize, true);
+                taken
+            })),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -547,11 +650,12 @@ impl HostHeap {
             },
             strides,
             shifts,
-            buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1013,23 +1117,10 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // Search from `next` on, then from the start (a run cannot wrap
+        // past the end), by whole words where they are all taken or free;
+        // the run found is taken ([`take_run`]).
+        let found = if enough { take_run(taken, next, self.dynamic as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1046,11 +1137,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -1257,36 +1346,43 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        set_bits(&self.is_buffer, 0).collect()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        set_bits(&self.is_buffer, from).take(most).collect()
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.is_buffer.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize).sum()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        let mut slots = Vec::new();
+        for (i, w) in self.changed.iter().enumerate() {
+            let mut bits = w.swap(0, std::sync::atomic::Ordering::Relaxed);
+            while bits != 0 {
+                slots.push(i as u32 * 64 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        slots
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed
+            .get(index as usize >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & 1 << (index & 63) != 0)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1297,9 +1393,12 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        let (word, bit) = (index as usize >> 6, 1u64 << (index & 63));
+        if self.is_buffer.get(word).is_some_and(|w| w.load(Relaxed) & bit != 0) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            if let Some(w) = self.changed.get(word) {
+                w.fetch_or(bit, Relaxed);
+            }
         }
     }
 
@@ -1344,35 +1443,21 @@ impl HostHeap {
                 unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
             }
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
-            return;
-        }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        // A write with a buffer view is marked changed even while the slot
+        // stays in the set (the view's memory may differ); one without,
+        // only when it takes the slot out of the set. The slot is taken
+        // out in one atomic step, whatever a look first would find: a
+        // write with a buffer view on another thread cannot land between
+        // a look and the clear, and keep its bit behind a clear that never
+        // ran.
         let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-            }
-            buffers.insert(index);
+            bit_on(&self.is_buffer, index);
             true
         } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-            }
-            buffers.remove(&index)
+            bit_off(&self.is_buffer, index)
         };
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            bit_on(&self.changed, index);
         }
     }
 
@@ -1386,11 +1471,10 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if let Some(len) = end.checked_sub(at as usize).filter(|&len| len > 0) {
+            let given = set_run(&mut guard.1, at as usize, len, false);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
         drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
@@ -1727,7 +1811,10 @@ impl HostHeap {
             if prev_made != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self
+                        .is_buffer
+                        .get(index as usize >> 6)
+                        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & 1 << (index & 63) != 0);
                     let was = prev_made;
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -3841,6 +3928,286 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests' numbers (xorshift): the same at every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The first `size` slots of `taken` as the ring of dynamic slots held
+    /// them before the bit words: a `bool` a slot.
+    fn by_slot(taken: &[u64], size: usize) -> Vec<bool> {
+        (0..size).map(|i| taken[i >> 6] & 1 << (i & 63) != 0).collect()
+    }
+
+    /// The search the ring made over its `Vec<bool>`, a slot at a time: the
+    /// first run of `n` free slots in `[from, to)`.
+    fn free_run_by_slot(taken: &[bool], n: usize, from: usize, to: usize) -> Option<usize> {
+        let mut run = 0;
+        for at in from..to {
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        None
+    }
+
+    /// Patterns of `size` slots as bit words: all free, all taken, the
+    /// slots between every two of `lines` free and the rest taken, the same
+    /// the other way around, and mixed ones from nearly free to nearly
+    /// full. The bits past `size` in the last word are set at random:
+    /// nothing may look at them.
+    fn patterns(size: usize, lines: &[usize], numbers: &mut Numbers) -> Vec<Vec<u64>> {
+        let words = size.div_ceil(64);
+        let mut out: Vec<Vec<u64>> = vec![vec![0; words], vec![!0; words]];
+        for (i, &a) in lines.iter().enumerate() {
+            for &b in &lines[i..] {
+                let mut between = vec![0u64; words];
+                for slot in a..b.min(size) {
+                    between[slot >> 6] |= 1 << (slot & 63);
+                }
+                out.push(between.iter().map(|w| !w).collect());
+                out.push(between);
+            }
+        }
+        for one_in in [2, 3, 8, 32] {
+            for _ in 0..20 {
+                let mut some = vec![0u64; words];
+                for slot in 0..size {
+                    if numbers.below(one_in) == 0 {
+                        some[slot >> 6] |= 1 << (slot & 63);
+                    }
+                }
+                out.push(some.iter().map(|w| !w).collect());
+                out.push(some);
+            }
+        }
+        if !size.is_multiple_of(64) {
+            let past = !0u64 << (size % 64);
+            for pattern in &mut out {
+                let last = pattern.last_mut().unwrap();
+                *last = *last & !past | numbers.next() & past;
+            }
+        }
+        out
+    }
+
+    /// The search by words finds the run the search by slots found: runs
+    /// inside a word, over a word's end, ending with the range, between
+    /// taken slots, and in ranges that begin and end inside words (the ring
+    /// searches `[next, size)` and then `[0, next)`).
+    #[test]
+    fn free_run_finds_the_run_a_search_by_slots_finds() {
+        const SIZE: usize = 200;
+        const LINES: [usize; 18] =
+            [0, 1, 31, 32, 33, 62, 63, 64, 65, 66, 127, 128, 129, 191, 192, 193, 199, 200];
+        const RUNS: [usize; 18] =
+            [1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 65, 66, 100, 127, 128, 129, 136, 200];
+        let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+        let mut found = 0u32;
+        for taken in patterns(SIZE, &LINES, &mut numbers) {
+            let slots = by_slot(&taken, SIZE);
+            for (i, &from) in LINES.iter().enumerate() {
+                for &to in &LINES[i..] {
+                    for n in RUNS {
+                        let by_words = free_run(&taken, n, from, to);
+                        let by_slots = free_run_by_slot(&slots, n, from, to);
+                        assert_eq!(by_words, by_slots, "{n} slots in {from}..{to} of {taken:x?}");
+                        found += u32::from(by_words.is_some());
+                    }
+                }
+            }
+        }
+        // (The searches do find.)
+        assert!(found > 10_000, "{found} runs found");
+    }
+
+    /// Taking and giving a run flips its slots and no others, and counts
+    /// the ones it flipped, as filling the `Vec<bool>` and counting did.
+    #[test]
+    fn set_run_takes_and_gives_as_a_fill_of_the_slots_does() {
+        const SIZE: usize = 200;
+        let mut numbers = Numbers(0xD1B5_4A32_D192_ED03);
+        for _ in 0..20_000 {
+            let mut taken: Vec<u64> =
+                (0..SIZE.div_ceil(64)).map(|_| numbers.next() & numbers.next()).collect();
+            let mut slots = by_slot(&taken, taken.len() * 64);
+            let first = numbers.below(SIZE);
+            // A run of any length up to the end, mostly a short one, at
+            // times one that ends on a word's line.
+            let n = match numbers.below(4) {
+                0 => numbers.below(SIZE - first + 1),
+                1 => (64 - first % 64).min(SIZE - first),
+                _ => numbers.below(SIZE - first + 1).min(1 + numbers.below(70)),
+            };
+            let take = numbers.below(2) == 0;
+            let flipped = slots[first..first + n].iter().filter(|&&t| t != take).count() as u32;
+            slots[first..first + n].fill(take);
+            let what = format!("{n} slots from {first}, take {take}");
+            assert_eq!(set_run(&mut taken, first, n, take), flipped, "{what}");
+            assert_eq!(by_slot(&taken, taken.len() * 64), slots, "{what}");
+        }
+    }
+
+    /// The ring of dynamic slots as it was before the bit words: a `bool`
+    /// a slot, searched a slot at a time from `next` on and then from the
+    /// start.
+    struct RingBySlot {
+        taken: Vec<bool>,
+        next: u32,
+    }
+
+    impl RingBySlot {
+        fn take(&mut self, n: usize) -> Option<usize> {
+            let size = self.taken.len();
+            let starts = (self.next as usize..size).chain(0..self.next as usize);
+            let (mut run, mut found, mut last) = (0, None, usize::MAX);
+            for at in starts {
+                // A run cannot wrap past the end.
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if self.taken[at] { 0 } else { run + 1 };
+                if run == n {
+                    found = Some(at + 1 - n);
+                    break;
+                }
+            }
+            let first = found?;
+            self.taken[first..first + n].fill(true);
+            self.next = ((first + n) % size) as u32;
+            Some(first)
+        }
+
+        /// As `HostHeap::release` gave slots back: how many were taken.
+        fn give(&mut self, at: usize, n: usize) -> u32 {
+            let end = (at + n).min(self.taken.len());
+            let Some(slots) = self.taken.get_mut(at..end) else {
+                return 0;
+            };
+            let given = slots.iter().filter(|taken| **taken).count() as u32;
+            slots.fill(false);
+            given
+        }
+    }
+
+    /// The ring of bit words takes the runs the ring of slots took, take
+    /// for take, while it fills, fragments, is given whole runs, parts of
+    /// runs and more than was taken, and wraps at its end: the same first
+    /// fit from `next`, in rings that end on a word's line and ones that do
+    /// not.
+    #[test]
+    fn the_ring_takes_the_runs_the_ring_of_slots_took() {
+        let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+        for size in [64usize, 100, 128, 131, 300, 1024] {
+            let mut slots = RingBySlot { taken: vec![false; size], next: 0 };
+            let (mut taken, mut next) = (vec![0u64; size.div_ceil(64)], 0u32);
+            let mut held: Vec<(usize, usize)> = Vec::new();
+            let (mut took, mut refused) = (0u32, 0u32);
+            for step in 0..30_000u32 {
+                // It fills for a while, then empties for a while.
+                let takes = if (step / 1_500).is_multiple_of(2) { 70 } else { 35 };
+                if numbers.below(100) < takes {
+                    // A short run mostly; at times one of any length, or
+                    // one from `next` to a word's line.
+                    let n = match numbers.below(10) {
+                        0 => 1 + numbers.below(size),
+                        1 => 64 - next as usize % 64,
+                        _ => 1 + numbers.below(24),
+                    };
+                    let what = format!("size {size} step {step}: {n} slots, next {next}");
+                    let first = take_run(&mut taken, &mut next, size, n);
+                    assert_eq!(first, slots.take(n), "{what}");
+                    assert_eq!(next, slots.next, "{what}: next after");
+                    match first {
+                        Some(first) => {
+                            held.push((first, n));
+                            took += 1;
+                        }
+                        None => refused += 1,
+                    }
+                } else if !held.is_empty() {
+                    let (first, n) = held.swap_remove(numbers.below(held.len()));
+                    // The whole run; at times a part of it (the rest is
+                    // given later), or more than it (slots of other runs,
+                    // or past the ring's end, which the give cuts off).
+                    let (at, len) = match numbers.below(8) {
+                        0 if n > 1 => {
+                            let part = 1 + numbers.below(n - 1);
+                            held.push((first + part, n - part));
+                            (first, part)
+                        }
+                        1 => (first, n + numbers.below(70)),
+                        _ => (first, n),
+                    };
+                    // As `HostHeap::release` gives.
+                    let end = (at + len).min(size);
+                    let given = match end.checked_sub(at).filter(|&len| len > 0) {
+                        Some(len) => set_run(&mut taken, at, len, false),
+                        None => 0,
+                    };
+                    assert_eq!(given, slots.give(at, len), "size {size} step {step}: given");
+                }
+                if step.is_multiple_of(64) {
+                    assert_eq!(by_slot(&taken, size), slots.taken, "size {size} step {step}");
+                }
+            }
+            assert_eq!(by_slot(&taken, size), slots.taken, "size {size}");
+            assert!(took > 500 && refused > 0, "size {size}: {took} takes, {refused} refused");
+        }
+    }
+
+    /// Bits of one word set and cleared on several threads. No change of
+    /// one bit loses another's: each thread finds its own bit as it left
+    /// it, at every step. And of a bit all of them set and clear, the sets
+    /// that found it clear less the clears that found it set are what it
+    /// holds at the end: each is one atomic step, and none lands between a
+    /// look at the bit and its change.
+    #[test]
+    fn bits_set_and_cleared_on_several_threads_lose_no_change() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        const SHARED: u32 = 70;
+        let words: Vec<AtomicU64> = (0..2).map(|_| AtomicU64::new(0)).collect();
+        let (set, cleared) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for thread in 0..8u32 {
+                let (words, set, cleared) = (&words, &set, &cleared);
+                scope.spawn(move || {
+                    // Its own bit, in the shared bit's word.
+                    let own = 72 + thread;
+                    for step in 0..50_000u32 {
+                        assert!(!bit_on(words, own), "thread {thread} step {step}: its bit set");
+                        if (step + thread).is_multiple_of(2) {
+                            set.fetch_add(u64::from(!bit_on(words, SHARED)), Relaxed);
+                        } else {
+                            cleared.fetch_add(u64::from(bit_off(words, SHARED)), Relaxed);
+                        }
+                        assert!(bit_off(words, own), "thread {thread} step {step}: its bit lost");
+                    }
+                });
+            }
+        });
+        let shared = 1u64 << (SHARED & 63);
+        let left = u64::from(words[1].load(Relaxed) & shared != 0);
+        assert_eq!(set.load(Relaxed) - cleared.load(Relaxed), left, "the shared bit's changes");
+        assert_eq!(words[1].load(Relaxed) & !shared, 0, "the threads' own bits");
+        assert_eq!(words[0].load(Relaxed), 0, "the other word");
+        // Past the words' end: nothing to set, and nothing set.
+        assert!(!bit_on(&words, 128) && !bit_off(&words, 128));
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the

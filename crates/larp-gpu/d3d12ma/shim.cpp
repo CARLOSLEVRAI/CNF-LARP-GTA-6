@@ -171,15 +171,32 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
+// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
+// of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
     *count = 0;
     *bytes = 0;
+    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *spare += pool->GetEmptyBlockCount();
     }
+}
+
+// How many empty heaps each pool keeps instead of giving them back to the driver (the number is
+// `crate::cardmem`'s word). It gives nothing back: an empty heap past `count` goes in
+// `larp_d3d12ma_release_aged`, once it has been empty for a while. A heap given back the moment it
+// empties had a late read of the title's land in its range.
+extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
+}
+
+// Gives back the empty heaps of every pool past the count of `larp_d3d12ma_spares` that have been
+// empty for `min_age_ms` or more, the oldest first.
+extern "C" void larp_d3d12ma_release_aged(Heaps* heaps, UINT64 min_age_ms) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->ReleaseAgedSpares(min_age_ms);
 }

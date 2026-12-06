@@ -80,8 +80,8 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    /// The milliseconds of a frame the card was busy (the share of its clock, as the medium panel's
-    /// "busy" figure), not the time the submitting thread waited for it.
+    /// The milliseconds of a frame the card was busy (the share of its clock), not the time the
+    /// submitting thread waited for it.
     pub(super) fn gpu_busy_ms(&self) -> f64 {
         self.frame_ms * f64::from(self.gpu_pct.min(100)) / 100.0
     }
@@ -93,8 +93,9 @@ impl Snapshot {
         (self.frame_ms - self.sleep_ms - self.gpu_ms - self.present_ms).max(self.submit_ms)
     }
 
-    /// The response estimated from the two figures the panel shows: the processor's work and the
-    /// card's, one after the other.
+    /// The response estimated from those two figures, one after the other (the panels' one
+    /// estimate: the stages overlap, and the real input-to-screen time also depends on the frame
+    /// queue, which is not measured).
     pub(super) fn latency_ms(&self) -> f64 {
         self.cpu_busy_ms() + self.gpu_busy_ms()
     }

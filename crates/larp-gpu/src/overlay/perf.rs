@@ -47,6 +47,11 @@ pub fn toggle() {
     }
 }
 
+/// Whether the performance panel is currently open.
+pub(crate) fn shown() -> bool {
+    toggles() % 2 != 0
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +114,9 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Reusable scratch buffers for quantile selection in [`Sampler::panel`].
+        times_scratch: Vec<f32>,
+        minute_scratch: Vec<f32>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -138,6 +146,8 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                times_scratch: Vec::with_capacity(GRAPH + 1),
+                minute_scratch: Vec::new(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -283,7 +293,7 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&mut self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -323,9 +333,14 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            self.times_scratch.clear();
+            self.times_scratch.extend(self.times.iter().copied());
+            let median = if self.times_scratch.is_empty() {
+                0.0
+            } else {
+                let mid = self.times_scratch.len() / 2;
+                *self.times_scratch.select_nth_unstable_by(mid, f32::total_cmp).1
+            };
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
@@ -342,16 +357,43 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+            if self.minute.len() >= LOWS_LEAST {
+                self.minute_scratch.clear();
+                self.minute_scratch.extend(self.minute.iter().copied());
+                let len = self.minute_scratch.len();
+                let count = |share: f32| ((len as f32 * share).ceil() as usize).clamp(1, len);
+                let k1 = count(0.01);
+                let k01 = count(0.001).min(k1);
+                let desc = |a: &f32, b: &f32| b.total_cmp(a);
+                let top_1pct = if k1 < len {
+                    self.minute_scratch.select_nth_unstable_by(k1, desc).0
+                } else {
+                    &mut self.minute_scratch[..]
+                };
+                let low_1pct = top_1pct.iter().sum::<f32>() / k1 as f32;
+                let top_01pct = if k01 < top_1pct.len() {
+                    top_1pct.select_nth_unstable_by(k01, desc).0
+                } else {
+                    top_1pct
+                };
+                let low_01pct = top_01pct.iter().sum::<f32>() / k01 as f32;
+                let longest_minute =
+                    top_01pct.iter().copied().max_by(f32::total_cmp).unwrap_or(0.0);
+                rows.push(line(
+                    larp_core::i18n::text("perf.1pct_low"),
+                    rate_and_time(low_1pct),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    larp_core::i18n::text("perf.01pct_low"),
+                    rate_and_time(low_01pct),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    larp_core::i18n::text("perf.longest"),
+                    rate_and_time(longest_minute),
+                    Tone::Dim,
+                ));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));

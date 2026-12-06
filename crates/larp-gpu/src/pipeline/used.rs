@@ -85,15 +85,25 @@ impl Used {
         let kept = recent(&text, max);
         // A run can end after the last hex digit but before the newline.
         // Separate that valid key from the next append.
-        if (!text.is_empty() && !text.ends_with('\n')) || text.lines().count() > kept.len() {
+        let unended = !text.is_empty() && !text.ends_with('\n');
+        let mut rewritten = false;
+        if unended || text.lines().count() > kept.len() {
             let whole: String = kept.iter().map(|k| format!("{k}\n")).collect();
             let tmp = dir.join(format!("{FILE}.tmp"));
-            if std::fs::write(&tmp, whole).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+            rewritten = std::fs::write(&tmp, whole).and_then(|()| std::fs::rename(&tmp, &path)).is_ok();
+            if !rewritten {
                 let _ = std::fs::remove_file(&tmp);
             }
         }
         let earlier = kept.into_iter().map(str::to_owned).collect();
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        // The file could not be written again (another program holds it open)
+        // and still ends in the middle of a line: that line is ended before a
+        // key is appended, and where not even that can be written this run
+        // writes none.
+        if unended && !rewritten && file.as_mut().is_some_and(|f| f.write_all(b"\n").is_err()) {
+            file = None;
+        }
         Used { earlier, noted: HashSet::new(), file }
     }
 
@@ -164,6 +174,28 @@ mod tests {
         assert!(next.earlier.contains(A) && next.earlier.contains(B));
         drop(next);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_rewrite_does_not_join_keys() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("used-locked-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, A).unwrap();
+        // Allow concurrent reads and writes, but deny replacement while the reader is open.
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let mut run = Used::open(&dir, 2);
+        run.note(B);
+        drop(run);
+        drop(reader);
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let next = Used::open(&dir, 2);
+        let saved = (next.earlier.contains(A), next.earlier.contains(B));
+        drop(next);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, (true, true), "history after append: {bytes:?}");
     }
 
     #[test]

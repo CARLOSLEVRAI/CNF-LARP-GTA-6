@@ -19,16 +19,16 @@ env:
 jobs:
   # Advisory: the tree is not rustfmt-clean today (thousands of diffs), so
   # this reports without blocking. Run `cargo fmt --all` in one dedicated
-  # commit, then set continue-on-error to false.
+  # commit, then set the step's continue-on-error to false.
   fmt:
     runs-on: windows-latest
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the channel, targets and components;
       # rustup installs them on first use.
-      - name: rustfmt
+      - name: rustfmt (advisory)
+        continue-on-error: true
         run: cargo fmt --all -- --check
 
   lint:
@@ -64,13 +64,13 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
   # Advisory until the tree is known to be clippy-clean on CI; flip
-  # continue-on-error to false (and add -D warnings) once it is.
+  # the step's continue-on-error to false (and add -D warnings) once it is.
   clippy:
     runs-on: windows-latest
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy
+      - name: cargo clippy (advisory)
+        continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked

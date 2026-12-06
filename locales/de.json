@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Auflösungsspalte",
     "look.start.panel_large_picture.about": "Szene, Hochskalierer, Bildgenerierung, Reflex, HDR, Raytracing, Konsole und Shader (große Anzeige). Wird sofort angewendet.",
     "look.start.panel_large_picture.label": "Bildspalte",
-    "look.start.panel_large_response.about": "Geschätzte Latenz, Prozessor- und Grafikkartenzeiten und was begrenzt (große Anzeige). Wird sofort angewendet.",
+    "look.start.panel_large_response.about": "Geschätzte Latenz, Prozessor- und Grafikkartenzeiten und was begrenzt (große Anzeige). Wird sofort angewendet. „Begrenzt durch“ nennt die Grafikkarte, den Prozessor oder einen Strich, wenn keiner von beiden die Grenze ist (die eigenen Threads des Spiels, eine Bildratenbegrenzung oder die Synchronisierung).",
     "look.start.panel_large_response.label": "Reaktionsspalte",
     "look.start.panel_large_time.about": "Zeit bei 30 und 60 FPS, starke Ruckler und die längste Pause (große Anzeige). Wird sofort angewendet.",
     "look.start.panel_large_time.label": "Spalte Zeit bei FPS",

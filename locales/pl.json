@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Kolumna rozdzielczości",
     "look.start.panel_large_picture.about": "Scena, skalowanie, generowanie klatek, Reflex, HDR, ray tracing, konsola i shadery (duży panel). Stosowane od razu.",
     "look.start.panel_large_picture.label": "Kolumna obrazu",
-    "look.start.panel_large_response.about": "Szacowane opóźnienie, czasy procesora i karty oraz to, co ogranicza (duży panel). Stosowane od razu.",
+    "look.start.panel_large_response.about": "Szacowane opóźnienie, czasy procesora i karty oraz to, co ogranicza (duży panel). Stosowane od razu. „Ogranicza” wskazuje kartę, procesor albo kreskę, gdy żadne z nich nie jest ograniczeniem (własne wątki gry, limit klatek lub synchronizacja).",
     "look.start.panel_large_response.label": "Kolumna reakcji",
     "look.start.panel_large_time.about": "Czas przy 30 i 60 FPS, poważne przycięcia i najdłuższa przerwa (duży panel). Stosowane od razu.",
     "look.start.panel_large_time.label": "Kolumna czasu przy FPS",

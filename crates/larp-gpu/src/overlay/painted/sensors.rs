@@ -156,7 +156,6 @@ fn nvml() -> Option<&'static Nvml> {
                             // `wanted` holds ("RTX 4070" is in "RTX 4070 Ti": not the card).
                             if found == wanted {
                                 at = i;
-                                best = usize::MAX;
                                 break;
                             }
                             if !found.is_empty() && wanted.contains(&found) && found.len() > best {

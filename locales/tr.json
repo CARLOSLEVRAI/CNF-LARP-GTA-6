@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Çözünürlük sütunu",
     "look.start.panel_large_picture.about": "Sahne, ölçekleyici, kare üretimi, Reflex, HDR, ışın izleme, konsol ve gölgelendiriciler (büyük panel). Hemen uygulanır.",
     "look.start.panel_large_picture.label": "Görüntü sütunu",
-    "look.start.panel_large_response.about": "Tahmini gecikme, işlemci ve ekran kartı süreleri ve neyin sınırladığı (büyük panel). Hemen uygulanır.",
+    "look.start.panel_large_response.about": "Tahmini gecikme, işlemci ve ekran kartı süreleri ve neyin sınırladığı (büyük panel). Hemen uygulanır. “Sınırlayan” ekran kartını, işlemciyi ya da ikisi de sınır değilse (oyunun kendi iş parçacıkları, kare sınırı veya eşitleme) bir tire gösterir.",
     "look.start.panel_large_response.label": "Tepki sütunu",
     "look.start.panel_large_time.about": "30 ve 60 FPS’te geçen süre, ciddi takılmalar ve en uzun duraklama (büyük panel). Hemen uygulanır.",
     "look.start.panel_large_time.label": "FPS süresi sütunu",

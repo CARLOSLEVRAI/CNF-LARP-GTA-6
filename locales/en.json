@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Resolution column",
     "look.start.panel_large_picture.about": "Scene, upscaler, frame generation, Reflex, HDR, ray tracing, console and shaders (large panel). Applied at once.",
     "look.start.panel_large_picture.label": "Picture column",
-    "look.start.panel_large_response.about": "Estimated latency, processor and card times and what limits (large panel). Applied at once.",
+    "look.start.panel_large_response.about": "Estimated latency, processor and card times and what limits (large panel). Applied at once. “Limited by” says the card, the processor, or a dash when neither is the limit (the game's own threads, a frame cap or the sync).",
     "look.start.panel_large_response.label": "Response column",
     "look.start.panel_large_time.about": "Time at 30 and 60 fps, severe stutters and the longest pause (large panel). Applied at once.",
     "look.start.panel_large_time.label": "Time at FPS column",

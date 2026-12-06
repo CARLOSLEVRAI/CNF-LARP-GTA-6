@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Colonne Résolution",
     "look.start.panel_large_picture.about": "La scène, l’upscaler, la génération d’images, Reflex, HDR, le ray tracing, la console et les shaders (grand panneau). S’applique immédiatement.",
     "look.start.panel_large_picture.label": "Colonne Image",
-    "look.start.panel_large_response.about": "La latence estimée, les temps du processeur et de la carte et ce qui limite (grand panneau). S’applique immédiatement.",
+    "look.start.panel_large_response.about": "La latence estimée, les temps du processeur et de la carte et ce qui limite (grand panneau). S’applique immédiatement. « Limité par » indique la carte, le processeur ou un tiret quand aucun des deux n’est la limite (les threads du jeu lui-même, un plafond d’images ou la synchronisation).",
     "look.start.panel_large_response.label": "Colonne Réactivité",
     "look.start.panel_large_time.about": "Le temps à 30 et 60 FPS, les saccades sévères et la plus longue pause (grand panneau). S’applique immédiatement.",
     "look.start.panel_large_time.label": "Colonne Temps à FPS",

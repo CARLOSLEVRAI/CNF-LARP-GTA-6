@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "解析度欄",
     "look.start.panel_large_picture.about": "場景、超解析、影格生成、Reflex、HDR、光線追蹤、主機和著色器（大面板）。立即生效。",
     "look.start.panel_large_picture.label": "畫面欄",
-    "look.start.panel_large_response.about": "估計延遲、處理器和顯示卡耗時，以及瓶頸所在（大面板）。立即生效。",
+    "look.start.panel_large_response.about": "估計延遲、處理器和顯示卡耗時，以及瓶頸所在（大面板）。立即生效。「受限於」顯示顯示卡、處理器，或在兩者都不是瓶頸時（遊戲自身的執行緒、幀數上限或同步）顯示一個短橫線。",
     "look.start.panel_large_response.label": "回應欄",
     "look.start.panel_large_time.about": "30 和 60 影格以上的時間占比、嚴重卡頓和最長停頓（大面板）。立即生效。",
     "look.start.panel_large_time.label": "影格率時間欄",

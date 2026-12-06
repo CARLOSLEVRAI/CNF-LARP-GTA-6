@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Coluna Resolução",
     "look.start.panel_large_picture.about": "A cena, o upscaler, a geração de quadros, Reflex, HDR, ray tracing, o console e os shaders (painel grande). Aplicado na hora.",
     "look.start.panel_large_picture.label": "Coluna Imagem",
-    "look.start.panel_large_response.about": "A latência estimada, os tempos do processador e da placa e o que limita (painel grande). Aplicado na hora.",
+    "look.start.panel_large_response.about": "A latência estimada, os tempos do processador e da placa e o que limita (painel grande). Aplicado na hora. “Limitado por” mostra a placa, o processador ou um traço quando nenhum dos dois é o limite (as threads do próprio jogo, um limite de quadros ou a sincronização).",
     "look.start.panel_large_response.label": "Coluna Resposta",
     "look.start.panel_large_time.about": "O tempo a 30 e 60 FPS, travamentos graves e a pausa mais longa (painel grande). Aplicado na hora.",
     "look.start.panel_large_time.label": "Coluna Tempo em FPS",

@@ -139,7 +139,7 @@
     "look.start.panel_large_info.label": "Columna Resolución",
     "look.start.panel_large_picture.about": "Escena, escalador, generación de fotogramas, Reflex, HDR, trazado de rayos, consola y shaders (panel grande). Se aplica al momento.",
     "look.start.panel_large_picture.label": "Columna Imagen",
-    "look.start.panel_large_response.about": "Latencia estimada, tiempos de procesador y tarjeta y qué limita (panel grande). Se aplica al momento.",
+    "look.start.panel_large_response.about": "Latencia estimada, tiempos de procesador y tarjeta y qué limita (panel grande). Se aplica al momento. «Limitado por» dice la tarjeta, el procesador o un guion cuando ninguno es el límite (los hilos del propio juego, un tope de fotogramas o la sincronización).",
     "look.start.panel_large_response.label": "Columna Respuesta",
     "look.start.panel_large_time.about": "Tiempo a 30 y 60 fps, tirones graves y pausa más larga (panel grande). Se aplica al momento.",
     "look.start.panel_large_time.label": "Columna Tiempo a fps",

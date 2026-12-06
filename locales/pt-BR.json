@@ -153,7 +153,7 @@
     "look.start.panel_pipelines.label": "Pipelines",
     "look.start.panel_pools.about": "A memória da placa conforme o que a camada guarda nela (painel médio). Aplicado na hora.",
     "look.start.panel_pools.label": "Memória de vídeo por uso",
-    "look.start.panel_scale.about": "O tamanho dos painéis e do seu texto. O painel médio a 150 % ocupa toda a altura possível; a 100 % são dois terços disso, menos o deixa menor. Aplicado na hora.",
+    "look.start.panel_scale.about": "O tamanho dos painéis e do seu texto. O painel médio a 100 % fica um pouco abaixo da altura que a tela comporta e a alcança um pouco acima; menos o deixa menor. Aplicado na hora.",
     "look.start.panel_scale.label": "Tamanho dos painéis",
     "look.start.panel_shown.about": "O painel de desempenho mostrado agora: desligado, pequeno, médio ou grande. F9 também o muda.",
     "look.start.panel_shown.label": "Painel exibido",

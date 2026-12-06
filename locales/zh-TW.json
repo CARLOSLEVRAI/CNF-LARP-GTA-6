@@ -153,7 +153,7 @@
     "look.start.panel_pipelines.label": "管線",
     "look.start.panel_pools.about": "按相容層存放內容劃分的顯示記憶體（中面板）。立即生效。",
     "look.start.panel_pools.label": "按用途劃分的顯示記憶體",
-    "look.start.panel_scale.about": "面板及其文字的大小。中面板在 150% 時佔滿可用高度，100% 時為其三分之二，更小的值會縮小它。立即生效。",
+    "look.start.panel_scale.about": "面板及其文字的大小。中面板在 100% 時略低於螢幕可用高度，略高於 100% 時達到該高度，更小的值會縮小它。立即生效。",
     "look.start.panel_scale.label": "面板大小",
     "look.start.panel_shown.about": "目前顯示的效能面板：關閉、小、中或大。按 F9 也可切換。",
     "look.start.panel_shown.label": "目前面板",

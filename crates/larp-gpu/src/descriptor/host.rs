@@ -56,6 +56,9 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Numbered as the heaps are made, never again: a thread's block of
+    /// dynamic slots ([`Blocks`]) names its heap by it.
+    id: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -517,6 +520,7 @@ impl HostHeap {
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
             heap,
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             gpu,
             step,
@@ -996,10 +1000,154 @@ pub(crate) mod drawstat {
     }
 }
 
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A thread's block of dynamic slots in a view heap, in slots, and the
+/// largest run made from one (`LARP_OPT_SLOT_BLOCKS`, see
+/// [`HostHeap::dynamic`]).
+const SLOT_BLOCK: u32 = 256;
+const SLOT_BLOCK_MOST: u32 = 64;
+/// Blocks are made only in heaps with this many dynamic slots or more, so
+/// that the blocks of all the threads stay a small part of them.
+const SLOT_BLOCK_HEAP_LEAST: u32 = 64 * SLOT_BLOCK;
+/// Heaps a thread keeps a block in at once.
+const SLOT_BLOCK_HEAPS: usize = 4;
+/// What the blocks may reserve, in slots: the blocks threads hold now
+/// ([`BLOCKS_HELD`], a whole block each, taken or not) and the rest of blocks
+/// that nobody will give back ([`BLOCK_LEFT`]). Past it no new block is made
+/// (tables come from the allocator as before), so blocks cannot run a heap
+/// out whatever the number of threads.
+const BLOCK_SLOTS_MOST: u64 = 16_384;
+/// Slots of the blocks threads hold now. Changed when a block is made or
+/// given up, not when a table is taken from one.
+static BLOCKS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Slots left taken that nobody will give back: the rest of the block of a
+/// thread that ended, or of a heap pushed out of a thread's list by more than
+/// [`SLOT_BLOCK_HEAPS`] others (that heap may be alive).
+static BLOCK_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One thread's blocks, by heap id: the next slot of the block to give and
+/// its end (indexes in the heap).
+#[derive(Default)]
+struct Blocks(Vec<(u64, u32, u32)>);
+
+impl Blocks {
+    /// `n` slots from the block of `heap`, if it has that many left.
+    fn take(&mut self, heap: u64, n: u32) -> Option<u32> {
+        let block = self.0.iter_mut().find(|b| b.0 == heap)?;
+        if block.2 - block.1 < n {
+            return None;
+        }
+        let first = block.1;
+        block.1 += n;
+        Some(first)
+    }
+
+    /// Takes the block of `heap` away, if there is one: what it had left, as
+    /// first slot and count (the count may be 0).
+    fn remove(&mut self, heap: u64) -> Option<(u32, u32)> {
+        let at = self.0.iter().position(|b| b.0 == heap)?;
+        let (_, next, end) = self.0.remove(at);
+        Some((next, end - next))
+    }
+
+    /// Starts the block of `heap` at `first`, `n` of it given. At
+    /// [`SLOT_BLOCK_HEAPS`] blocks the oldest heap's block is dropped from the
+    /// list (not given back: that heap may be gone): the slots it had left,
+    /// if one was dropped.
+    fn add(&mut self, heap: u64, first: u32, n: u32) -> Option<u32> {
+        let mut dropped = None;
+        let oldest = self.0.iter().enumerate().min_by_key(|(_, b)| b.0).map(|(at, _)| at);
+        if self.0.len() >= SLOT_BLOCK_HEAPS
+            && let Some(oldest) = oldest
+        {
+            let (_, next, end) = self.0.remove(oldest);
+            dropped = Some(end - next);
+        }
+        self.0.push((heap, first + n, first + SLOT_BLOCK));
+        dropped
+    }
+
+    fn left(&self) -> u64 {
+        self.0.iter().map(|b| u64::from(b.2 - b.1)).sum()
+    }
+}
+
+impl Drop for Blocks {
+    /// The thread ends: what its blocks have left stays taken.
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        BLOCKS_HELD.fetch_sub(self.0.len() as u64 * u64::from(SLOT_BLOCK), Relaxed);
+        BLOCK_LEFT.fetch_add(self.left(), Relaxed);
+    }
+}
+
+thread_local! {
+    static BLOCKS: std::cell::RefCell<Blocks> =
+        const { std::cell::RefCell::new(Blocks(Vec::new())) };
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
+    ///
+    /// With `LARP_OPT_SLOT_BLOCKS` a thread asking for up to
+    /// [`SLOT_BLOCK_MOST`] slots takes them from a block of [`SLOT_BLOCK`] it
+    /// holds in this heap, without `next`'s lock, and takes a new block (under
+    /// the lock, what was left of the old one given back) when the block has
+    /// fewer. The slots of a block are taken in the allocator from the start
+    /// and given back one run at a time by [`HostHeap::release`], as before.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        if n != 0
+            && n <= SLOT_BLOCK_MOST
+            && !self.sampler
+            && self.dynamic >= SLOT_BLOCK_HEAP_LEAST
+            && crate::perf_flags::opt_slot_blocks()
+            && let Some(first) = self.from_block(n)
+        {
+            return Some(first);
+        }
+        self.dynamic_locked(n, false)
+    }
+
+    /// `n` slots from this thread's block in this heap, a new block taken
+    /// when it has fewer; `None` when no block can be had (the caller asks
+    /// the allocator for `n`).
+    fn from_block(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (A thread's list is gone while it ends: no block, the allocator.)
+        BLOCKS
+            .try_with(|blocks| {
+                if let Some(first) = blocks.borrow_mut().take(self.id, n) {
+                    return Some(first);
+                }
+                // The block has fewer: what it has left goes back, whatever
+                // comes next.
+                let old = blocks.borrow_mut().remove(self.id);
+                if let Some((first, count)) = old {
+                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    if count != 0 {
+                        self.release(first, count);
+                    }
+                }
+                if BLOCKS_HELD.load(Relaxed) + BLOCK_LEFT.load(Relaxed) >= BLOCK_SLOTS_MOST {
+                    return None;
+                }
+                let first = self.dynamic_locked(SLOT_BLOCK, true)?;
+                BLOCKS_HELD.fetch_add(u64::from(SLOT_BLOCK), Relaxed);
+                if let Some(left) = blocks.borrow_mut().add(self.id, first, n) {
+                    BLOCKS_HELD.fetch_sub(u64::from(SLOT_BLOCK), Relaxed);
+                    BLOCK_LEFT.fetch_add(u64::from(left), Relaxed);
+                }
+                Some(first)
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// [`HostHeap::dynamic`]'s allocator: `n` free slots found under the
+    /// lock. `block`: a block's run, whose refusal is not one of a table.
+    fn dynamic_locked(&self, n: u32, block: bool) -> Option<u32> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -1034,14 +1182,17 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            if !block {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::DynamicNs,
+                started.elapsed().as_nanos() as u64,
+            );
             return None;
         };
         #[cfg(feature = "diagnostics")]
@@ -3915,5 +4066,48 @@ mod tests {
         assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
+    }
+
+    #[test]
+    fn a_block_gives_runs_in_order_and_the_rest_comes_back() {
+        let mut blocks = Blocks::default();
+        // No block yet: nothing to give, nothing to take away.
+        assert_eq!(blocks.take(1, 16), None);
+        assert_eq!(blocks.remove(1), None);
+        // A block at 1000, 16 of it given to the asker.
+        assert_eq!(blocks.add(1, 1000, 16), None);
+        assert_eq!(blocks.take(1, 16), Some(1016));
+        assert_eq!(blocks.take(1, 1), Some(1032));
+        // Another heap has none.
+        assert_eq!(blocks.take(2, 1), None);
+        // What the block cannot give is refused whole, and stays.
+        let rest = SLOT_BLOCK - 16 - 16 - 1;
+        assert_eq!(blocks.take(1, rest + 1), None);
+        assert_eq!(blocks.take(1, rest), Some(1033));
+        // Used up: taken away with nothing left.
+        assert_eq!(blocks.remove(1), Some((1000 + SLOT_BLOCK, 0)));
+        assert_eq!(blocks.left(), 0);
+        // A block with some left gives it back as one run.
+        assert_eq!(blocks.add(3, 5000, 10), None);
+        assert_eq!(blocks.left(), u64::from(SLOT_BLOCK - 10));
+        assert_eq!(blocks.remove(3), Some((5010, SLOT_BLOCK - 10)));
+        assert_eq!(blocks.remove(3), None);
+    }
+
+    #[test]
+    fn the_oldest_heaps_block_is_dropped_past_four_with_what_it_left() {
+        let mut blocks = Blocks::default();
+        for heap in 1..=SLOT_BLOCK_HEAPS as u64 {
+            assert_eq!(blocks.add(heap, heap as u32 * 1000, 1), None);
+        }
+        assert_eq!(blocks.left(), SLOT_BLOCK_HEAPS as u64 * u64::from(SLOT_BLOCK - 1));
+        // A fifth heap pushes the one with the smallest id out; its 255 are left.
+        assert_eq!(blocks.add(9, 9000, 1), Some(SLOT_BLOCK - 1));
+        assert_eq!(blocks.take(1, 1), None);
+        assert_eq!(blocks.take(2, 1), Some(2001));
+        assert_eq!(blocks.take(9, 1), Some(9001));
+        // The drop of `blocks` would move these to the counters shared with
+        // the other tests; they are not asserted here.
+        std::mem::forget(blocks);
     }
 }

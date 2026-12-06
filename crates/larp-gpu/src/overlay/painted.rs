@@ -188,8 +188,12 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
 
 /// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off.
 pub(super) fn sized(size: Size) {
+    // Under the record's lock, with the painting thread's showing the picture: what it paints for
+    // the size left is not shown after this.
+    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if size == Size::Off {
-        *RECORDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *held = None;
+        super::hide_corner();
     }
 }
 
@@ -517,9 +521,10 @@ fn paint_loop(from: Receiver<Ask>) {
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-            && super::perf::size() == size
-        {
+        // Under the record's lock, which a change of size takes: a picture made as the panel is
+        // hidden is not shown after.
+        let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() && super::perf::size() == size {
             super::show_painted_in_corner(shows(strip));
         }
     }

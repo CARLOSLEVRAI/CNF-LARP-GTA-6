@@ -131,14 +131,17 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 

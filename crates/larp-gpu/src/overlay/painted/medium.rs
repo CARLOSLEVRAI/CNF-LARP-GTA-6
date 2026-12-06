@@ -510,15 +510,20 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 );
                 y += row;
             }
-            left_pair(&mut c, y, tr("panel.draw_calls"), &grouped(s.draws), "");
-            right_pair(
-                &mut c,
-                y,
-                tr("panel.dropped_calls"),
-                &grouped(s.skipped),
-                "",
-                if s.skipped > 0 { O_AMBER } else { O_WHITE },
-            );
+            // The draws and the dropped ones share a row: both pairs are drawn smaller where
+            // their words (longer in some languages) would not fit side by side.
+            let (draws, dropped) = (grouped(s.draws), grouped(s.skipped));
+            let (l_label, r_label) = (tr("panel.draw_calls"), tr("panel.dropped_calls"));
+            let wide = |sz: f32, weight: i32, t: &str| c.measure(sz * k, weight, t) / k;
+            let need = wide(fs, 400, l_label) + 6.0 + wide(vs, 600, &draws)
+                + wide(fs, 400, r_label) + 6.0 + wide(vs, 600, &dropped);
+            let room = right - pad - 12.0;
+            let f = if need > room { (room / need).max(0.6) } else { 1.0 };
+            let a = text(&mut c, pad, y, fs * f, 400, O_LABEL, Align::Left, l_label);
+            text(&mut c, pad + a + 6.0, y, vs * f, 600, O_WHITE, Align::Left, &draws);
+            let tint = if s.skipped > 0 { O_AMBER } else { O_WHITE };
+            let v = text(&mut c, right, y, vs * f, 600, tint, Align::Right, &dropped);
+            text(&mut c, right - v - 6.0, y, fs * f, 400, O_LABEL, Align::Right, r_label);
             y += row;
         }
         if pools {

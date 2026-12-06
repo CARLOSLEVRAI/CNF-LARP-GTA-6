@@ -29,9 +29,11 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VEHICLE_AUTO_CENTER` | `0`, `1` | `1` | Set `0` to keep the vehicle camera where you left it (no auto-center; build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
-| `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
+| `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `auto` (on with PS pad) | Enables DualSense adaptive triggers, PS5 R2 vehicle notch, PS5 rumble curve, and title lightbar sync (`0` disables, `2` strong test, `3` preset demo). |
+| `LARP_DS_HAPTICS` | `0`, `1` | `auto` (on with PS pad) | Routes the title's `PadHaptics` mixer group to the wired DualSense actuators (channels 3–4) via WASAPI. |
+| `LARP_HAPTICS_GAIN_DB` | float (dB) | `8.0` | Adjusts `PadHaptics` actuator output gain in dB. |
 | `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
-| `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | title / blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

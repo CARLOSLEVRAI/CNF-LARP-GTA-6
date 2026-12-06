@@ -408,6 +408,11 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The host list ([`HostList::id`]) and the host pipelines already told
+    /// to it by [`HostList::used_pipeline`] (its set of names, kept while
+    /// the id stands): a pipeline set again tells it nothing, and takes no
+    /// lock of the list's.
+    named_pipelines: (u64, std::collections::HashSet<usize>),
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2088,6 +2093,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            named_pipelines,
             host_roots,
             sent: _,
             host_heaps,
@@ -2149,6 +2155,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *named_pipelines = Default::default();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3035,7 +3042,14 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            let named = &mut self.named_pipelines;
+            if named.0 != list.id() {
+                named.0 = list.id();
+                named.1.clear();
+            }
+            if named.1.insert(self.host_pipeline) {
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);

@@ -42,12 +42,12 @@ set "LARP_BYTE_VIEWS=0"
 set "LARP_D3D12_DRED=1"
 
 echo Starting GTA VI - Larp Series S for RTX 3060 Laptop 6GB...
-echo stream_budget should be 1200-1500 in options.ini.
+echo stream_budget should be 1300 in options.ini.
 echo Frame Generation is disabled and buffer views use the compatibility path.
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-rtx3060-seriess-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --stream-budget 1500 --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-rtx3060-seriess-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --stream-budget 1300 --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" pause

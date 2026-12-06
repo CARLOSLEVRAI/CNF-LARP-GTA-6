@@ -169,24 +169,30 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 5 MAKO, 0 the default.
+/// 4 DittoSR, 5 MAKO, 6 LSFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
-/// MAKO's number as a generator asked for. It is none of [`Generator`]: it
-/// generates outside the layer ([`crate::mako`]), from the frames the title
-/// presents, and while it is the one asked for the layer generates nothing
+/// MAKO's two numbers as a generator asked for: its own model, and Lossless
+/// Scaling's, which it runs. They are none of [`Generator`]: MAKO generates
+/// outside the layer ([`crate::mako`]), from the frames the title presents,
+/// and while one of them is the one asked for the layer generates nothing
 /// itself.
 const MAKO: u32 = 5;
+const LSFG: u32 = 6;
 
-/// MAKO is the generator asked for.
-fn mako_asked() -> bool {
-    ASKED_GENERATOR.load(Relaxed) == MAKO
+/// The entry of MAKO's that is the generator asked for.
+fn mako_asked() -> Option<crate::mako::Kind> {
+    match ASKED_GENERATOR.load(Relaxed) {
+        MAKO => Some(crate::mako::Kind::Mako),
+        LSFG => Some(crate::mako::Kind::Lsfg),
+        _ => None,
+    }
 }
 
-/// Gives MAKO its rate: the count asked for while it is the generator asked
-/// for, else none (its 0x).
+/// Gives MAKO its rate: the count asked for of the entry that is the
+/// generator asked for, else none (its 0x).
 fn tell_mako() {
-    crate::mako::ask(if mako_asked() { ASKED.load(Relaxed) } else { 0 });
+    crate::mako::ask(ASKED.load(Relaxed), mako_asked());
 }
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -261,14 +267,15 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 MAKO; `None`:
-/// the default, DLSS where it can generate, else FSR), from any thread at
-/// any time; taken at the title's next present (MAKO, outside the layer,
-/// within a quarter of a second).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 MAKO, 6 LSFG;
+/// `None`: the default, DLSS where it can generate, else FSR), from any
+/// thread at any time; taken at the title's next present (MAKO's two,
+/// outside the layer, within a quarter of a second, and from one of them to
+/// the other at the game's next start).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=MAKO)) => n,
+            Some(n @ (1..=LSFG)) => n,
             _ => 0,
         },
         Relaxed,
@@ -279,7 +286,7 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    if mako_asked() {
+    if mako_asked().is_some() {
         return crate::mako::status(ASKED.load(Relaxed));
     }
     let asked = asked();
@@ -325,10 +332,10 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for of the layer's own generators: nothing while MAKO is
-/// the generator asked for.
+/// What was asked for of the layer's own generators: nothing while one of
+/// MAKO's is the generator asked for.
 fn asked() -> u32 {
-    if mako_asked() { 0 } else { ASKED.load(Relaxed) }
+    if mako_asked().is_some() { 0 } else { ASKED.load(Relaxed) }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -421,9 +428,10 @@ pub fn prepare() -> Vec<String> {
         },
     ));
     lines.push(crate::mako::prepared());
-    if mako_asked() {
+    if let Some(entry) = mako_asked() {
         lines.push(format!(
-            "frame generation by MAKO is the one asked for ({} to each frame of the title): the layer's own stay off",
+            "frame generation by MAKO ({}) is the one asked for ({} to each frame of the title): the layer's own stay off",
+            entry.name(),
             ASKED.load(Relaxed)
         ));
     }

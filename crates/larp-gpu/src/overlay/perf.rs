@@ -297,8 +297,9 @@ mod sampler {
             // MAKO generates outside the layer, after the swap chain: what
             // it shows is not among the presents counted here. In the
             // brackets then: the title's rate times the rate MAKO itself
-            // says it runs at; and a row of its own says that rate, or why
-            // MAKO generates nothing.
+            // says it runs at; and a row of its own, named for the entry
+            // asked for (MAKO or LSFG), says that rate, or why MAKO
+            // generates nothing.
             let mako = if each == 0 { crate::mako::generating() } else { None };
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
@@ -313,7 +314,7 @@ mod sampler {
                 let titles = n as f32 * 1000.0 / sum;
                 let rate = format!("{titles:.0}");
                 let shown = shown.or(match &mako {
-                    Some(Ok(more)) => Some(f64::from(titles) * f64::from(more + 1)),
+                    Some((_, Ok(more))) => Some(f64::from(titles) * f64::from(more + 1)),
                     _ => None,
                 });
                 let mut after = rate.chars().count() as u16 * 2 + 1;
@@ -332,8 +333,8 @@ mod sampler {
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             match &mako {
-                Some(Ok(more)) => rows.push(line("MAKO", format!("{}x, {more} generated", more + 1), Tone::Rgb(GENERATED))),
-                Some(Err(why)) => rows.push(line("MAKO", why.as_str(), Tone::Fixed)),
+                Some((entry, Ok(more))) => rows.push(line(entry.name(), format!("{}x, {more} generated", more + 1), Tone::Rgb(GENERATED))),
+                Some((entry, Err(why))) => rows.push(line(entry.name(), why.as_str(), Tone::Fixed)),
                 None => {}
             }
             // The frames' times, a bar each, the top of the graph the

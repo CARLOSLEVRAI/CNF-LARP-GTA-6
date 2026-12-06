@@ -25,7 +25,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -201,6 +201,62 @@ fn effective_block_value(
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Give the queued change at the next update even if the manager's pending or
+/// restart flags read as set: the menu sets it when it queues a change. Those
+/// flags are read at offsets reversed for one build of the title, and a build
+/// laid out differently reads unrelated bytes, so a misread flag held every
+/// live change (it was given only at the next start, from the file).
+static BYPASS: AtomicBool = AtomicBool::new(false);
+
+/// The first few times a change was held by those flags, for the log.
+static HELD_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// The settings block the title last handed its own apply: the one block of
+/// the title's we know is real. A menu change is copied from it, not from the
+/// manager's `current_at` offset, which is reversed for another build.
+///
+/// Held as a copy, never as the address. The hook's contract only says the
+/// title is about to read the block on that thread; nothing promises the
+/// allocation outlives the call, and a later `asking()` dereferencing the
+/// address would be a use-after-return if the block is a temporary. Copying
+/// the bytes while the pointer is known valid keeps the snapshot and drops the
+/// question.
+static LAST_BLOCK: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Copy the title's block while its pointer is valid, so it is ours from here.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, readable
+/// for the duration of this call.
+unsafe fn remember_block(block: *const u8) {
+    // SAFETY: the caller's block, BLOCK_SIZE bytes, readable now.
+    let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) };
+    if let Ok(mut last) = LAST_BLOCK.lock() {
+        last.clear();
+        last.extend_from_slice(bytes);
+    }
+}
+
+/// The snapshot, or empty if the title has not handed us a block yet.
+fn last_block() -> Vec<u8> {
+    LAST_BLOCK.lock().map(|last| last.clone()).unwrap_or_default()
+}
+
+/// The menu queued one of the title's fields.
+pub(crate) fn bypass_flags() {
+    BYPASS.store(true, Ordering::Release);
+}
+
+/// Whether this ask is held back, and the only place the bypass token is
+/// spent: taken before the comparison, so an ask that is not busy consumes it
+/// too. Armed-but-unused would otherwise sit until some later ask found the
+/// flags set for a real reason and be let through on a token nobody meant for
+/// it.
+fn held(busy: bool, bypass: &AtomicBool) -> bool {
+    let token = bypass.swap(false, Ordering::AcqRel);
+    busy && !token
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -892,6 +948,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    // Taken under the state lock, in the same order `asking()` takes them, and
+    // copied here where the pointer is promised valid.
+    // SAFETY: the caller's block, as this function documents.
+    unsafe { remember_block(block.cast_const()) };
     let first = !s.applied;
     s.applied = true;
     let external_upscaler = larp_gpu::dlss::external_active();
@@ -980,22 +1040,56 @@ pub unsafe fn asking(manager: usize) {
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-    let busy = unsafe {
-        ((manager + m.pending_flag_at) as *const u8).read() != 0
-            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    let (pending, restart) = unsafe {
+        (
+            ((manager + m.pending_flag_at) as *const u8).read(),
+            ((manager + m.restart_flag_at) as *const u8).read(),
+        )
     };
-    if busy {
+    let busy = pending != 0 || restart != 0;
+    // A change the menu made is given anyway: those offsets are for one build
+    // of the title, and a build laid out differently reads unrelated bytes.
+    // The token is taken before the branch, so an ask that is not busy still
+    // spends it: the bypass stands for the ask that follows a menu change, not
+    // for whichever later ask happens to find the flags set.
+    if held(busy, &BYPASS) {
         #[cfg(feature = "diagnostics")]
         count::held();
+        if HELD_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::info!(
+                pending,
+                restart,
+                "settings: a change waits, and the manager's flags read as set (pending={pending} restart={restart})"
+            );
+        }
         return;
+    }
+    if busy {
+        tracing::info!(
+            pending,
+            restart,
+            "settings: the manager's flags read as set, but the change is given anyway (pending={pending} restart={restart})"
+        );
     }
     // Aligned as the title's own blocks; a copy the title only reads.
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
-    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
-    // on this thread (by the apply).
-    unsafe {
-        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    // The block the title applied last is the real one; `current_at` is an
+    // offset reversed for another build, so it is only the fallback.
+    // SAFETY: our own allocation, BLOCK_SIZE bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(block, BLOCK_SIZE) };
+    let snapshot = last_block();
+    if snapshot.len() == BLOCK_SIZE {
+        dst.copy_from_slice(&snapshot);
+    } else {
+        // SAFETY: the manager's current block; copied out whole into ours.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (manager + m.current_at) as *const u8,
+                block,
+                BLOCK_SIZE,
+            )
+        };
     };
     let mut given = Vec::new();
     let external_upscaler = larp_gpu::dlss::external_active();
@@ -1067,7 +1161,7 @@ fn thread() -> String {
 mod tests {
     use larp_game::settings::{SETTINGS, Target, size_of};
 
-    use super::{effective_block_value, legacy_ui_size, parse};
+    use super::{effective_block_value, held, last_block, legacy_ui_size, parse, remember_block};
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1111,4 +1205,53 @@ mod tests {
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
     }
+    /// The bypass stands for the ask that follows a menu change, and for that
+    /// one only. Armed on an ask that is not busy, it must not stay armed for
+    /// some later ask that finds the manager's flags set for a real reason.
+    #[test]
+    fn bypass_is_spent_by_the_next_ask_even_when_it_is_not_busy() {
+        use std::sync::atomic::AtomicBool;
+
+        let bypass = AtomicBool::new(false);
+        // Nothing armed, flags clear: not held, nothing to spend.
+        assert!(!held(false, &bypass));
+        // Flags set with nothing armed: held, as before.
+        assert!(held(true, &bypass));
+        // The menu queues a change, then an ask that is not busy comes first.
+        bypass.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!held(false, &bypass));
+        // That ask spent the token: the next busy ask is held again.
+        assert!(held(true, &bypass));
+    }
+
+    /// The change the menu queued is given on the ask that sees the flags set.
+    #[test]
+    fn bypass_is_given_to_the_busy_ask_that_follows_it() {
+        use std::sync::atomic::AtomicBool;
+
+        let bypass = AtomicBool::new(false);
+        bypass.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!held(true, &bypass), "the queued change is not held");
+        assert!(held(true, &bypass), "and the token is gone after it");
+    }
+    /// The remembered block must be a copy, not the address: the title's block
+    /// need not outlive the apply call, so freeing the source has to leave the
+    /// snapshot intact and readable.
+    #[test]
+    fn the_remembered_block_is_owned_and_outlives_its_source() {
+        let mut source = vec![0u8; super::BLOCK_SIZE];
+        source[0] = 0xAB;
+        source[super::BLOCK_SIZE - 1] = 0xCD;
+        // SAFETY: `source` is BLOCK_SIZE bytes and alive across the call.
+        unsafe { remember_block(source.as_ptr()) };
+        let address = source.as_ptr() as usize;
+        drop(source); // as if the title had handed us a temporary
+        std::hint::black_box(address);
+
+        let snapshot = last_block();
+        assert_eq!(snapshot.len(), super::BLOCK_SIZE);
+        assert_eq!(snapshot[0], 0xAB);
+        assert_eq!(snapshot[super::BLOCK_SIZE - 1], 0xCD);
+    }
 }
+

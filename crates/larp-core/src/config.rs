@@ -71,6 +71,13 @@ pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<
     Some((PathBuf::from(dir), PipelinesFrom::Settings))
 }
 
+/// The saves folder asked for and what asked: `LARP_SAVES_DIR` before
+/// `saves_dir` of the title's settings file, by the same rules as
+/// [`pipelines_override`].
+pub fn saves_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    pipelines_override(env, setting)
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -187,5 +194,19 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn the_saves_folder_follows_the_same_rules() {
+        assert_eq!(saves_override(None, None), None);
+        assert_eq!(saves_override(None, Some("default")), None);
+        assert_eq!(
+            saves_override(None, Some(r"E:\my saves")),
+            Some((PathBuf::from(r"E:\my saves"), PipelinesFrom::Settings))
+        );
+        assert_eq!(
+            saves_override(env(r"D:\s"), Some(r"E:\my saves")),
+            Some((PathBuf::from(r"D:\s"), PipelinesFrom::Env))
+        );
     }
 }

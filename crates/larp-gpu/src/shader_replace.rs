@@ -258,7 +258,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    // A name starting with a dot is never a replacement: macOS's `._*` and
+    // `.DS_Store` come along when the folder was copied from a Mac.
+    let hidden = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
+    let mut paths: Vec<PathBuf> =
+        entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && !hidden(p)).collect();
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
@@ -913,4 +917,34 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotfiles_in_the_folder_are_skipped_not_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-replace-dotfiles-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "._002e93a6cc2aa355.compute.dxil",
+            "._002e93a6cc2aa355.compute.views",
+            "._002e93a6cc2aa355.compute.interface",
+            ".DS_Store",
+            // Not a container: still refused, with its line.
+            "0123456789abcdef.compute.dxil",
+        ] {
+            std::fs::write(dir.join(name), b"  not a container").unwrap();
+        }
+        let before = REFUSED.load(Relaxed);
+        let files = read(&dir);
+        let refused = REFUSED.load(Relaxed) - before;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(files.unwrap().is_empty());
+        assert_eq!(refused, 1, "only the non-container is refused");
+    }
 }

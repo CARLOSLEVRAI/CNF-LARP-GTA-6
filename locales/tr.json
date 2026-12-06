@@ -150,7 +150,7 @@
     "look.start.panel_pipelines.label": "Pipeline’lar",
     "look.start.panel_pools.about": "Katmanın içinde tuttuklarına göre ekran kartının belleği (orta panel). Hemen uygulanır.",
     "look.start.panel_pools.label": "Kullanıma göre video belleği",
-    "look.start.panel_scale.about": "Panellerin ve yazılarının boyutu. Orta panel %100’de ekranın izin verdiği kadar yüksektir; daha azı onu küçültür. Hemen uygulanır.",
+    "look.start.panel_scale.about": "Panellerin ve yazılarının boyutu. Orta panel %150’de ekranın izin verdiği kadar yüksektir; %100’de bunun üçte ikisidir, daha azı onu küçültür. Hemen uygulanır.",
     "look.start.panel_scale.label": "Panel boyutu",
     "look.start.panel_shown.about": "Şu an gösterilen performans paneli: kapalı, küçük, orta veya büyük. F9 da değiştirir.",
     "look.start.panel_shown.label": "Gösterilen panel",

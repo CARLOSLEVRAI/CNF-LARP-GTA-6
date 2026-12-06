@@ -326,6 +326,37 @@ impl Recorder {
         e
     }
 
+    /// What the small panel is drawn from: the rate, the frame time, the 1 % low and the rate
+    /// frame generation shows, with none of the queries (card, memory) the others need.
+    fn small_snapshot(&self, rates: &Rates) -> Snapshot {
+        let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
+        minute.sort_by(f32::total_cmp);
+        let p99 = minute
+            .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0.0);
+        let (times, _, amd, streamline) = super::perf::generation();
+        SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
+        let Rates { title, screen, .. } = *rates;
+        Snapshot {
+            fps: title,
+            frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
+            low1_fps: if p99 > 0.0 { 1000.0 / f64::from(p99) } else { 0.0 },
+            generation: (times, amd),
+            // (Through Streamline our presents are the title's: the generated ones are its own.)
+            screen_fps: if times > 1 && streamline {
+                title * f64::from(times)
+            } else if times > 1 {
+                screen
+            } else {
+                title
+            },
+            counted: minute.len() >= LOWS_LEAST,
+            height: output().1,
+            ..Default::default()
+        }
+    }
+
     fn snapshot(&self, now: f64, rates: &Rates, busy: f32) -> Snapshot {
         let Rates { draws, title, screen } = *rates;
 
@@ -483,7 +514,11 @@ fn paint_loop(from: Receiver<Ask>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
-        let mut s = frozen.snapshot(now, &rates, busy);
+        let mut s = if size == Size::Small {
+            frozen.small_snapshot(&rates)
+        } else {
+            frozen.snapshot(now, &rates, busy)
+        };
         let mut extra = medium::Extra::default();
         // (The small panel shows the rate alone: none of the sensors and queries of the others.)
         if size != Size::Small {

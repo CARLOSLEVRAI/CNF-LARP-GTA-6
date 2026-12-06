@@ -150,7 +150,7 @@
     "look.start.panel_pipelines.label": "Pipelines",
     "look.start.panel_pools.about": "La mémoire de la carte selon ce que la couche y garde (panneau moyen). S’applique immédiatement.",
     "look.start.panel_pools.label": "Mémoire vidéo par usage",
-    "look.start.panel_scale.about": "La taille des panneaux et de leur texte. À 100 %, le panneau moyen prend toute la hauteur possible ; moins le rend plus petit. S’applique immédiatement.",
+    "look.start.panel_scale.about": "La taille des panneaux et de leur texte. À 150 %, le panneau moyen prend toute la hauteur possible ; à 100 %, les deux tiers, moins le rend plus petit. S’applique immédiatement.",
     "look.start.panel_scale.label": "Taille des panneaux",
     "look.start.panel_shown.about": "Le panneau de performances affiché : éteint, petit, moyen ou grand. F9 le change aussi.",
     "look.start.panel_shown.label": "Panneau affiché",

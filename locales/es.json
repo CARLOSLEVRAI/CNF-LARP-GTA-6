@@ -150,7 +150,7 @@
     "look.start.panel_pipelines.label": "Pipelines",
     "look.start.panel_pools.about": "La memoria de la tarjeta según lo que la capa guarda en ella (panel mediano). Se aplica al momento.",
     "look.start.panel_pools.label": "Memoria de vídeo por uso",
-    "look.start.panel_scale.about": "El tamaño de los paneles y de sus letras. El mediano al 100 % ocupa todo el alto que cabe; menos lo hace más pequeño. Se aplica al momento.",
+    "look.start.panel_scale.about": "El tamaño de los paneles y de sus letras. El mediano ocupa todo el alto que cabe al 150 %; al 100 % son dos tercios de eso y menos lo hace más pequeño. Se aplica al momento.",
     "look.start.panel_scale.label": "Tamaño de los paneles",
     "look.start.panel_shown.about": "El panel de rendimiento que se ve ahora: apagado, pequeño, mediano o grande. F9 también lo cambia.",
     "look.start.panel_shown.label": "Panel visible",

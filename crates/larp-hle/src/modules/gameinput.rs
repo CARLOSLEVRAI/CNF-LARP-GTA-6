@@ -54,13 +54,17 @@ pub fn stop_playstation_rumble() -> bool {
 /// native PlayStation pads, which would otherwise run on until the pad is
 /// switched off (an XInput pad stops on its own when the process goes),
 /// and releases their triggers ([`stop_playstation_rumble`]). Their readers
-/// send it with their next report, so this waits briefly when a pad is
-/// open; once per process, however many of those paths it goes through (a
-/// closed window ends with `TerminateProcess`, which comes here again).
+/// are woken and send it at once; this waits until they have (at most
+/// 250 ms, for a pad whose write hangs). Once per process, however many of
+/// those paths it goes through (a closed window ends with
+/// `TerminateProcess`, which comes here again).
 pub fn stop_rumble_before_exit() {
     static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !STOPPED.swap(true, std::sync::atomic::Ordering::Relaxed) && stop_playstation_rumble() {
-        std::thread::sleep(Duration::from_millis(20));
+        #[cfg(windows)]
+        if !playstation::wait_stop_sent(Duration::from_millis(250)) {
+            tracing::info!("PlayStation pads: a reader did not confirm the stop before the exit");
+        }
     }
 }
 

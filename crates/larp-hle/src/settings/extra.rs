@@ -37,6 +37,8 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
+    // The game's add-on, for those whose account owns it (off by default).
+    Start { key: "owned_addon", store: Store::Menu, values: OFF_ON, first: Some("LARP_OWNED") },
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
@@ -66,11 +68,21 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_FG_BACKEND"),
     },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "perf_style",
+        store: Store::Menu,
+        values: &[("pretty", "look.menu_style.pretty"), ("classic", "look.menu_style.classic")],
+        first: Some("LARP_PERF_STYLE"),
+    },
+    Start { key: "ray_tracing", store: Store::Menu, values: ON_OFF, first: Some("LARP_RAY_TRACING") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        values: &[
+            ("borderless", "look.display.borderless"),
+            ("windowed", "look.display.windowed"),
+        ],
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
@@ -173,6 +185,11 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
 }
 
+/// Whether a start option takes effect at once (the others at the next start).
+pub(super) fn at_once(i: usize) -> bool {
+    matches!(STARTS[i].key, "display_mode" | "perf_style")
+}
+
 /// Whether what goes first (the environment, the command line) fixes the option.
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
@@ -208,7 +225,20 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    if o.key == "perf_style" {
+        // Also at once.
+        larp_gpu::overlay::perf::set_pretty(value == "pretty");
+        println!(
+            "settings       menu: perf_style -> {}",
+            name(o.values[to].1)
+        );
+        return;
+    }
+    println!(
+        "settings       menu: {} at the next start -> {}",
+        o.key,
+        name(o.values[to].1)
+    );
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[

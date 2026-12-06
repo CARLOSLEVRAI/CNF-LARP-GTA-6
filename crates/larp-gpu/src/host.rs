@@ -1575,6 +1575,12 @@ static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 /// performance panel's).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A `Present` of the swap chain made elsewhere (frame generation's own) took `call`: it is counted
+/// in the panel's present time, as those of the host's own are.
+pub(crate) fn present_took(call: std::time::Duration) {
+    PRESENT_US.fetch_add(call.as_micros() as u64, Ordering::Relaxed);
+}
+
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }

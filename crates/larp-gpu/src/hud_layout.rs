@@ -33,10 +33,24 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) fn active() -> bool {
+fn parse_virtual_hud_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether the experimental virtual HUD redirection applies to `output`
+/// (restricted to aspects wider than 16:9).
+pub fn virtual_hud_enabled(output: (u32, u32)) -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*VIRTUAL.get_or_init(|| std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1"))
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+    *VIRTUAL.get_or_init(|| {
+        parse_virtual_hud_flag(std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok().as_deref())
+    }) && u64::from(output.0) * 9 > u64::from(output.1) * 16
+}
+
+pub(crate) fn active() -> bool {
+    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else {
+        return false;
+    };
+    !virtual_hud_enabled(output)
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 
@@ -75,17 +89,34 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
-pub(crate) fn viewport(
+pub(crate) fn viewport_for(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+    output: (u32, u32),
     minimap: bool,
+    edges_enabled: bool,
+    scale_setting: f32,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() { return None; }
-    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
+    let (width, height) = output;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
-    let edges = minimap && EDGES.load(Ordering::Relaxed);
+    let scale = if minimap { scale_setting } else { 1.0 };
+    let edges = minimap && edges_enabled;
     virtual_size((width, height), edges, scale)?;
+    if u64::from(width) * 9 < u64::from(height) * 16 {
+        let inv_ratio = (width as f32 * stage_height as f32) / (height as f32 * stage_width as f32);
+        let top = if edges {
+            2160.0 * (1.0 - inv_ratio * scale)
+        } else {
+            1080.0 * (1.0 - inv_ratio) + 2160.0 * inv_ratio * (1.0 - scale)
+        };
+        return Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: top,
+            Width: 3840.0 * scale,
+            Height: 2160.0 * inv_ratio * scale,
+            ..original
+        });
+    }
+    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
         TopLeftX: left,
@@ -96,10 +127,37 @@ pub(crate) fn viewport(
     })
 }
 
+pub(crate) fn viewport(
+    original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+    minimap: bool,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
+    if !active() { return None; }
+    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
+    viewport_for(
+        original,
+        (width, height),
+        minimap,
+        EDGES.load(Ordering::Relaxed),
+        f32::from_bits(SCALE.load(Ordering::Relaxed)),
+    )
+}
+
 
 #[cfg(test)]
 mod tests {
-    use super::virtual_size;
+    use super::{viewport_for, virtual_size};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    fn base_viewport() -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3840.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
 
     #[test]
     fn virtual_dimensions_preserve_layout_across_aspects_and_scales() {
@@ -111,5 +169,35 @@ mod tests {
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+    }
+
+    #[test]
+    fn virtual_hud_flag_trims_trailing_whitespace() {
+        assert!(super::parse_virtual_hud_flag(Some("1")));
+        assert!(super::parse_virtual_hud_flag(Some(" 1 ")));
+        assert!(!super::parse_virtual_hud_flag(Some("0")));
+        assert!(!super::parse_virtual_hud_flag(None));
+    }
+
+    #[test]
+    fn viewport_stays_within_legacy_canvas_for_16_10_and_ultrawide() {
+        for output in [(2560, 1600), (1920, 1200)] {
+            let centered = viewport_for(base_viewport(), output, true, false, 1.0).unwrap();
+            assert_eq!(centered.TopLeftX, 0.0);
+            assert!((centered.TopLeftY - 108.0).abs() < 0.01);
+            assert_eq!(centered.Width, 3840.0);
+            assert!((centered.Height - 1944.0).abs() < 0.01);
+
+            let edged = viewport_for(base_viewport(), output, true, true, 0.75).unwrap();
+            assert_eq!(edged.TopLeftX, 0.0);
+            assert!((edged.TopLeftY - 702.0).abs() < 0.01);
+            assert_eq!(edged.Width, 2880.0);
+            assert!((edged.Height - 1458.0).abs() < 0.01);
+        }
+
+        let uw = viewport_for(base_viewport(), (3440, 1440), true, false, 1.0).unwrap();
+        assert!(uw.TopLeftX > 0.0);
+        assert!(uw.Width < 3840.0);
+        assert_eq!(uw.Height, 2160.0);
     }
 }

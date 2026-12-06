@@ -622,19 +622,20 @@ fn fread_chunks(
     total: usize,
     stream: File,
     read: extern "C" fn(*mut u8, usize, usize, File) -> usize,
-    beside: &mut [u8],
+    beside: &mut [std::mem::MaybeUninit<u8>],
 ) -> usize {
     let mut done = 0;
     while done < total {
         let want = (total - done).min(beside.len());
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
+        let n = read(beside.as_mut_ptr().cast(), 1, want, stream);
         if n > 0 {
             // Opened before the copy; the consumers are told once the bytes
             // are in.
             larp_gpu::kernel_write_begins(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+            // SAFETY: the caller's buffer holds `size * count` bytes, `read`
+            // initialized the first `n <= want <= beside.len()` bytes of
+            // `beside`, and `done + n <= total`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr().cast(), buffer.add(done), n) };
             larp_gpu::kernel_wrote(buffer as usize + done, n);
             done += n;
         }
@@ -643,6 +644,43 @@ fn fread_chunks(
         }
     }
     done / size
+}
+
+fn fread_with(
+    buffer: *mut u8,
+    size: usize,
+    count: usize,
+    stream: File,
+    read: extern "C" fn(*mut u8, usize, usize, File) -> usize,
+) -> usize {
+    let total = size.saturating_mul(count);
+    if buffer.is_null() || total == 0 {
+        // The CRT's own checks and answer (EINVAL, or nothing to read).
+        return read(buffer, size, count, stream);
+    }
+    if total <= FREAD_STACK {
+        let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); FREAD_STACK];
+        return fread_chunks(buffer, size, total, stream, read, &mut stack[..total]);
+    }
+    let want = total.min(FREAD_CHUNK);
+    FREAD_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            if scratch.len() < want {
+                scratch.resize(want, 0);
+            }
+            // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and we
+            // only write initialized bytes through `read` without exposing
+            // uninitialized bytes back into `scratch`.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), want)
+            };
+            fread_chunks(buffer, size, total, stream, read, slice)
+        }
+        Err(_) => {
+            let mut fallback = Vec::<u8>::with_capacity(want);
+            fread_chunks(buffer, size, total, stream, read, &mut fallback.spare_capacity_mut()[..want])
+        }
+    })
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -654,28 +692,7 @@ fn fread_chunks(
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
-    let total = size.saturating_mul(count);
-    if buffer.is_null() || total == 0 {
-        // The CRT's own checks and answer (EINVAL, or nothing to read).
-        return read(buffer, size, count, stream);
-    }
-    if total <= FREAD_STACK {
-        let mut stack = [0u8; FREAD_STACK];
-        return fread_chunks(buffer, size, total, stream, read, &mut stack[..total]);
-    }
-    let want = total.min(FREAD_CHUNK);
-    FREAD_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut scratch) => {
-            if scratch.len() < want {
-                scratch.resize(want, 0);
-            }
-            fread_chunks(buffer, size, total, stream, read, &mut scratch[..want])
-        }
-        Err(_) => {
-            let mut fallback = vec![0u8; want];
-            fread_chunks(buffer, size, total, stream, read, &mut fallback)
-        }
-    })
+    fread_with(buffer, size, count, stream, read)
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -1056,6 +1073,287 @@ mod tests {
             old_unmounted_a.as_secs_f64() * 1e3,
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
+        );
+    }
+
+    struct MemStream<'a> {
+        data: &'a [u8],
+        pos: usize,
+        reenter: Option<(*mut u8, usize, &'a mut MemStream<'a>)>,
+    }
+
+    extern "C" fn mock_fread(dst: *mut u8, size: usize, count: usize, stream: File) -> usize {
+        let total = size.saturating_mul(count);
+        if dst.is_null() || total == 0 || stream.is_null() {
+            return 0;
+        }
+        // SAFETY: `stream` points to a valid `MemStream` for the duration of the call.
+        let s = unsafe { &mut *(stream as *mut MemStream<'_>) };
+        if let Some((nested_dst, nested_len, nested_stream)) = s.reenter.take() {
+            let got = fread_with(
+                nested_dst,
+                1,
+                nested_len,
+                std::ptr::from_mut(nested_stream).cast(),
+                mock_fread,
+            );
+            assert_eq!(got, nested_len);
+        }
+        let avail = s.data.len().saturating_sub(s.pos);
+        let n = total.min(avail);
+        // SAFETY: `dst` has room for `total >= n` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(s.data.as_ptr().add(s.pos), dst, n) };
+        s.pos += n;
+        n / size
+    }
+
+    #[test]
+    fn fread_stack_tls_and_reentrant_fallback() {
+        // Start from an empty thread-local scratch so we can verify each path cleanly.
+        FREAD_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.clear();
+            s.shrink_to_fit();
+        });
+
+        // 1. Small read (<= FREAD_STACK) uses stack buffer without touching FREAD_SCRATCH.
+        let small_src: Vec<u8> = (0..1024).map(|i| (i * 13) as u8).collect();
+        let mut small_dst = vec![0u8; 1024];
+        let mut small_stream = MemStream {
+            data: &small_src,
+            pos: 0,
+            reenter: None,
+        };
+        let items = fread_with(
+            small_dst.as_mut_ptr(),
+            16,
+            64,
+            std::ptr::from_mut(&mut small_stream).cast(),
+            mock_fread,
+        );
+        assert_eq!(items, 64);
+        assert_eq!(small_dst, small_src);
+        FREAD_SCRATCH.with(|cell| assert_eq!(cell.borrow().capacity(), 0));
+
+        // 2. Medium read (> FREAD_STACK) populates and reuses FREAD_SCRATCH in place.
+        let med_len = 64 * 1024;
+        let med_src: Vec<u8> = (0..med_len).map(|i| (i * 31) as u8).collect();
+        let mut med_dst = vec![0u8; med_len];
+        let mut med_stream = MemStream {
+            data: &med_src,
+            pos: 0,
+            reenter: None,
+        };
+        assert_eq!(
+            fread_with(
+                med_dst.as_mut_ptr(),
+                1,
+                med_len,
+                std::ptr::from_mut(&mut med_stream).cast(),
+                mock_fread,
+            ),
+            med_len
+        );
+        assert_eq!(med_dst, med_src);
+        let ptr_after_first = FREAD_SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            assert_eq!(s.len(), med_len);
+            s.as_ptr()
+        });
+
+        med_stream.pos = 0;
+        med_dst.fill(0);
+        assert_eq!(
+            fread_with(
+                med_dst.as_mut_ptr(),
+                1,
+                med_len,
+                std::ptr::from_mut(&mut med_stream).cast(),
+                mock_fread,
+            ),
+            med_len
+        );
+        assert_eq!(med_dst, med_src);
+        let ptr_after_second = FREAD_SCRATCH.with(|cell| cell.borrow().as_ptr());
+        assert_eq!(ptr_after_first, ptr_after_second, "TLS scratch must be reused");
+
+        // 3. Re-entrant read (> FREAD_STACK) while FREAD_SCRATCH is borrowed falls back safely.
+        let nested_len = 16 * 1024;
+        let nested_src: Vec<u8> = (0..nested_len).map(|i| (i * 7 + 3) as u8).collect();
+        let mut nested_dst = vec![0u8; nested_len];
+        let mut nested_stream = MemStream {
+            data: &nested_src,
+            pos: 0,
+            reenter: None,
+        };
+        let mut outer_dst = vec![0u8; med_len];
+        let mut outer_stream = MemStream {
+            data: &med_src,
+            pos: 0,
+            reenter: Some((nested_dst.as_mut_ptr(), nested_len, &mut nested_stream)),
+        };
+        assert_eq!(
+            fread_with(
+                outer_dst.as_mut_ptr(),
+                1,
+                med_len,
+                std::ptr::from_mut(&mut outer_stream).cast(),
+                mock_fread,
+            ),
+            med_len
+        );
+        assert_eq!(nested_dst, nested_src);
+        assert_eq!(outer_dst, med_src);
+
+        // 4. Multi-chunk read (> FREAD_CHUNK) with partial final item.
+        let large_len = FREAD_CHUNK + 4096 + 3;
+        let large_src: Vec<u8> = (0..large_len).map(|i| (i.wrapping_mul(17)) as u8).collect();
+        let mut large_dst = vec![0u8; large_len + 16];
+        let mut large_stream = MemStream {
+            data: &large_src,
+            pos: 0,
+            reenter: None,
+        };
+        // Ask for more items than exist; item size 8 -> floor(large_len / 8) items, partial tail copied.
+        let got_items = fread_with(
+            large_dst.as_mut_ptr(),
+            8,
+            (large_len / 8) + 2,
+            std::ptr::from_mut(&mut large_stream).cast(),
+            mock_fread,
+        );
+        assert_eq!(got_items, large_len / 8);
+        assert_eq!(&large_dst[..large_len], &large_src[..]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_fread_scratch_paths() {
+        use std::time::Instant;
+
+        fn old_fread_with(
+            buffer: *mut u8,
+            size: usize,
+            count: usize,
+            stream: File,
+            read: extern "C" fn(*mut u8, usize, usize, File) -> usize,
+        ) -> usize {
+            let total = size.saturating_mul(count);
+            if buffer.is_null() || total == 0 {
+                return read(buffer, size, count, stream);
+            }
+            let mut beside = vec![0u8; total.min(FREAD_CHUNK)];
+            // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(beside.as_mut_ptr().cast(), beside.len())
+            };
+            fread_chunks(buffer, size, total, stream, read, slice)
+        }
+
+        fn run_case(label: &str, read_len: usize, threads: usize, iters: usize) {
+            let src: Vec<u8> = (0..read_len).map(|i| (i & 0xff) as u8).collect();
+            let src_ref = &src;
+
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(move || {
+                        let mut dst = vec![0u8; read_len];
+                        let mut total = 0usize;
+                        for _ in 0..iters {
+                            let mut st = MemStream {
+                                data: src_ref,
+                                pos: 0,
+                                reenter: None,
+                            };
+                            total += old_fread_with(
+                                dst.as_mut_ptr(),
+                                1,
+                                read_len,
+                                std::ptr::from_mut(&mut st).cast(),
+                                mock_fread,
+                            );
+                        }
+                        std::hint::black_box((total, dst[0]));
+                    });
+                }
+            });
+            let old_dt = t0.elapsed();
+
+            let t1 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(move || {
+                        let mut dst = vec![0u8; read_len];
+                        let mut total = 0usize;
+                        for _ in 0..iters {
+                            let mut st = MemStream {
+                                data: src_ref,
+                                pos: 0,
+                                reenter: None,
+                            };
+                            total += fread_with(
+                                dst.as_mut_ptr(),
+                                1,
+                                read_len,
+                                std::ptr::from_mut(&mut st).cast(),
+                                mock_fread,
+                            );
+                        }
+                        std::hint::black_box((total, dst[0]));
+                    });
+                }
+            });
+            let new_dt = t1.elapsed();
+
+            eprintln!(
+                "fread {label} ({threads}T x {iters}): old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
+                old_dt.as_secs_f64() * 1e3,
+                new_dt.as_secs_f64() * 1e3,
+                old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+            );
+        }
+
+        // Stack path (<= 4 KiB)
+        run_case("512B stack", 512, 1, 200_000);
+        run_case("4KiB stack", 4096, 1, 100_000);
+        run_case("4KiB stack", 4096, 8, 50_000);
+
+        // Thread-local scratch reuse (> 4 KiB)
+        run_case("64KiB TLS", 64 * 1024, 1, 20_000);
+        run_case("64KiB TLS", 64 * 1024, 8, 10_000);
+        run_case("1MiB TLS", 1 << 20, 1, 2_000);
+        run_case("1MiB TLS", 1 << 20, 8, 1_000);
+
+        // Re-entrant fallback path (64 KiB called while FREAD_SCRATCH is already borrowed)
+        let fallback_len = 64 * 1024;
+        let fallback_iters = 20_000usize;
+        let src: Vec<u8> = (0..fallback_len).map(|i| (i & 0xff) as u8).collect();
+        let mut dst = vec![0u8; fallback_len];
+        let t_fb = Instant::now();
+        FREAD_SCRATCH.with(|cell| {
+            let _held = cell.borrow_mut();
+            let mut total = 0usize;
+            for _ in 0..fallback_iters {
+                let mut st = MemStream {
+                    data: &src,
+                    pos: 0,
+                    reenter: None,
+                };
+                total += fread_with(
+                    dst.as_mut_ptr(),
+                    1,
+                    fallback_len,
+                    std::ptr::from_mut(&mut st).cast(),
+                    mock_fread,
+                );
+            }
+            std::hint::black_box((total, dst[0]));
+        });
+        let fb_dt = t_fb.elapsed();
+        eprintln!(
+            "fread 64KiB re-entrant fallback (1T x {fallback_iters}): {:.2} ms",
+            fb_dt.as_secs_f64() * 1e3,
         );
     }
 }

@@ -421,7 +421,13 @@ pub(super) fn install_hook() {
     // is not running yet.
     unsafe {
         larp_loader::vehicle_notch::install(base, size, trigger_log());
-        larp_loader::ps5_rumble::install(base, size);
+        // The PS5 motor curve replaces the title's single-strength emitter
+        // for every pad: an Xbox pad keeps the Xbox curve.
+        if present() {
+            larp_loader::ps5_rumble::install(base, size);
+        } else {
+            tracing::info!("PS5 rumble curve: not installed, no PlayStation pad connected");
+        }
     }
 }
 

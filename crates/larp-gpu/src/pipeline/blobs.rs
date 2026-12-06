@@ -99,6 +99,20 @@ struct Pending {
 }
 
 impl Pending {
+    fn insert(&self, name: String, blob: Arc<[u8]>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(name, blob);
+        self.len.store(map.len(), Release);
+    }
+
+    fn remove_if_same(&self, name: &str, blob: &Arc<[u8]>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            map.remove(name);
+            self.len.store(map.len(), Release);
+        }
+    }
+
     fn contains_key(&self, name: &str) -> bool {
         if self.len.load(Acquire) == 0 {
             return false;
@@ -111,6 +125,12 @@ impl Pending {
             return None;
         }
         self.map.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+    }
+
+    #[cfg(test)]
+    fn len_snapshot(&self) -> (usize, usize) {
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        (self.len.load(Acquire), map.len())
     }
 }
 
@@ -498,8 +518,9 @@ pub(crate) fn name_with_suffix(
     suffix: &str,
 ) -> String {
     let hex = name_hex_with_suffix(kind, root, code, state, suffix);
-    // SAFETY: BLAKE3 `to_hex()` produces pure ASCII hex bytes.
-    unsafe { String::from_utf8_unchecked(hex.to_vec()) }
+    std::str::from_utf8(&hex)
+        .expect("blake3::Hash::to_hex produces ASCII hex")
+        .to_owned()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -819,9 +840,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     // Compute the header checksum on the compiling worker thread while `blob`
     // is hot in CPU cache, rather than serializing hashing on the writer pool.
     let hdr = store.entries.as_ref().map(|_| header(&blob));
-    let mut pending = store.pending.map.lock().unwrap_or_else(|e| e.into_inner());
-    pending.insert(name.to_owned(), blob.clone());
-    store.pending.len.store(pending.len(), Release);
+    store.pending.insert(name.to_owned(), blob.clone());
     let (Some(dir), Some(hdr)) = (&store.entries, hdr) else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -830,22 +849,17 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         pending: store.pending.clone(),
         name: name.to_owned(),
         hdr,
-        blob,
+        blob: blob.clone(),
         replace,
     }) {
-        pending.remove(name);
-        store.pending.len.store(pending.len(), Release);
+        store.pending.remove_if_same(name, &blob);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut map = pending.map.lock().unwrap_or_else(|e| e.into_inner());
-    if map.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        map.remove(name);
-        pending.len.store(map.len(), Release);
-    }
+    pending.remove_if_same(name, blob);
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
@@ -1014,6 +1028,18 @@ fn write_framed(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
+            // On Windows, if two writers race to publish the same immutable entry
+            // (`!replace`), the losing rename can fail with PermissionDenied or
+            // AlreadyExists after the winning writer already placed a valid file.
+            if !replace
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                )
+                && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            {
+                return true;
+            }
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }

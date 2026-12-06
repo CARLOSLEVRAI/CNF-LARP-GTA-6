@@ -95,12 +95,30 @@ impl Cache {
         };
         let written = file.write_all(output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        match written {
+            Ok(()) => match std::fs::rename(&tmp, &path) {
+                Ok(()) => Ok(path),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    // Content-addressed cache: if a concurrent writer published the
+                    // same key first, Windows rename can fail with PermissionDenied
+                    // or AlreadyExists while the target is already complete on disk.
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                    ) && path.is_file()
+                    {
+                        Ok(path)
+                    } else {
+                        Err(e.into())
+                    }
+                }
+            },
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e.into())
+            }
         }
-        published?;
-        Ok(path)
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -155,5 +173,69 @@ mod tests {
             CacheKey::new(&Dummy, &joined),
             CacheKey::from_slices("test.dummy", 2, &[a, b, c])
         );
+    }
+
+    #[test]
+    fn concurrent_puts_on_same_and_distinct_keys_succeed_atomically() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("larp-cache-stress-{}-{nonce}", std::process::id())),
+        );
+        let cache = Cache::open(&dir.0).unwrap();
+        let keys: Arc<Vec<(CacheKey, Vec<u8>)>> = Arc::new(
+            (0u32..16)
+                .map(|i| {
+                    let payload = format!("dxil-output-{i:04}-{}", "z".repeat(512)).into_bytes();
+                    let key = CacheKey::new(&Dummy, &payload);
+                    (key, payload)
+                })
+                .collect(),
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let cache = cache.clone();
+                let keys = Arc::clone(&keys);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..8 {
+                        for offset in 0..keys.len() {
+                            let idx = (offset + tid + round) % keys.len();
+                            let (key, payload) = &keys[idx];
+                            cache.put(key, payload).unwrap();
+                            let read_back = cache.read(key).unwrap();
+                            assert_eq!(read_back, *payload);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Verify no stray temp files remain in any shard directory.
+        for shard in std::fs::read_dir(&dir.0).unwrap().flatten() {
+            if shard.path().is_dir() {
+                for entry in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                    let name = entry.file_name();
+                    assert!(
+                        !name.to_string_lossy().starts_with(".tmp-"),
+                        "stray temp file left behind: {name:?}"
+                    );
+                }
+            }
+        }
     }
 }

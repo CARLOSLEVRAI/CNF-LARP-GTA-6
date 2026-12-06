@@ -160,7 +160,18 @@ impl Pending {
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        // One made only for its blob whose key is warm in `graphics.plib`
+        // (`super::blobs::warm_graphics_on_disk`) is released without being
+        // made at all, under the queue's lock as below
+        // ([`Pending::release_if_unasked`]); a pipeline kept resident is never.
+        if warming && super::blobs::warm_graphics_on_disk(&self.key) && self.release_if_unasked(keep_resident) {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
+        let (mut made, passed) = super::blobs::unless_on_disk_keyed(warming, Some(&self.key), host);
         if passed {
             if self.release_if_unasked(keep_resident) {
                 let (lock, done) = &DONE;
@@ -1056,8 +1067,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 /// Puts a batch of [`listed`]'s pipelines (and the quad mask variants they
 /// want) in [`SHARED`] under one lock, then queues them under one [`QUEUE`]
-/// lock: per pipeline, what [`shared`] then [`queue`] do.
-fn flush_listed_batch(batch: &mut Vec<(Pending, bool)>, has_workers: bool, queued: &mut u64, variants: &mut u64) {
+/// lock: per pipeline, what [`shared`] then [`queue`] do. A graphics pipeline
+/// no draw asked for, whose key is warm in `graphics.plib`
+/// ([`super::blobs::warm_graphics_on_disk`]), is released as made instead,
+/// unless it is kept resident (as in [`Pending::make`]: graphics pipelines
+/// kept, or one draws asked for in earlier runs), which is queued to be made.
+fn flush_listed_batch(
+    batch: &mut Vec<(Pending, bool)>,
+    has_workers: bool,
+    queued: &mut u64,
+    variants: &mut u64,
+    skipped_warm: &mut u64,
+) {
     if batch.is_empty() {
         return;
     }
@@ -1083,24 +1104,54 @@ fn flush_listed_batch(batch: &mut Vec<(Pending, bool)>, has_workers: bool, queue
         }
         out
     };
-    // One made and released already has its blob: its first draw makes it ([`queue`]).
-    let candidates = resolved.into_iter().filter(|p| {
-        !p.warmed.load(Ordering::Relaxed) && super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
-    });
+    let candidates: Vec<(Arc<Pending>, bool)> = resolved
+        .into_iter()
+        // One made and released already has its blob: its first draw makes it ([`queue`]).
+        .filter(|p| {
+            !p.warmed.load(Ordering::Relaxed) && super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
+        })
+        .map(|p| {
+            let warm = p.asked.load(Ordering::Relaxed) == u64::MAX
+                && !p.computes()
+                && !keep_graphics_pipelines()
+                && !keep_drawn_pipeline(&p.key)
+                && super::blobs::warm_graphics_on_disk(&p.key);
+            (p, warm)
+        })
+        .collect();
     if !has_workers {
-        for p in candidates {
-            start(&p, QUEUED);
+        for (p, warm) in candidates {
+            if warm && p.asked.load(Ordering::Relaxed) == u64::MAX {
+                p.warmed.store(true, Ordering::Relaxed);
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                FINISHED.fetch_add(1, Ordering::Relaxed);
+                *skipped_warm += 1;
+            } else {
+                start(&p, QUEUED);
+            }
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut added = 0u64;
-    for p in candidates {
-        if queue.push(&p, QUEUED) == Some(true) {
+    let mut warm_hits = 0u64;
+    for (p, warm) in candidates {
+        if warm
+            && p.asked.load(Ordering::Relaxed) == u64::MAX
+            && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        {
+            p.warmed.store(true, Ordering::Relaxed);
+            warm_hits += 1;
+        } else if queue.push(&p, QUEUED) == Some(true) {
             added += 1;
         }
     }
     drop(queue);
+    if warm_hits > 0 {
+        super::blobs::PASSED_OVER.fetch_add(warm_hits, Ordering::Relaxed);
+        FINISHED.fetch_add(warm_hits, Ordering::Relaxed);
+        *skipped_warm += warm_hits;
+    }
     if added > 0 {
         let prev = WAITING.fetch_add(added, Ordering::Relaxed);
         PEAK.fetch_max(prev + added, Ordering::Relaxed);
@@ -1129,7 +1180,7 @@ fn listed() {
         let mut stored = super::created::ListedShaders::new(&bytes);
         let has_workers = workers();
         let mut disk_keys = std::collections::HashSet::with_capacity(list.len());
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut skipped_warm] = [0u64; 4];
 
         let mut compute_indices = Vec::new();
         let mut graphics_indices = Vec::new();
@@ -1160,10 +1211,10 @@ fn listed() {
                 let want_quad = p_new.graphics.is_some() && with_variant.contains(&p_new.key);
                 batch.push((p_new, want_quad));
                 if batch.len() >= LISTED_BATCH {
-                    flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+                    flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants, &mut skipped_warm);
                 }
             }
-            flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+            flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants, &mut skipped_warm);
         }
 
         // Only a catalog read whole (or absent) stands for the files: with one
@@ -1180,6 +1231,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            skipped_warm,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1316,6 +1368,7 @@ fn progress() {
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
+                    super::blobs::flush_soon();
                     super::pack::flush_soon();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1814,14 +1867,17 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
     super::blobs::save_created();
+    super::blobs::flush();
     super::pack::flush();
-    // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(
-        std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(PRELOAD_FLUSH_S),
-    );
-    let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
-        std::thread::sleep(Duration::from_millis(100));
+    if super::blobs::queued_writes() > 0 {
+        // The blobs are written by their own thread: until it has none left.
+        let limit = Duration::from_secs(
+            std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(PRELOAD_FLUSH_S),
+        );
+        let began = Instant::now();
+        while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");

@@ -120,8 +120,9 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed: the title gets nothing while the keys and pad buttons held
+    /// at the close are held (#1254).
+    swallow: CloseSwallow,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -251,16 +252,78 @@ fn nearest_sens_idx(sens: f32) -> usize {
         .map_or(4, |(i, _)| i)
 }
 
+/// The longest the title is kept from its input after the menu closes,
+/// whatever is still held (#1254).
+const CLOSE_SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// After the menu closes, the input that closed it (F10, B, Escape, the
+/// View + Menu chord) must not reach the title. Only the keys and pad
+/// buttons held at the first poll after the close are kept from it, each
+/// until it is let go, and none longer than [`CLOSE_SWALLOW_MAX`]. Sticks
+/// and triggers are not counted: a stick resting off centre (drift above
+/// the 0.25 of `PadState::pressed`) or a key the host reads as held forever
+/// used to keep every device from the title until the next start (#1254).
+#[derive(Default)]
+struct CloseSwallow {
+    /// Set by the close; the held set is read at the next poll.
+    armed: bool,
+    keys: Vec<u8>,
+    buttons: u32,
+    since: Option<Instant>,
+}
+
+impl CloseSwallow {
+    fn arm(&mut self) {
+        *self = CloseSwallow { armed: true, ..CloseSwallow::default() };
+    }
+
+    fn clear(&mut self) {
+        *self = CloseSwallow::default();
+    }
+
+    /// Whether the title is to get nothing from this poll: `keys` and
+    /// `buttons` are what the host holds now.
+    fn holds(&mut self, keys: &[u8], buttons: u32, now: Instant) -> bool {
+        if self.armed {
+            self.armed = false;
+            self.keys = keys.to_vec();
+            self.buttons = buttons;
+            self.since = Some(now);
+        }
+        let Some(since) = self.since else {
+            return false;
+        };
+        self.keys.retain(|k| keys.contains(k));
+        self.buttons &= buttons;
+        if self.keys.is_empty() && self.buttons == 0 {
+            self.clear();
+            return false;
+        }
+        if now.saturating_duration_since(since) >= CLOSE_SWALLOW_MAX {
+            tracing::warn!(
+                keys = ?self.keys,
+                buttons = format_args!("{:#06x}", self.buttons),
+                "settings menu: input still held {} ms after the close, handed back to the title",
+                CLOSE_SWALLOW_MAX.as_millis()
+            );
+            self.clear();
+            return false;
+        }
+        true
+    }
+}
+
 /// Legacy signature kept for callers/tests without raw key list.
 #[allow(dead_code)]
 pub fn input(held: u32, anything: bool) -> bool {
-    input_with_keys(held, anything, &[])
+    input_with_keys(held, anything, &[], 0)
 }
 
 /// The menu's share of a poll of the input: `held` actions, `anything` pressed,
-/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
+/// `raw_vks` (currently held keyboard virtual keys, for live key rebinding and
+/// the close) and `pad_buttons` (the host pads' buttons held, for the close).
 /// Returns true if the title is to get no input from this poll.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8], pad_buttons: u32) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -366,17 +429,13 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow = false;
+            s.menu.swallow.clear();
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
-        }
-        s.menu.swallow = false;
-        return false;
+        return s.menu.swallow.holds(raw_vks, pad_buttons, Instant::now());
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -411,7 +470,7 @@ pub(super) fn close(s: &mut State) {
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow.arm();
     overlay::hide();
 }
 
@@ -1252,4 +1311,65 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod close_swallow_tests {
+    use super::{CLOSE_SWALLOW_MAX, CloseSwallow};
+    use std::time::{Duration, Instant};
+
+    const F10: u8 = 0x79;
+    const B: u32 = 0x2000;
+
+    #[test]
+    fn nothing_held_at_the_close_keeps_nothing() {
+        let mut sw = CloseSwallow::default();
+        let t = Instant::now();
+        sw.arm();
+        assert!(!sw.holds(&[], 0, t));
+        assert!(!sw.holds(&[0x57], 0, t + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn the_closing_key_is_kept_until_let_go() {
+        let mut sw = CloseSwallow::default();
+        let t = Instant::now();
+        sw.arm();
+        assert!(sw.holds(&[F10], 0, t));
+        assert!(sw.holds(&[F10, 0x57], 0, t + Duration::from_millis(50)));
+        assert!(!sw.holds(&[0x57], 0, t + Duration::from_millis(60)));
+        // Pressed again later: no longer kept.
+        assert!(!sw.holds(&[F10], 0, t + Duration::from_millis(70)));
+    }
+
+    #[test]
+    fn the_closing_button_is_kept_until_let_go() {
+        let mut sw = CloseSwallow::default();
+        let t = Instant::now();
+        sw.arm();
+        assert!(sw.holds(&[], B, t));
+        assert!(sw.holds(&[], B, t + Duration::from_millis(30)));
+        assert!(!sw.holds(&[], 0, t + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn a_key_held_forever_is_handed_back_after_the_cap() {
+        let mut sw = CloseSwallow::default();
+        let t = Instant::now();
+        sw.arm();
+        assert!(sw.holds(&[0xFF - 1], 0, t));
+        assert!(sw.holds(&[0xFF - 1], 0, t + CLOSE_SWALLOW_MAX - Duration::from_millis(1)));
+        assert!(!sw.holds(&[0xFF - 1], 0, t + CLOSE_SWALLOW_MAX));
+        assert!(!sw.holds(&[0xFF - 1], 0, t + CLOSE_SWALLOW_MAX + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn a_reopen_clears_it() {
+        let mut sw = CloseSwallow::default();
+        let t = Instant::now();
+        sw.arm();
+        assert!(sw.holds(&[F10], 0, t));
+        sw.clear();
+        assert!(!sw.holds(&[F10], 0, t + Duration::from_millis(10)));
+    }
 }

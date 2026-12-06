@@ -694,7 +694,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 10] = [
+        // "Add-on from my account": the add-on's store id (see xstore).
+        ("owned_addon", "LARP_OWNED", |v| (v == "1").then_some("9PN4LLBR8RCH")),
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),

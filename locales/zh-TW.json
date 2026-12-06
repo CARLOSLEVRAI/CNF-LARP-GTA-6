@@ -434,6 +434,9 @@
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
         "status.upscaler_missing": "{0} 不可用：{1}。",
+        "look.section.addons": "附加內容",
+        "look.start.owned_addon.about": "如果你的 Xbox 帳戶擁有本遊戲的附加內容（商店 ID 9PN4LLBR8RCH）則開啟：其授權將與主機上一樣有效。下次啟動時生效。",
+        "look.start.owned_addon.label": "我帳戶中的附加內容",
         "status.waits_frame_reset": "等待遊戲幀重置。"
     }
 }

@@ -431,6 +431,9 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
+        "look.section.addons": "Complementos",
+        "look.start.owned_addon.about": "Ative se sua conta Xbox tem o complemento do jogo (id 9PN4LLBR8RCH): a licença fica válida, como no console. Vale a partir do próximo início.",
+        "look.start.owned_addon.label": "Complemento da minha conta",
         "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
     }
 }

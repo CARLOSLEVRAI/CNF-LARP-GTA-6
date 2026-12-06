@@ -432,6 +432,9 @@
         "status.taken_next_start": "Sonraki başlatmada uygulanır.",
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
+        "look.section.addons": "Eklentiler",
+        "look.start.owned_addon.about": "Xbox hesabın oyunun eklentisine sahipse aç (mağaza kimliği 9PN4LLBR8RCH): lisansı konsoldaki gibi geçerli olur. Bir sonraki başlatmada etkili olur.",
+        "look.start.owned_addon.label": "Hesabımdaki eklenti",
         "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor."
     }
 }

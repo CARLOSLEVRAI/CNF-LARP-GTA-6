@@ -431,6 +431,9 @@
         "status.taken_next_start": "Zadziała przy następnym uruchomieniu.",
         "status.texture_drop_inactive": "nieaktywne: wybór pasma gry nie jest zastąpiony w tej wersji",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
+        "look.section.addons": "Dodatki",
+        "look.start.owned_addon.about": "Włącz, jeśli Twoje konto Xbox ma dodatek do gry (id w sklepie 9PN4LLBR8RCH): jego licencja jest wtedy ważna, jak na konsoli. Działa od następnego startu.",
+        "look.start.owned_addon.label": "Dodatek z mojego konta",
         "status.waits_frame_reset": "Oczekuje na reset klatki gry."
     }
 }

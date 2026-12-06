@@ -432,6 +432,9 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
+        "look.section.addons": "Add-ons",
+        "look.start.owned_addon.about": "On if your Xbox account owns the game's add-on (store id 9PN4LLBR8RCH): its licence is then valid, as on your console. Takes effect at the next start.",
+        "look.start.owned_addon.label": "Add-on from my account",
         "status.waits_frame_reset": "Waits for the title's frame reset."
     }
 }

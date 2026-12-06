@@ -435,6 +435,9 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
+        "look.section.addons": "Erweiterungen",
+        "look.start.owned_addon.about": "Einschalten, wenn dein Xbox-Konto die Erweiterung des Spiels besitzt (Store-ID 9PN4LLBR8RCH): Ihre Lizenz ist dann gültig, wie auf deiner Konsole. Wirkt ab dem nächsten Start.",
+        "look.start.owned_addon.label": "Erweiterung aus meinem Konto",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
     }
 }

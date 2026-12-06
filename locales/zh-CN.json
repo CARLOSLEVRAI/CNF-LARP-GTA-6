@@ -435,6 +435,9 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
+        "look.section.addons": "附加内容",
+        "look.start.owned_addon.about": "如果你的 Xbox 账户拥有本游戏的附加内容（商店 ID 9PN4LLBR8RCH）则开启：其许可将与主机上一样有效。下次启动时生效。",
+        "look.start.owned_addon.label": "我账户中的附加内容",
         "status.waits_frame_reset": "等待游戏帧重置。"
     }
 }

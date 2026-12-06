@@ -435,6 +435,9 @@
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
+        "look.section.addons": "Extensions",
+        "look.start.owned_addon.about": "À activer si votre compte Xbox possède l'extension du jeu (id 9PN4LLBR8RCH) : sa licence est alors valide, comme sur votre console. Prend effet au prochain lancement.",
+        "look.start.owned_addon.label": "Extension de mon compte",
         "status.waits_frame_reset": "En attente de réinitialisation d'image du titre."
     }
 }

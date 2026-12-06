@@ -84,6 +84,11 @@ static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The draws and dispatches a frame dropped in the second just counted, as f32 bits.
 static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The draws and the frames of an interval added to the run's (the average is over frames).
+fn add_draws(sum: (u64, u64), draws: u64, frames: u32) -> (u64, u64) {
+    (sum.0 + draws, sum.1 + u64::from(frames))
+}
+
 /// The draws and dispatches the host dropped a frame, of the second just counted.
 pub(crate) fn dropped(per_frame: f64) {
     DROPPED.store((per_frame as f32).to_bits(), Ordering::Relaxed);
@@ -277,14 +282,14 @@ impl Recorder {
         let drawn = crate::draw::drawn();
         let (draws0, presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
-        let draws = if frames > 0 {
-            (drawn - draws0) / u64::from(frames)
-        } else {
-            0
-        };
+        let total = drawn.saturating_sub(draws0);
+        let draws = if frames > 0 { total / u64::from(frames) } else { 0 };
         self.counts = (drawn, presents, now, 0);
+        // The average is over the frames, not over the intervals: the draws and the frames of
+        // every interval are added, and divided when shown (an interval with few frames counts
+        // for few).
         if now >= WARM_MS && draws > 0 {
-            self.draws_sum = (self.draws_sum.0 + draws, self.draws_sum.1 + 1);
+            self.draws_sum = add_draws(self.draws_sum, total, frames);
         }
         Rates {
             draws,
@@ -1048,6 +1053,14 @@ pub(crate) mod tests {
         few.fps_history.truncate(1);
         few.cpu_history.clear();
         assert_eq!(tall(&few), tall(&sample_extra()));
+    }
+
+    /// The draws' average weighs each interval by its frames: 30 frames of 100 draws and 10 of
+    /// 300 average 150, not 200.
+    #[test]
+    fn average_draws_is_over_the_frames() {
+        let sum = add_draws(add_draws((0, 0), 3000, 30), 3000, 10);
+        assert_eq!(sum.0 / sum.1.max(1), 150);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written

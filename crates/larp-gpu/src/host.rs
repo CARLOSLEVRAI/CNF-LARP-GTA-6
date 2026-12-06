@@ -2016,6 +2016,12 @@ fn create() -> windows::core::Result<Host> {
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE); rdna2: no byte offset views"
             );
         }
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }

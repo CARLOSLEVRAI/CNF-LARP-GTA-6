@@ -9,7 +9,7 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 | Script | What it does |
 |---|---|
 | `Measure-Scene.ps1` | One run: starts larp, waits for the world, drives it with keys, captures presents with [PresentMon](https://github.com/GameTechDev/PresentMon), samples the picture, VRAM, RAM and CPU, closes the title, writes a summary. |
-| `Invoke-AB.ps1` | Several builds or settings ("arms"), interleaved over rounds, each run from the same cache state; then `Compare-Runs.ps1`. |
+| `Invoke-AB.ps1` | Several builds or settings ("arms"), interleaved over rounds, with a cache reset before each run; then `Compare-Runs.ps1`. |
 | `Compare-Runs.ps1` | Per-run table, per-arm means, and each arm's difference from the first, with differences under 5 % marked as noise. |
 | `RestrictedToken.cs` | Used by `-Restricted`: starts larp without administrator rights from an elevated shell. |
 | `analyze.py` | Optional, standalone (Python 3.10+, stdlib only): turns one run's summary, CSV and log into a redacted, schema-checked `report.json` + `summary.md`. |
@@ -86,10 +86,10 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Invoke-AB.ps1 -Config my-
 
 - **Interleaved:** round 1 runs `main, pr`, round 2 `pr, main`, and so on, so a slow first run, a warm-up or
   a thermal drift does not land on one arm.
-- **Same cache for every run** (`ResetCache`): the pipeline lists are restored and every pipeline blob or
-  shader translation written since the batch began is deleted before each run. Otherwise the first arm compiles
-  the scene's new pipelines and the second gets them for free, which looks like the second arm has fewer
-  hitches. The driver's own shader cache is not reset.
+- **Cache reset** (`ResetCache`): the three pipeline lists are restored and files created since the batch began
+  are removed before each run. Files that existed at the start are left in place even if a run rewrote them, so
+  use a dedicated `CacheDir` you can recreate; the driver's own shader cache and saves under `DataDir` are not
+  reset.
 - An arm can be the same build with other settings: give it the same `Larp` and its own `Env`.
 
 `Compare-Runs.ps1 -OutDir measure-out` can be run again at any time over the summaries.
@@ -97,10 +97,12 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Invoke-AB.ps1 -Config my-
 ## Reading the numbers
 
 - One machine, one scene: say both when you post numbers, and the settings (`Env`, console, resolution).
-- A difference under ~5 % in a mean over a few 5-minute runs is noise on one machine; the script marks it.
+- A difference under ~5 % in a mean over a few runs of this scripted scene is marked as noise. That is not a
+  universal threshold: separate runs of an unscripted scene can differ by 30 % or more (see #931); the scripted
+  scene and the interleaving are what make the 5 % useful here.
 - Hitch counts (frames over 500 ms) are small numbers that vary from run to run: compare them run by run.
-- A warm cache hides first-time costs and a cold one exaggerates them; `ResetCache` keeps every run at the
-  same point.
+- A warm cache hides first-time costs and a cold one exaggerates them; `ResetCache` keeps every run closer to the
+  same point, but a baseline file that larp rewrites stays changed.
 - `LARP_STALL_S=1` in `Env` makes larp log what its threads wait for in any stall of a second or more, which
   tells a pipeline compile (`PipelineWait` / `PipelineMake`) from something else.
 

@@ -445,7 +445,7 @@ fn ctl_label(row: ControlRow, english: &'static str) -> String {
         ControlRow::VehicleAutoCenter => "pretty.ctl.vehicle_auto_center",
         ControlRow::ResetDefaults => "pretty.ctl.preset",
         ControlRow::KeyboardDriving => return t("controls.keyboard_driving.label").to_owned(),
-        ControlRow::Bind(_) => return english.to_owned(),
+        ControlRow::Bind(_) | ControlRow::Profile => return english.to_owned(),
     };
     larp_core::i18n::lookup(&format!("{key}.label"))
         .unwrap_or(english)
@@ -461,7 +461,7 @@ fn ctl_about(row: ControlRow, english: &'static str) -> String {
         ControlRow::VehicleAutoCenter => "pretty.ctl.vehicle_auto_center",
         ControlRow::ResetDefaults => "pretty.ctl.preset",
         ControlRow::KeyboardDriving => return t("controls.about.keyboard_driving").to_owned(),
-        ControlRow::Bind(_) => return english.to_owned(),
+        ControlRow::Bind(_) | ControlRow::Profile => return english.to_owned(),
     };
     larp_core::i18n::lookup(&format!("{key}.about"))
         .unwrap_or(english)
@@ -779,7 +779,7 @@ fn default_index(row: Row) -> Option<usize> {
         Row::Ctl(ControlRow::InvertY | ControlRow::WheelInvert) => Some(0),
         Row::Ctl(ControlRow::VehicleAutoCenter) => Some(2),
         Row::Ctl(ControlRow::KeyboardDriving) => Some(0),
-        Row::Ctl(ControlRow::Bind(_) | ControlRow::ResetDefaults) => None,
+        Row::Ctl(ControlRow::Bind(_) | ControlRow::ResetDefaults | ControlRow::Profile) => None,
     }
 }
 

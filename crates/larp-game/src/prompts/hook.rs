@@ -88,6 +88,20 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// What the icon movie is redrawn as, set once with the hook; key caps
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
+/// Shown every movie the store hands over, whole, while the call lasts
+/// ([`watch`]); the loader reads the title's font from its font library.
+static WATCHER: OnceLock<fn(&[u8])> = OnceLock::new();
+/// Placed with no style: movies are only shown to the watcher, none redrawn.
+static WATCH_ONLY: AtomicBool = AtomicBool::new(false);
+/// The largest movie shown to the watcher: the title's font libraries are
+/// up to 6.6 MB (Series 1.0.2.1).
+const LARGEST_WATCHED_BYTES: usize = 32 << 20;
+
+/// Has `watcher` shown every movie the store hands over from now on (set
+/// once, before [`install`]).
+pub fn watch(watcher: fn(&[u8])) {
+    let _ = WATCHER.set(watcher);
+}
 
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
@@ -160,8 +174,9 @@ pub enum Refused {
 }
 
 /// Replaces the title's movie address pointer with [`movie_address`], which
-/// answers with the icon movie redrawn in `style`. The pointer is read and
-/// checked, and the title's functions kept, before it is written.
+/// answers with the icon movie redrawn in `style` (with no style, nothing
+/// is redrawn: movies are only shown to the [`watch`]er). The pointer is
+/// read and checked, and the title's functions kept, before it is written.
 ///
 /// # Safety
 ///
@@ -170,7 +185,7 @@ pub enum Refused {
 pub unsafe fn install(
     image: &LoadedImage,
     offsets: HookOffsets,
-    style: Style,
+    style: Option<Style>,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
@@ -193,7 +208,10 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    match style {
+        Some(style) => STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?,
+        None => WATCH_ONLY.store(true, Ordering::Relaxed),
+    }
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -223,6 +241,17 @@ impl<'a> InMemory<'a> {
             tag,
         })
     }
+}
+
+/// The address and length an address text names, for a movie of any size
+/// up to [`LARGEST_WATCHED_BYTES`].
+fn in_memory_any(text: &str) -> Option<(usize, usize)> {
+    let (fields, _) = text.strip_prefix("memory:$")?.split_once(':')?;
+    let mut fields = fields.split(',');
+    let address = usize::from_str_radix(fields.next()?, 16).ok()?;
+    let len: usize = fields.next()?.parse().ok()?;
+    (address != 0 && (gfx::HEADER_BYTES..=LARGEST_WATCHED_BYTES).contains(&len))
+        .then_some((address, len))
 }
 
 /// The address text for one of our movies, tagged with the name the movie
@@ -455,6 +484,17 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    if request == Request::HandedOver
+        && let Some(watcher) = WATCHER.get()
+        && let Some((address, len)) = in_memory_any(answer.as_str())
+    {
+        // SAFETY: the store has just read the movie into the bytes it names,
+        // readable for this call.
+        watcher(unsafe { std::slice::from_raw_parts(address as *const u8, len) });
+    }
+    if WATCH_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };

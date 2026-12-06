@@ -4,13 +4,18 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
-//! 3. Whether the main GPU has 8 GiB of video memory or less while the title still renders at
-//!    its default 4K output (no `resolution` chosen in `settings.ini` or `LARP_RESOLUTION`).
+//! 3. Whether the GPU the title runs on has 8 GiB of video memory or less while the title still
+//!    renders at its default 4K output. That GPU is the first hardware adapter in DXGI's
+//!    high-performance order (what `create_host_device` tries first), so a hybrid laptop's iGPU
+//!    does not hide its discrete card. A resolution counts as chosen when `LARP_RESOLUTION`,
+//!    `LARP_NATIVE_OUTPUT` or `LARP_NATIVE_SIZE` is set, or the title's own `settings.ini`
+//!    (the file the F10 menu writes, under `Config::load().data_dir`) has a non-default
+//!    `resolution`.
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check() {
+pub fn check(exe: &std::path::Path) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -36,27 +41,76 @@ pub fn check() {
     }
 
     // 3. Small video memory + default 4K output.
-    if let Some(gb) = low_vram_gb() {
-        if !resolution_chosen() {
-            eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
-        }
+    if let Some(gb) = low_vram_gb()
+        && !resolution_chosen(exe)
+    {
+        eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
     }
 }
 
-/// Video memory of the main hardware adapter, in whole GiB, when it is `LOW_VRAM_GIB` or less.
+/// Video memory of the GPU the title runs on, in whole GiB, when it is `LOW_VRAM_GIB` or less.
 #[cfg(windows)]
 fn low_vram_gb() -> Option<u64> {
+    is_low_vram(main_adapter_vram()?)
+}
+
+/// Dedicated video memory in bytes of the adapter the title will use.
+///
+/// Adapters are listed in DXGI's high-performance order (`IDXGIFactory6`, as the host device
+/// is created); without it, in enumeration order. See [`pick_vram`].
+#[cfg(windows)]
+fn main_adapter_vram() -> Option<u64> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
+    use windows::core::Interface;
+    let mut adapters: Vec<(bool, u64)> = Vec::new();
+    let mut add = |a: &IDXGIAdapter1| {
+        if let Ok(d) = unsafe { a.GetDesc1() } {
+            let software = d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            adapters.push((software, d.DedicatedVideoMemory as u64));
+        }
+    };
+    let by_preference;
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        // Adapter 0 is the one Windows prefers; skip software (WARP) adapters.
-        let desc = factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?;
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            return None;
+        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+            by_preference = true;
+            let mut i = 0;
+            while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                i,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                add(&a);
+                i += 1;
+            }
+        } else {
+            by_preference = false;
+            let mut i = 0;
+            while let Ok(a) = factory.EnumAdapters1(i) {
+                add(&a);
+                i += 1;
+            }
         }
-        is_low_vram(desc.DedicatedVideoMemory as u64)
+    }
+    pick_vram(&adapters, by_preference)
+}
+
+/// The video memory of the adapter the title runs on, from `(is_software, dedicated_bytes)`
+/// entries. Software adapters (WARP) never count. `in_preference_order`: the list comes in
+/// DXGI's high-performance order, so the first hardware adapter is the title's. Otherwise the
+/// order says nothing (an iGPU may come first), so the hardware adapter with the most video
+/// memory is taken.
+fn pick_vram(adapters: &[(bool, u64)], in_preference_order: bool) -> Option<u64> {
+    let mut hardware = adapters
+        .iter()
+        .filter(|(software, _)| !software)
+        .map(|&(_, bytes)| bytes);
+    if in_preference_order {
+        hardware.next()
+    } else {
+        hardware.max()
     }
 }
 
@@ -65,31 +119,35 @@ const LOW_VRAM_GIB: u64 = 8;
 
 /// `Some(whole GiB, rounded)` when `bytes` is a real but small amount of video memory.
 /// Integrated GPUs report a few hundred MiB here, so under 2 GiB is not advised on.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_low_vram(bytes: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     let gib = (bytes + GIB / 2) / GIB;
     (2..=LOW_VRAM_GIB).contains(&gib).then_some(gib)
 }
 
-/// True when the user already picked a resolution: `LARP_RESOLUTION`, or a non-default
-/// `resolution` in any `data/<title>/settings.ini`.
-fn resolution_chosen() -> bool {
-    if std::env::var_os("LARP_RESOLUTION").is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    let Some(data) = std::env::var_os("LARP_DATA_DIR") else {
-        return false;
-    };
-    let Ok(dirs) = std::fs::read_dir(data) else {
-        return false;
-    };
-    dirs.flatten().any(|d| {
-        std::fs::read_to_string(d.path().join("settings.ini"))
-            .is_ok_and(|text| ini_resolution_set(&text))
-    })
+/// True when the user already picked a resolution, in the environment or in the title's own
+/// settings file (the one the F10 menu writes, found as `run::menu_choices` finds it, so the
+/// default data directory is covered when `LARP_DATA_DIR` is unset).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolution_chosen(exe: &std::path::Path) -> bool {
+    let settings =
+        crate::run::title_settings_path(exe).and_then(|p| std::fs::read_to_string(p).ok());
+    resolution_chosen_in(|k| std::env::var(k).ok(), settings.as_deref())
+}
+
+/// [`resolution_chosen`] over an environment lookup and the settings file's text.
+/// `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` fix the output size too (`settings::env`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolution_chosen_in(env: impl Fn(&str) -> Option<String>, settings: Option<&str>) -> bool {
+    ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
+        .iter()
+        .any(|k| env(k).is_some_and(|v| !v.trim().is_empty()))
+        || settings.is_some_and(ini_resolution_set)
 }
 
 /// True when `text` has a `resolution = <value>` line whose value is not `default`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ini_resolution_set(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.split([';', '#']).next().unwrap_or("").trim();
@@ -102,7 +160,7 @@ fn ini_resolution_set(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn check() {}
+pub fn check(_exe: &std::path::Path) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -179,7 +237,10 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated};
+    use super::{
+        ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated, pick_vram,
+        resolution_chosen_in,
+    };
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -266,5 +327,34 @@ mod tests {
             "[picture]\nresolution = 1920x1080 ; mine\n"
         ));
         assert!(ini_resolution_set("Resolution=2560x1440"));
+    }
+
+    #[test]
+    fn hybrid_laptop_picks_the_title_adapter_not_the_igpu() {
+        let igpu = (false, 512 << 20);
+        let rtx = (false, 6 * GIB);
+        let warp = (true, 0);
+        // High-performance order: the discrete card first, the iGPU after.
+        assert_eq!(pick_vram(&[rtx, igpu, warp], true), Some(6 * GIB));
+        // Unordered fallback: the iGPU first must not hide the discrete card.
+        assert_eq!(pick_vram(&[igpu, rtx, warp], false), Some(6 * GIB));
+        // Software adapters never count, in either mode.
+        assert_eq!(pick_vram(&[warp], true), None);
+        assert_eq!(pick_vram(&[warp, igpu], false), Some(512 << 20));
+        assert_eq!(pick_vram(&[], true), None);
+    }
+
+    #[test]
+    fn resolution_chosen_from_env_or_title_settings() {
+        let none = |_: &str| None;
+        assert!(!resolution_chosen_in(none, None));
+        assert!(!resolution_chosen_in(none, Some("resolution = default\n")));
+        assert!(resolution_chosen_in(none, Some("resolution = 1920x1080\n")));
+        for var in ["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"] {
+            let env = |k: &str| (k == var).then(|| "1920x1080".to_string());
+            assert!(resolution_chosen_in(env, None), "{var}");
+            let blank = |k: &str| (k == var).then(|| " ".to_string());
+            assert!(!resolution_chosen_in(blank, None), "{var} blank");
+        }
     }
 }

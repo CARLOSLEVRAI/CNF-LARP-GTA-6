@@ -50,7 +50,7 @@ pub(crate) fn report(frames: f64, classes: &[u64]) {
         return;
     }
     let [watch_calls, requested_copies, copy_commands, copied_bytes] = COUNTS.take(classes);
-    let memory = crate::cardmem::figures();
+    let memory = crate::cardmem::last_figures();
     tracing::info!(
         frames,
         watch_calls,

@@ -216,7 +216,33 @@ static HELD_LOGS: AtomicU32 = AtomicU32::new(0);
 /// The settings block the title last handed its own apply: the one block of
 /// the title's we know is real. A menu change is copied from it, not from the
 /// manager's `current_at` offset, which is reversed for another build.
-static LAST_BLOCK: AtomicUsize = AtomicUsize::new(0);
+///
+/// Held as a copy, never as the address. The hook's contract only says the
+/// title is about to read the block on that thread; nothing promises the
+/// allocation outlives the call, and a later `asking()` dereferencing the
+/// address would be a use-after-return if the block is a temporary. Copying
+/// the bytes while the pointer is known valid keeps the snapshot and drops the
+/// question.
+static LAST_BLOCK: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Copy the title's block while its pointer is valid, so it is ours from here.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, readable
+/// for the duration of this call.
+unsafe fn remember_block(block: *const u8) {
+    // SAFETY: the caller's block, BLOCK_SIZE bytes, readable now.
+    let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) };
+    if let Ok(mut last) = LAST_BLOCK.lock() {
+        last.clear();
+        last.extend_from_slice(bytes);
+    }
+}
+
+/// The snapshot, or empty if the title has not handed us a block yet.
+fn last_block() -> Vec<u8> {
+    LAST_BLOCK.lock().map(|last| last.clone()).unwrap_or_default()
+}
 
 /// The menu queued one of the title's fields.
 pub(crate) fn bypass_flags() {
@@ -920,9 +946,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
-    LAST_BLOCK.store(block as usize, Ordering::Release);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    // Taken under the state lock, in the same order `asking()` takes them, and
+    // copied here where the pointer is promised valid.
+    // SAFETY: the caller's block, as this function documents.
+    unsafe { remember_block(block.cast_const()) };
     let first = !s.applied;
     s.applied = true;
     let external_upscaler = larp_gpu::dlss::external_active();
@@ -1047,16 +1076,21 @@ pub unsafe fn asking(manager: usize) {
     let block = copy.as_mut_ptr().cast::<u8>();
     // The block the title applied last is the real one; `current_at` is an
     // offset reversed for another build, so it is only the fallback.
-    let last = LAST_BLOCK.load(Ordering::Acquire);
-    let base = if last != 0 {
-        last as *const u8
+    // SAFETY: our own allocation, BLOCK_SIZE bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(block, BLOCK_SIZE) };
+    let snapshot = last_block();
+    if snapshot.len() == BLOCK_SIZE {
+        dst.copy_from_slice(&snapshot);
     } else {
-        (manager + m.current_at) as *const u8
+        // SAFETY: the manager's current block; copied out whole into ours.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (manager + m.current_at) as *const u8,
+                block,
+                BLOCK_SIZE,
+            )
+        };
     };
-    // SAFETY: either the block the title handed its own apply (BLOCK_SIZE
-    // bytes, as `applying` documents) or the manager's current block; copied
-    // out whole into ours.
-    unsafe { std::ptr::copy_nonoverlapping(base, block, BLOCK_SIZE) };
     let mut given = Vec::new();
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
@@ -1127,7 +1161,7 @@ fn thread() -> String {
 mod tests {
     use larp_game::settings::{SETTINGS, Target, size_of};
 
-    use super::{effective_block_value, held, legacy_ui_size, parse};
+    use super::{effective_block_value, held, last_block, legacy_ui_size, parse, remember_block};
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1200,4 +1234,24 @@ mod tests {
         assert!(!held(true, &bypass), "the queued change is not held");
         assert!(held(true, &bypass), "and the token is gone after it");
     }
+    /// The remembered block must be a copy, not the address: the title's block
+    /// need not outlive the apply call, so freeing the source has to leave the
+    /// snapshot intact and readable.
+    #[test]
+    fn the_remembered_block_is_owned_and_outlives_its_source() {
+        let mut source = vec![0u8; super::BLOCK_SIZE];
+        source[0] = 0xAB;
+        source[super::BLOCK_SIZE - 1] = 0xCD;
+        // SAFETY: `source` is BLOCK_SIZE bytes and alive across the call.
+        unsafe { remember_block(source.as_ptr()) };
+        let address = source.as_ptr() as usize;
+        drop(source); // as if the title had handed us a temporary
+        std::hint::black_box(address);
+
+        let snapshot = last_block();
+        assert_eq!(snapshot.len(), super::BLOCK_SIZE);
+        assert_eq!(snapshot[0], 0xAB);
+        assert_eq!(snapshot[super::BLOCK_SIZE - 1], 0xCD);
+    }
 }
+

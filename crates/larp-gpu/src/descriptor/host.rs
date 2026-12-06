@@ -2009,6 +2009,10 @@ impl HostHeap {
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
+                self.view_null_kind[index as usize].store(
+                    normalized_null_kind(wanted),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER

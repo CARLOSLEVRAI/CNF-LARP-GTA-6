@@ -134,7 +134,7 @@
     "look.start.panel_pipelines.label": "Pipelines",
     "look.start.panel_pools.about": "The card's memory by what the layer keeps in it (medium panel). Applied at once.",
     "look.start.panel_pools.label": "Video memory by use",
-    "look.start.panel_scale.about": "How large the panels and their letters are. The medium panel at 100 % is as tall as the screen takes; less makes it smaller. Applied at once.",
+    "look.start.panel_scale.about": "How large the panels and their letters are. The medium panel is as tall as the screen takes at 150 %; at 100 % it is two thirds of that, less makes it smaller. Applied at once.",
     "look.start.panel_scale.label": "Panels size",
     "look.start.panel_shown.about": "The performance panel shown now: off, small, medium or large. F9 changes it too.",
     "look.start.panel_shown.label": "Panel shown",

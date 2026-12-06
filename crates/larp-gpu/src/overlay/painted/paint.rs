@@ -2,7 +2,7 @@
 
 use super::sensors;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Snapshot {
     pub(super) fps: f64,
     pub(super) frame_ms: f64,

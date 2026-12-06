@@ -134,7 +134,7 @@
     "look.start.panel_pipelines.label": "Pipelines",
     "look.start.panel_pools.about": "Der Speicher der Grafikkarte nach dem, was die Schicht darin hält (mittlere Anzeige). Wird sofort angewendet.",
     "look.start.panel_pools.label": "Videospeicher nach Nutzung",
-    "look.start.panel_scale.about": "Wie groß die Anzeigen und ihre Schrift sind. Die mittlere Anzeige ist bei 100 % so hoch, wie der Bildschirm erlaubt; weniger macht sie kleiner. Wird sofort angewendet.",
+    "look.start.panel_scale.about": "Wie groß die Anzeigen und ihre Schrift sind. Die mittlere Anzeige ist bei 150 % so hoch, wie der Bildschirm erlaubt; bei 100 % zwei Drittel davon, weniger macht sie kleiner. Wird sofort angewendet.",
     "look.start.panel_scale.label": "Größe der Anzeigen",
     "look.start.panel_shown.about": "Die jetzt angezeigte Leistungsanzeige: aus, klein, mittel oder groß. F9 ändert sie ebenfalls.",
     "look.start.panel_shown.label": "Angezeigte Anzeige",

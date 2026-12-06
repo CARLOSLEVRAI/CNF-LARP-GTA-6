@@ -25,7 +25,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -201,6 +201,26 @@ fn effective_block_value(
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Give the queued change at the next update even if the manager's pending or
+/// restart flags read as set: the menu sets it when it queues a change. Those
+/// flags are read at offsets reversed for one build of the title, and a build
+/// laid out differently reads unrelated bytes, so a misread flag held every
+/// live change (it was given only at the next start, from the file).
+static BYPASS: AtomicBool = AtomicBool::new(false);
+
+/// The first few times a change was held by those flags, for the log.
+static HELD_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// The settings block the title last handed its own apply: the one block of
+/// the title's we know is real. A menu change is copied from it, not from the
+/// manager's `current_at` offset, which is reversed for another build.
+static LAST_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// The menu queued one of the title's fields.
+pub(crate) fn bypass_flags() {
+    BYPASS.store(true, Ordering::Release);
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -890,6 +910,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    LAST_BLOCK.store(block as usize, Ordering::Release);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
@@ -980,23 +1001,49 @@ pub unsafe fn asking(manager: usize) {
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-    let busy = unsafe {
-        ((manager + m.pending_flag_at) as *const u8).read() != 0
-            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    let (pending, restart) = unsafe {
+        (
+            ((manager + m.pending_flag_at) as *const u8).read(),
+            ((manager + m.restart_flag_at) as *const u8).read(),
+        )
     };
-    if busy {
+    let busy = pending != 0 || restart != 0;
+    // A change the menu made is given anyway: those offsets are for one build
+    // of the title, and a build laid out differently reads unrelated bytes.
+    if busy && !BYPASS.swap(false, Ordering::AcqRel) {
         #[cfg(feature = "diagnostics")]
         count::held();
+        if HELD_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+            tracing::info!(
+                pending,
+                restart,
+                "settings: a change waits, and the manager's flags read as set (pending={pending} restart={restart})"
+            );
+        }
         return;
+    }
+    if busy {
+        tracing::info!(
+            pending,
+            restart,
+            "settings: the manager's flags read as set, but the change is given anyway (pending={pending} restart={restart})"
+        );
     }
     // Aligned as the title's own blocks; a copy the title only reads.
     let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
-    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
-    // on this thread (by the apply).
-    unsafe {
-        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    // The block the title applied last is the real one; `current_at` is an
+    // offset reversed for another build, so it is only the fallback.
+    let last = LAST_BLOCK.load(Ordering::Acquire);
+    let base = if last != 0 {
+        last as *const u8
+    } else {
+        (manager + m.current_at) as *const u8
     };
+    // SAFETY: either the block the title handed its own apply (BLOCK_SIZE
+    // bytes, as `applying` documents) or the manager's current block; copied
+    // out whole into ours.
+    unsafe { std::ptr::copy_nonoverlapping(base, block, BLOCK_SIZE) };
     let mut given = Vec::new();
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();

@@ -755,6 +755,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            super::bypass_flags();
             if w == When::Now {
                 "at once"
             } else {

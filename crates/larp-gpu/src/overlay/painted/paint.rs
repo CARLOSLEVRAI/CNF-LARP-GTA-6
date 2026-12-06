@@ -8,6 +8,8 @@ pub(super) struct Snapshot {
     pub(super) frame_ms: f64,
     pub(super) gpu_ms: f64,
     pub(super) gpu_pct: u32,
+    /// Whether the card's busy share is known (it is not, at times: the panels show a dash).
+    pub(super) gpu_known: bool,
     pub(super) submit_ms: f64,
     /// Of a frame, the ms the title slept for Reflex and the ms of the present.
     pub(super) sleep_ms: f64,

@@ -290,7 +290,7 @@ impl Recorder {
     }
 
     /// larp's own figures for the medium panel.
-    fn extra(&self) -> medium::Extra {
+    fn extra(&self, groups: Option<[[u64; 4]; 2]>) -> medium::Extra {
         let mut slowest: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
         slowest.sort_by(|a, b| b.total_cmp(a));
         let low = |share: f32| {
@@ -312,7 +312,7 @@ impl Recorder {
             ram_process: crate::host::private_resident(),
             ..Default::default()
         };
-        if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+        if let Some(g) = groups {
             let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
             e.vram = Some((g[0][1], target, g[0][0]));
             if g[1][1] >= 1 << 29 {
@@ -351,12 +351,18 @@ impl Recorder {
     /// What the small panel is drawn from: the rate, the frame time, the 1 % low and the rate
     /// frame generation shows, with none of the queries (card, memory) the others need.
     fn small_snapshot(&self, rates: &Rates) -> Snapshot {
+        // The 1 % low (a copy and a sort of the minute) only where the detail shows it.
+        let detail = super::panels::shows(super::panels::Part::SmallDetail);
         let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        minute.sort_by(f32::total_cmp);
-        let p99 = minute
-            .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0.0);
+        let counted = minute.len() >= LOWS_LEAST;
+        let mut p99 = 0.0;
+        if detail {
+            minute.sort_by(f32::total_cmp);
+            p99 = minute
+                .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0.0);
+        }
         let (times, _, amd, streamline) = super::perf::generation();
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         let Rates { title, screen, .. } = *rates;
@@ -373,13 +379,13 @@ impl Recorder {
             } else {
                 title
             },
-            counted: minute.len() >= LOWS_LEAST,
+            counted,
             height: output().1,
             ..Default::default()
         }
     }
 
-    fn snapshot(&self, now: f64, rates: &Rates, busy: f32) -> Snapshot {
+    fn snapshot(&self, now: f64, rates: &Rates, busy: f32, groups: Option<[[u64; 4]; 2]>) -> Snapshot {
         let Rates { draws, title, screen } = *rates;
 
         let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
@@ -434,9 +440,7 @@ impl Recorder {
         );
         let (w, h) = output();
         let host = crate::host::host();
-        let vram = host
-            .and_then(|h| h.video_memory_groups())
-            .map(|g| (g[0][1], g[0][0]));
+        let vram = groups.map(|g| (g[0][1], g[0][0]));
         let (gpu_name, dedicated) = host.and_then(|h| h.adapter_name()).unzip();
         let p99 = over(0.01);
         Snapshot {
@@ -539,15 +543,17 @@ fn paint_loop(from: Receiver<Ask>) {
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
         }
+        // The card's memory asked once for the figures and the extras.
+        let groups = if size == Size::Small { None } else { crate::host::host().and_then(|h| h.video_memory_groups()) };
         let mut s = if size == Size::Small {
             frozen.small_snapshot(&rates)
         } else {
-            frozen.snapshot(now, &rates, busy)
+            frozen.snapshot(now, &rates, busy, groups)
         };
         let mut extra = medium::Extra::default();
         // (The small panel shows the rate alone: none of the sensors and queries of the others.)
         if size != Size::Small {
-            extra = frozen.extra();
+            extra = frozen.extra(groups);
         }
         // The processor's and the memory's figures only where a part that shows them does (the
         // medium panel with those parts hidden asks for none); the others keep them.
@@ -817,7 +823,7 @@ pub(crate) mod tests {
         r.counts = (0, 0, at - 500.0, 30);
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         let rates = r.rates(at, 60);
-        let mut s = r.snapshot(at, &rates, 87.0);
+        let mut s = r.snapshot(at, &rates, 87.0, None);
         s.draws = 6400;
         s.draws_avg = 6100;
         s.gpu_ms = 12.4;
@@ -929,10 +935,10 @@ pub(crate) mod tests {
     /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
     #[test]
     fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, &Rates::default(), 0.0).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, &Rates::default(), 0.0).counted);
-        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, &Rates::default(), 0.0).counted);
-        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, &Rates::default(), 0.0).counted);
+        assert!(!recorder_with(0).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
+        assert!(!recorder_with(1).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
+        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
+        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written

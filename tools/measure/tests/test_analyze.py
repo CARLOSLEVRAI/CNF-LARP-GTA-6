@@ -135,7 +135,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertAlmostEqual(report["capture"]["seconds"], 300.0, places=3)
 
     def test_legacy_timeinms_axis(self):
-        csv_text = support.make_csv([500.0] * 600, header=support.CSV_HEADER)
+        csv_text = support.make_csv([500.0] * 600, header=support.CSV_HEADER_LEGACY)
         error, _, times = analyze.parse_csv_text(csv_text)
         self.assertIsNone(error)
         self.assertAlmostEqual(times[-1] - times[0], 300.0, places=6)
@@ -481,6 +481,11 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("crash", report["flags"])
         self.assertIn("report_serialization_failed", report["flags"])
+
+    def test_unexpected_exception_is_inconclusive(self):
+        from unittest import mock
+        with mock.patch.object(analyze, "_run", side_effect=RuntimeError("boom")):
+            self.assertEqual(analyze.main(["--summary", "missing.summary.json"]), 2)
 
     # -- schema ---------------------------------------------------------------------
 

@@ -730,7 +730,7 @@ def _sibling(summary_path: Path, suffix: str) -> Path:
     return summary_path.with_name(name + suffix)
 
 
-def main(argv: list[str]) -> int:
+def _run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="analyze.py",
         description=(
@@ -867,6 +867,17 @@ def main(argv: list[str]) -> int:
     except OSError:
         pass
     return EXIT_FOR_STATUS[status]
+
+
+def main(argv: list[str]) -> int:
+    """Run the analyzer; an unexpected exception is inconclusive (2), not fail."""
+    try:
+        return _run(argv)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never report a tool crash as a failed capture
+        print(f"analyze.py: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_INCONCLUSIVE
 
 
 if __name__ == "__main__":

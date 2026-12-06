@@ -47,10 +47,13 @@ GOOD_LOG = (
     "2026-12-06T12:05:00Z INFO title exited with 0\n"
 )
 
-CSV_HEADER = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,TimeInMs"
+CSV_HEADER_LEGACY = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,TimeInMs"
 CSV_HEADER_V2 = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,CPUStartTime"
 CSV_HEADER_V1 = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents,TimeInSeconds"
 CSV_HEADER_NO_TIME = "Application,ProcessID,SwapChainAddress,PresentMode,MsBetweenPresents"
+# Current PresentMon 2.x default: the tests should not model the legacy shape
+# as the common case.
+CSV_HEADER = CSV_HEADER_V2
 
 
 # ---------------------------------------------------------------------------

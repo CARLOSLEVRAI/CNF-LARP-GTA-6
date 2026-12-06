@@ -293,7 +293,7 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
@@ -378,11 +378,11 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     record_on(list, &[], barriers);
 }
 
-/// One `Barrier` call of a global copy sync (`SYNC_ALL` -> `SYNC_COPY`,
-/// `ACCESS_COMMON` -> `ACCESS_COMMON`; D3D12 refuses `[ACCESS_COMMON,
-/// ACCESS_COPY_SOURCE]`) into `list`, a list of the layer's own.
+/// One `Barrier` call of a global copy sync (`Wait::CopyBefore`: `SYNC_ALL` ->
+/// `SYNC_COPY`, `ACCESS_COMMON` -> `ACCESS_COMMON`) into `list`, a list of the
+/// layer's own.
 pub(crate) fn record_copy_sync(list: &ID3D12GraphicsCommandList) {
-    record_on(list, &[Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
+    record_on(list, &[Wait::CopyBefore.global()], &[]);
 }
 
 fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {

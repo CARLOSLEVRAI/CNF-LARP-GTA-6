@@ -535,9 +535,9 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             let (l_label, r_label) = (tr("panel.draw_calls"), tr("panel.dropped_calls"));
             let wide = |sz: f32, weight: i32, t: &str| c.measure(sz * k, weight, t) / k;
             let need = wide(fs, 400, l_label) + 6.0 + wide(vs, 600, &draws)
-                + wide(fs, 400, r_label) + 6.0 + wide(vs, 600, &dropped);
+                + wide(fs, 400, r_label) + 6.0 + wide(vs, 600, &dropped) + 12.0;
             let room = right - pad - 12.0;
-            let f = if need > room { (room / need).max(0.6) } else { 1.0 };
+            let f = if need > room { (room / need).max(0.35) } else { 1.0 };
             let a = text(&mut c, pad, y, fs * f, 400, O_LABEL, Align::Left, l_label);
             text(&mut c, pad + a + 6.0, y, vs * f, 600, O_WHITE, Align::Left, &draws);
             let tint = if s.skipped > 0 { O_AMBER } else { O_WHITE };

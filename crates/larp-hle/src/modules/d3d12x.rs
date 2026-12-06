@@ -47,6 +47,7 @@ pub use larp_gpu::pipeline::{
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
+pub use larp_gpu::cache_clean;
 pub use larp_gpu::shader_replace;
 
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)

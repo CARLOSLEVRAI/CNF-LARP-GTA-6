@@ -10,7 +10,9 @@
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1965,7 +1967,14 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    if on_map {
+    if on_map && crate::mapmouse::wheel_only() {
+        // `LARP_MAP_MOUSE=wheel`: the mouse stays captured on the map; only the
+        // wheel goes to it (zoom), the rest is handled as in play.
+        if message == wm::WM_MOUSEWHEEL {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            return false;
+        }
+    } else if on_map {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
@@ -2663,6 +2672,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_y = stronger(left_y, my);
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
+        (0.0, 0.0)
+    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)

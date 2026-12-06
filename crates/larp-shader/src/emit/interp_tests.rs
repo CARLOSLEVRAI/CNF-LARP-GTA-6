@@ -112,9 +112,11 @@ fn with_op_sel(op_sel: u8) -> Vec<u8> {
 /// 1264 bytes either way - so the interpolation is being eliminated rather than
 /// lowered, and the `op_sel` comparison says nothing about the fix yet. The
 /// decoded fields are right (`opsel=0b1000` reaches `write_half`'s own test),
-/// so what is missing is in the declaration: the export is not consuming the
-/// interpolated value. That is the next thing to find, and until it is found
-/// this is not the check review asked for.
+/// so what is missing is in the declaration or in the lowering this program
+/// reaches: an export alone does change the module (1324 -> 1264 bytes) and
+/// adding the interpolation changes it no further, so the exported register is
+/// read without the interpolated value. That is the next thing to find, and
+/// until it is found this is not the check review asked for.
 #[ignore = "the synthetic pixel program eliminates its interpolation; see the comment"]
 #[test]
 fn the_op_sel_half_reaches_the_emitted_code() {

@@ -7924,6 +7924,18 @@ impl<'a> Lower<'a> {
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
+        // SCC of a mask operation read as data (`s_cselect_b32 s, -1, 0` after
+        // `s_and_b32 m, cmp, exec`: a spin-wait's "some lane is not done yet"):
+        // whether some lane of the console wave has its bit ([`Self::scc_some`]), the
+        // same value in every lane, so what is made of it is a plain scalar.
+        if self.mask_data == MaskData::Console
+            && self.x.st.scc_some.contains_key(&v)
+            && matches!(self.vals.get(&v), Some(Val::Missing(_)) | None)
+        {
+            let x = self.scc_some(v)?;
+            self.vals.insert(v, Val::Bit(x));
+            return Ok(x);
+        }
         match self.get(v)? {
             Val::Bit(x) => Ok(x),
             _ => Err("SCC without a value"),

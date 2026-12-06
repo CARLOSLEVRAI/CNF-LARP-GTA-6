@@ -2,24 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use std::sync::OnceLock;
-
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
-
-/// Whether the vkd3d-proton 2 GiB buffer-offset clamp is enabled.
-/// Default: `true`. Set `LARP_OFFSET_CLAMP=0` (or `off`/`false`/`no`) on native
-/// Windows D3D12 drivers to omit the `UMin` clamp on raw/typed buffer offsets.
-pub fn offset_clamp_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("LARP_OFFSET_CLAMP") {
-        Ok(val) => !matches!(
-            val.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        ),
-        Err(_) => true,
-    })
-}
 
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
@@ -487,7 +471,7 @@ impl Shader {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 if offset_clamp_enabled() => {
+            139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;

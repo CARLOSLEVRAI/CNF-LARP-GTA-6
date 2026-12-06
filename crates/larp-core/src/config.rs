@@ -25,9 +25,11 @@ impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
+        let game_dir = env_path("LARP_GAME_DIR");
+        let cache_dir = resolve_cache_dir(env_path("LARP_CACHE_DIR"), game_dir.as_deref())?;
+        tracing::info!(cache_dir = %cache_dir.display(), "cache directory resolved");
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+        Ok(Config { game_dir, cache_dir, data_dir })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -81,6 +83,46 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn resolve_cache_dir(explicit: Option<PathBuf>, game_dir: Option<&Path>) -> Result<PathBuf> {
+    match explicit {
+        Some(path) => Ok(path),
+        None => default_cache_dir(game_dir),
+    }
+}
+
+/// The default derived-data root. On Windows, prefer a sibling of the configured
+/// game directory; if that location cannot be created, retain the per-user fallback.
+fn default_cache_dir(game_dir: Option<&Path>) -> Result<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = game_dir;
+
+    #[cfg(windows)]
+    if let Some(game_dir) = game_dir.filter(|p| p.is_dir())
+        && let Some(candidate) = game_cache_dir(game_dir)
+    {
+        match cache_dir_at(&candidate) {
+            Ok(path) => return Ok(path),
+            Err(error) => tracing::warn!(
+                game_dir = %game_dir.display(),
+                cache_dir = %candidate.display(),
+                %error,
+                "game-volume cache is unavailable; using the per-user cache"
+            ),
+        }
+    }
+
+    default_dir("cache")
+}
+
+/// A cache sibling named after the game directory, outside the game files.
+#[cfg(windows)]
+fn game_cache_dir(game_dir: &Path) -> Option<PathBuf> {
+    // Resolve junctions/symlinks so the sibling cache follows the volume that actually holds the game.
+    let game_dir = std::fs::canonicalize(game_dir).ok()?;
+    let name = game_dir.file_name()?.to_string_lossy();
+    Some(game_dir.with_file_name(format!("{name}.larp-cache")))
+}
+
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -97,6 +139,38 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn an_explicit_cache_directory_wins_over_the_game_volume_default() {
+        let explicit = PathBuf::from(r"E:\LarpCache");
+        assert_eq!(resolve_cache_dir(Some(explicit.clone()), None).unwrap(), explicit);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_default_game_cache_is_a_sibling_on_the_game_volume() {
+        let root = scratch("game-volume");
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).expect("the game folder");
+        let expected = game.with_file_name("Game.larp-cache");
+        let cache = default_cache_dir(Some(&game)).expect("a writable sibling cache");
+        assert_eq!(cache, std::fs::canonicalize(&expected).unwrap());
+        assert!(cache.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unwritable_game_volume_cache_falls_back_to_the_user_cache() {
+        let root = scratch("game-volume-refused");
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).expect("the game folder");
+        let blocked = game.with_file_name("Game.larp-cache");
+        std::fs::write(&blocked, b"not a directory").expect("the blocking file");
+        let cache = default_cache_dir(Some(&game)).expect("the per-user fallback");
+        assert_eq!(cache, default_dir("cache").unwrap());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

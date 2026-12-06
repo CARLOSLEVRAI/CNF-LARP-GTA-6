@@ -3,8 +3,26 @@ setlocal
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
-set "PIPELINES=%LARP_ROOT%\cache\pipelines"
-if not "%LARP_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
+if not defined LARP_GAME_DIR if exist "%LARP_ROOT%\game-dir.txt" set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
+set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+set "CACHE=%LARP_CACHE_DIR%"
+if defined CACHE goto :cache_ready
+if not defined LARP_GAME_DIR goto :user_cache
+if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+for %%I in ("%LARP_GAME_DIR%") do set "CACHE=%%~dpI%%~nxI.larp-cache"
+if exist "%CACHE%\pipelines" goto :cache_ready
+:user_cache
+set "CACHE=%LOCALAPPDATA%\larp\cache"
+:cache_ready
+set "PIPELINES=%CACHE%\pipelines"
+if defined LARP_PIPELINE_CACHE_DIR set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
+if not exist "%PIPELINES%" (
+    echo ERROR: Pipeline cache folder not found:
+    echo   %PIPELINES%
+    echo Launch Larp once normally before adding a Defender exclusion.
+    pause
+    exit /b 1
+)
 
 net session >nul 2>&1
 if errorlevel 1 (

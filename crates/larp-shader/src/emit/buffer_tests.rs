@@ -732,8 +732,8 @@ mod gpu {
 
     /// `v_cvt_pkrtz_f16_f32` lowered via hardware `dx.op.legacyF32ToF16`
     /// matches the software `f16_bits(f, true)` path bit for bit across zero,
-    /// signed zero, rounding boundaries, overflow, infinities, and subnormals
-    /// on both the host GPU and WARP.
+    /// signed zero, rounding boundaries, overflow, infinities, subnormals, and
+    /// quiet/signaling NaNs with multiple payloads on both the host GPU and WARP.
     #[test]
     fn hw_rtz_f16_matches_software_bit_for_bit() {
         // VOP2: v_cvt_pkrtz_f16_f32 v0, v1, v2 (opcode 0x2f, vdst=0, vsrc1=2, src0=v1).
@@ -758,6 +758,10 @@ mod gpu {
             [0x7F80_0000, 0xFF80_0000, 0, 0], // (+Inf, -Inf) -> 0x7c00, 0xfc00
             [0x3800_0000, 0x3380_0000, 0, 0], // f16 subnormals 2^-15 (0x0200), 2^-24 (0x0001)
             [0x0000_0001, 0x8000_0001, 0, 0], // ±f32 denormals -> +0.0, -0.0
+            [0x7FC0_0000, 0xFFC0_0000, 0, 0], // canonical ±qNaN -> 0x7e00, 0xfe00
+            [0x7FD5_4000, 0xFFEA_A000, 0, 0], // ±qNaN with non-zero top payload bits
+            [0x7F80_2000, 0xFFBF_E000, 0, 0], // ±sNaN with top payload bits (must quiet + keep payload)
+            [0x7F80_0001, 0xFF80_0001, 0, 0], // ±sNaN with only low payload bits -> 0x7e00, 0xfe00
         ];
         let mut sw_results: Vec<(String, [u32; 4], u32)> = Vec::new();
         run_cases(&sw_shader, cases, |backend, case, got| {

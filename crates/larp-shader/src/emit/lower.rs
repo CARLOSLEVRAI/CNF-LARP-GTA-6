@@ -1985,8 +1985,9 @@ pub fn set_host_max_wave(lanes: u32) {
 }
 
 /// Records whether the host D3D12 driver's `dx.op.legacyF32ToF16` rounds
-/// toward zero (NVIDIA and AMD), letting RTZ f32-to-f16 conversions lower to
-/// a single hardware instruction instead of ~30 bitwise instructions.
+/// toward zero (NVIDIA), letting RTZ f32-to-f16 conversions lower to a
+/// hardware instruction with a small NaN payload fixup instead of the full
+/// ~30-instruction software path.
 pub fn set_host_hw_f16_rtz(on: bool) {
     HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -4845,10 +4846,14 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        // On NVIDIA and AMD, D3D12 `dx.op.legacyF32ToF16` rounds toward zero
-        // (single hardware `F2F.F16.F32.RZ` / `v_cvt_pkrtz_f16_f32`).
+        // On NVIDIA, D3D12 `dx.op.legacyF32ToF16` rounds toward zero in a
+        // single hardware `F2F.F16.F32.RZ` instruction, matching `f16_bits`
+        // for all non-NaN inputs (zeros, normals, RTZ rounding boundaries,
+        // overflow to ±65504, infinities, f16 subnormals, and f32 denormals).
+        // Because NVIDIA canonicalizes NaNs to `0x7fff`, preserve RDNA2's
+        // sign and quieted top payload bits when `f` is NaN.
         if rtz && host_uses_hw_f16_rtz() {
-            return self.s.op(
+            let hw = self.s.op(
                 c,
                 "legacyF32ToF16",
                 Attr::ReadNone,
@@ -4856,6 +4861,23 @@ impl<'a> Lower<'a> {
                 130,
                 &[f],
             );
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16, sign_mask, low10, quiet) = (
+                k(self, 13),
+                k(self, 16),
+                k(self, 0x8000),
+                k(self, 0x3FF),
+                k(self, 0x7E00),
+            );
+            let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+            let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+            let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
+            let payload = self.s.m.bin(c, Bin::LShr, x, k13);
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+            return self.s.m.select(c, is_nan, nan, hw);
         }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

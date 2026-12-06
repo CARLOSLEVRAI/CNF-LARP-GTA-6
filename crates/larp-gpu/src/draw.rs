@@ -1997,20 +1997,14 @@ impl Sent {
         }
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
-    ///
-    /// # Safety
-    /// An open list with the root signature of `param` set; `values` covers
-    /// the parameter.
-    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
-        use crate::tablefill::{N, add};
+    /// Update the same per-list state used by begin and forget, returning
+    /// the word range the caller must write at this bind point.
+    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
         let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
-            add(N::RootConstantsSame, 1);
-            return;
+            return range;
         }
         had.kind = Arg::Constants as u8;
         let changed = &values[range.clone()];
@@ -2020,6 +2014,23 @@ impl Sent {
             had.words.clear();
             had.words.extend_from_slice(values);
         }
+        range
+    }
+
+    /// Sets the constants `values`, the whole of root parameter `param`,
+    /// unless the list has them there.
+    ///
+    /// # Safety
+    /// An open list with the root signature of `param` set; `values` covers
+    /// the parameter.
+    unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        use crate::tablefill::{N, add};
+        let range = self.update_constants(compute, param, values);
+        if range.is_empty() {
+            add(N::RootConstantsSame, 1);
+            return;
+        }
+        let changed = &values[range.clone()];
         add(N::RootConstants, 1);
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
@@ -2054,7 +2065,38 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod constant_span_tests {
-    use super::constant_span;
+    use super::{Sent, constant_span};
+
+    #[test]
+    fn list_invalidation_requires_a_full_write_only_for_affected_slots() {
+        let mut list = Sent::default();
+        let a = [1, 2, 3, 4];
+        let b = [1, 9, 3, 4];
+        assert_eq!(list.update_constants(false, 0, &a), 0..4);
+        assert_eq!(list.update_constants(false, 1, &a), 0..4);
+        assert_eq!(list.update_constants(true, 0, &a), 0..4);
+        assert_eq!(list.update_constants(false, 0, &b), 1..2);
+        assert_eq!(list.update_constants(false, 0, &b), 0..0);
+
+        // An isolated word write invalidates just its parameter.
+        list.forget(false, 0);
+        assert_eq!(list.update_constants(false, 0, &b), 0..4);
+        assert_eq!(list.update_constants(false, 1, &a), 0..0);
+        assert_eq!(list.update_constants(true, 0, &a), 0..0);
+
+        // A new graphics root signature invalidates all graphics parameters.
+        list.begin(false);
+        assert_eq!(list.update_constants(false, 0, &a), 0..4);
+        assert_eq!(list.update_constants(false, 1, &a), 0..4);
+        assert_eq!(list.update_constants(true, 0, &b), 1..2);
+        list.begin(true);
+        assert_eq!(list.update_constants(true, 0, &b), 0..4);
+        assert_eq!(list.update_constants(false, 0, &a), 0..0);
+
+        // A new list cannot inherit a previous list's cached constants.
+        assert_eq!(Sent::default().update_constants(false, 0, &a), 0..4);
+    }
+
     #[test]
     fn root_invalidation_and_constant_span() {
         let a = [1, 2, 3, 4, 5, 6];

@@ -435,10 +435,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         crate::barriers::global_or_legacy_uav(
             list,
             crate::barriers::host_enhanced_barriers(),
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-            crate::barriers::SYNC_COPY,
-            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-            crate::barriers::ACCESS_COPY_SOURCE,
+            crate::barriers::HostBarrierSite::ReadbackCopy,
         );
         for c in copies {
             for &(from, to) in &c.ranges {

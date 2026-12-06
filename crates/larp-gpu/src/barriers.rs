@@ -1017,32 +1017,71 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
-/// Records a single narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list7`.
-#[inline]
-pub(crate) fn record_global(
-    list7: &ID3D12GraphicsCommandList7,
-    sync_before: u32,
-    sync_after: u32,
-    access_before: u32,
-    access_after: u32,
-) {
-    let g = Global { sync: [sync_before, sync_after], access: [access_before, access_after] };
-    record(list7, std::slice::from_ref(&g), &[]);
+/// Internal host/readback null-UAV barrier sites that `LARP_HOST_ENHANCED_BARRIERS=1`
+/// narrows to an Enhanced `D3D12_GLOBAL_BARRIER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostBarrierSite {
+    /// `copyback/readbacks.rs`: shader/copy writes to card copies -> `CopyBufferRegion` readback.
+    ReadbackCopy,
+    /// `host.rs` (batched upload path): prior shader/copy accesses -> `CopyBufferRegion` upload into card copies.
+    ReadbackUploadBatched,
+    /// `host.rs` (small-list upload path): prior shader/copy accesses -> `CopyBufferRegion` upload into card copies.
+    ReadbackUploadSmall,
+    /// `host.rs`: shader/copy writes to card copies -> `compare` compute pass (SRV read + UAV read/write).
+    CompareEntry,
+    /// `host.rs`: `compare` CS UAV writes -> `inflight_fetch` CS UAV reads/writes.
+    CompareToInflightFetch,
+    /// `host.rs`: prelude `FILL_LATE` shader/copy writes -> `CopyBufferRegion` fill into scratch chunks.
+    PreludeFillCopy,
+    /// `host.rs`: `card_constants_at` mid-list shader/copy writes -> `CopyBufferRegion` into constant buffer.
+    CardConstantsCopy,
 }
 
-/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list.list7` when
-/// `enabled` is true, or falls back to a legacy null-resource UAV barrier.
+impl HostBarrierSite {
+    #[cfg(test)]
+    const ALL: [Self; 7] = [
+        Self::ReadbackCopy,
+        Self::ReadbackUploadBatched,
+        Self::ReadbackUploadSmall,
+        Self::CompareEntry,
+        Self::CompareToInflightFetch,
+        Self::PreludeFillCopy,
+        Self::CardConstantsCopy,
+    ];
+
+    /// Narrowed Enhanced `D3D12_GLOBAL_BARRIER` masks for this call site.
+    pub(crate) const fn global(self) -> Global {
+        match self {
+            Self::ReadbackCopy | Self::PreludeFillCopy | Self::CardConstantsCopy => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+            },
+            Self::ReadbackUploadBatched | Self::ReadbackUploadSmall => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+                    ACCESS_COPY_DEST,
+                ],
+            },
+            Self::CompareEntry => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+            },
+            Self::CompareToInflightFetch => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
+        }
+    }
+}
+
+/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` for `site` on `list.list7`
+/// when `enabled` is true, or falls back to a legacy null-resource UAV barrier.
 #[inline]
-pub(crate) fn host_list_global_or_uav(
-    list: &HostList,
-    enabled: bool,
-    sync_before: u32,
-    sync_after: u32,
-    access_before: u32,
-    access_after: u32,
-) {
+pub(crate) fn host_list_global_or_uav(list: &HostList, enabled: bool, site: HostBarrierSite) {
     if enabled {
-        record_global(&list.list7, sync_before, sync_after, access_before, access_after);
+        let g = site.global();
+        record(&list.list7, std::slice::from_ref(&g), &[]);
     } else {
         // SAFETY: an open command list; null-resource legacy UAV barrier.
         unsafe {
@@ -1054,20 +1093,14 @@ pub(crate) fn host_list_global_or_uav(
     }
 }
 
-/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list` when `enabled`
-/// is true and `list` supports `ID3D12GraphicsCommandList7`, otherwise falls
-/// back to a legacy null-resource UAV barrier.
+/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` for `site` on `list` when
+/// `enabled` is true and `list` supports `ID3D12GraphicsCommandList7`, otherwise
+/// falls back to a legacy null-resource UAV barrier.
 #[inline]
-pub(crate) fn global_or_legacy_uav(
-    list: &ID3D12GraphicsCommandList,
-    enabled: bool,
-    sync_before: u32,
-    sync_after: u32,
-    access_before: u32,
-    access_after: u32,
-) {
+pub(crate) fn global_or_legacy_uav(list: &ID3D12GraphicsCommandList, enabled: bool, site: HostBarrierSite) {
     if enabled && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        record_global(&list7, sync_before, sync_after, access_before, access_after);
+        let g = site.global();
+        record(&list7, std::slice::from_ref(&g), &[]);
     } else {
         // SAFETY: an open command list; null-resource legacy UAV barrier.
         unsafe {
@@ -1723,38 +1756,190 @@ mod host_enhanced_barrier_tests {
         assert!(parse_host_enhanced_barriers(Some(" yes ")));
     }
 
+    /// Returns the union of D3D12_BARRIER_ACCESS bits legal for a given sync mask
+    /// under D3D12 Enhanced Barrier sync/access compatibility rules (subset used
+    /// by host internal global barriers).
+    fn compatible_access_for_sync(sync: u32) -> u32 {
+        let mut allowed = 0u32;
+        if (sync & (SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING)) != 0 {
+            allowed |= ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
+        }
+        if (sync & SYNC_COPY) != 0 {
+            allowed |= ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+        }
+        allowed
+    }
+
     #[test]
-    fn host_enhanced_barrier_site_masks_are_known_and_legal_d3d12_globals() {
-        let sites = [
-            // copyback/readbacks, prelude fills, card_constants_at
-            Global {
-                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
-                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+    fn host_enhanced_barrier_call_site_table() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+
+        let sync_build_rtas = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+
+        struct Case {
+            site: HostBarrierSite,
+            name: &'static str,
+            expected_sync: [u32; 2],
+            expected_access: [u32; 2],
+            must_cover_uav_write_before: bool,
+            must_cover_copy_write_before: bool,
+            must_cover_prior_reads_before: bool,
+            consumer_is_copy_source: bool,
+            consumer_is_copy_dest: bool,
+        }
+
+        let cases = [
+            Case {
+                site: HostBarrierSite::ReadbackCopy,
+                name: "copyback/readbacks.rs readback copy (RAW shader/copy -> copy src)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                expected_access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: false,
+                consumer_is_copy_source: true,
+                consumer_is_copy_dest: false,
             },
-            // readback object uploads (small_send / copy_batch)
-            Global {
-                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
-                access: [
+            Case {
+                site: HostBarrierSite::ReadbackUploadBatched,
+                name: "host.rs batched readback upload (WAR/WAW shader/copy -> copy dst)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                expected_access: [
                     ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
                     ACCESS_COPY_DEST,
                 ],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: true,
+                consumer_is_copy_source: false,
+                consumer_is_copy_dest: true,
             },
-            // compare pass entry
-            Global {
-                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+            Case {
+                site: HostBarrierSite::ReadbackUploadSmall,
+                name: "host.rs small_list readback upload (WAR/WAW shader/copy -> copy dst)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                expected_access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+                    ACCESS_COPY_DEST,
+                ],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: true,
+                consumer_is_copy_source: false,
+                consumer_is_copy_dest: true,
             },
-            // compare -> inflight_fetch compute handoff
-            Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            Case {
+                site: HostBarrierSite::CompareEntry,
+                name: "host.rs compare compute pass entry (RAW shader/copy -> CS SRV/UAV)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                expected_access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                    ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+                ],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: false,
+                consumer_is_copy_source: false,
+                consumer_is_copy_dest: false,
+            },
+            Case {
+                site: HostBarrierSite::CompareToInflightFetch,
+                name: "host.rs compare -> inflight_fetch compute handoff (RAW/WAW CS UAV -> CS UAV)",
+                expected_sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                expected_access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: false,
+                must_cover_prior_reads_before: false,
+                consumer_is_copy_source: false,
+                consumer_is_copy_dest: false,
+            },
+            Case {
+                site: HostBarrierSite::PreludeFillCopy,
+                name: "host.rs prelude FILL_LATE scratch copy (RAW shader/copy -> copy src)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                expected_access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: false,
+                consumer_is_copy_source: true,
+                consumer_is_copy_dest: false,
+            },
+            Case {
+                site: HostBarrierSite::CardConstantsCopy,
+                name: "host.rs card_constants_at mid-list copy (RAW shader/copy -> copy src)",
+                expected_sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                expected_access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+                must_cover_uav_write_before: true,
+                must_cover_copy_write_before: true,
+                must_cover_prior_reads_before: false,
+                consumer_is_copy_source: true,
+                consumer_is_copy_dest: false,
             },
         ];
-        for g in sites {
-            assert!(g.known(), "site barrier must use known D3D12 sync/access bits: {g:?}");
-            assert!(g.global_takes(), "site barrier must satisfy D3D12 global_takes: {g:?}");
-            assert_eq!(g.sync[0] & SYNC_ALL, 0, "narrowed barrier must not use SYNC_ALL");
-            assert_eq!(g.sync[1] & SYNC_ALL, 0, "narrowed barrier must not use SYNC_ALL");
+
+        // Ensure every HostBarrierSite variant appears exactly once in the table.
+        assert_eq!(cases.len(), HostBarrierSite::ALL.len());
+        for site in HostBarrierSite::ALL {
+            assert_eq!(
+                cases.iter().filter(|c| c.site == site).count(),
+                1,
+                "site {site:?} must appear exactly once in table"
+            );
+        }
+
+        for case in &cases {
+            let g = case.site.global();
+            assert_eq!(g.sync, case.expected_sync, "{}: unexpected sync mask", case.name);
+            assert_eq!(g.access, case.expected_access, "{}: unexpected access mask", case.name);
+            assert!(g.known(), "{}: unknown sync/access bit in {g:?}", case.name);
+            assert!(g.global_takes(), "{}: rejected by global_takes(): {g:?}", case.name);
+
+            // Narrowed barriers must never inflate to SYNC_ALL or ACCESS_COMMON,
+            // and must stay clear of RTAS build stages.
+            for side in 0..2 {
+                assert_ne!(g.sync[side], SYNC_NONE, "{}: side {side} sync must be non-empty", case.name);
+                assert_eq!(g.sync[side] & SYNC_ALL, 0, "{}: side {side} must not use SYNC_ALL", case.name);
+                assert_eq!(
+                    g.sync[side] & sync_build_rtas,
+                    0,
+                    "{}: side {side} must not include BUILD_RAYTRACING_ACCELERATION_STRUCTURE",
+                    case.name
+                );
+                assert_ne!(g.access[side], ACCESS_COMMON, "{}: side {side} must not use ACCESS_COMMON", case.name);
+
+                // Every access bit must be compatible with the paired sync stages.
+                let allowed = compatible_access_for_sync(g.sync[side]);
+                assert_eq!(
+                    g.access[side] & !allowed,
+                    0,
+                    "{}: side {side} access {:#x} incompatible with sync {:#x} (allowed {:#x})",
+                    case.name,
+                    g.access[side],
+                    g.sync[side],
+                    allowed
+                );
+            }
+
+            // Verify producer/consumer hazard coverage explicitly.
+            if case.must_cover_uav_write_before {
+                assert_ne!(g.access[0] & ACCESS_UNORDERED_ACCESS, 0, "{}: missing prior UAV write", case.name);
+            }
+            if case.must_cover_copy_write_before {
+                assert_ne!(g.access[0] & ACCESS_COPY_DEST, 0, "{}: missing prior COPY_DEST write", case.name);
+                assert_ne!(g.sync[0] & SYNC_COPY, 0, "{}: missing prior SYNC_COPY", case.name);
+            }
+            if case.must_cover_prior_reads_before {
+                assert_ne!(g.access[0] & ACCESS_SHADER_RESOURCE, 0, "{}: missing prior SRV read for WAR", case.name);
+                assert_ne!(g.access[0] & ACCESS_COPY_SOURCE, 0, "{}: missing prior COPY_SOURCE read for WAR", case.name);
+            }
+            if case.consumer_is_copy_source {
+                assert_eq!(g.sync[1], SYNC_COPY, "{}: copy-source consumer must sync SYNC_COPY", case.name);
+                assert_eq!(g.access[1], ACCESS_COPY_SOURCE, "{}: expected ACCESS_COPY_SOURCE consumer", case.name);
+            }
+            if case.consumer_is_copy_dest {
+                assert_eq!(g.sync[1], SYNC_COPY, "{}: copy-dest consumer must sync SYNC_COPY", case.name);
+                assert_eq!(g.access[1], ACCESS_COPY_DEST, "{}: expected ACCESS_COPY_DEST consumer", case.name);
+            }
         }
     }
 }

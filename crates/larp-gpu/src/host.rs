@@ -6759,13 +6759,7 @@ impl Host {
                 crate::barriers::global_or_legacy_uav(
                     &list,
                     crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-                    crate::barriers::SYNC_COPY,
-                    crate::barriers::ACCESS_UNORDERED_ACCESS
-                        | crate::barriers::ACCESS_SHADER_RESOURCE
-                        | crate::barriers::ACCESS_COPY_SOURCE
-                        | crate::barriers::ACCESS_COPY_DEST,
-                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::HostBarrierSite::ReadbackUploadBatched,
                 );
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -6846,13 +6840,7 @@ impl Host {
                 crate::barriers::global_or_legacy_uav(
                     &list,
                     crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-                    crate::barriers::SYNC_COPY,
-                    crate::barriers::ACCESS_UNORDERED_ACCESS
-                        | crate::barriers::ACCESS_SHADER_RESOURCE
-                        | crate::barriers::ACCESS_COPY_SOURCE
-                        | crate::barriers::ACCESS_COPY_DEST,
-                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::HostBarrierSite::ReadbackUploadSmall,
                 );
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
@@ -8019,10 +8007,7 @@ impl Host {
                     crate::barriers::global_or_legacy_uav(
                         list,
                         crate::barriers::host_enhanced_barriers(),
-                        crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-                        crate::barriers::SYNC_COMPUTE_SHADING,
-                        crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-                        crate::barriers::ACCESS_SHADER_RESOURCE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::HostBarrierSite::CompareEntry,
                     );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
@@ -8046,10 +8031,7 @@ impl Host {
                         crate::barriers::global_or_legacy_uav(
                             list,
                             crate::barriers::host_enhanced_barriers(),
-                            crate::barriers::SYNC_COMPUTE_SHADING,
-                            crate::barriers::SYNC_COMPUTE_SHADING,
-                            crate::barriers::ACCESS_UNORDERED_ACCESS,
-                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            crate::barriers::HostBarrierSite::CompareToInflightFetch,
                         );
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
@@ -10805,10 +10787,7 @@ impl HostList {
                 crate::barriers::global_or_legacy_uav(
                     list,
                     crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-                    crate::barriers::SYNC_COPY,
-                    crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::HostBarrierSite::PreludeFillCopy,
                 );
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
@@ -11044,10 +11023,7 @@ impl HostList {
             crate::barriers::host_list_global_or_uav(
                 self,
                 crate::barriers::host_enhanced_barriers(),
-                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
-                crate::barriers::SYNC_COPY,
-                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-                crate::barriers::ACCESS_COPY_SOURCE,
+                crate::barriers::HostBarrierSite::CardConstantsCopy,
             );
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);

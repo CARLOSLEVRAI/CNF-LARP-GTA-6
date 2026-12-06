@@ -6719,6 +6719,64 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
+    /// Uploads dirty 4 KiB pages of VRAM-resident metadata tables
+    /// (`Memory::directory`, `SLOT_STRIDES`, `SLOT_SHIFTS`, `SLOT_SHIFTS_PACKED`)
+    /// directly on the graphics queue ahead of submission `number`, ordered
+    /// behind all prior graphics and compute flights (`graphics_send`), with
+    /// explicit `COPY_DEST -> COMMON` barriers so shader L2 caches read fresh
+    /// coherent data without cross-queue read/write races.
+    pub(crate) fn vram_table_send(&self, number: u64, copies: &[CopyRef<'_>]) {
+        if copies.is_empty() {
+            return;
+        }
+        let _zone = larp_tracy::zone!("vram_table_send");
+        // Wait for any in-flight compute flights (graphics flights are strictly
+        // FIFO on `self.queues[GRAPHICS]`) and mark `sends_made` so
+        // `sends_signal` orders subsequent compute flights behind these updates.
+        self.graphics_send(crate::queues::SEND_READBACK, |_| true);
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to flush VRAM metadata tables"));
+        };
+        crate::cardzones::layer(&list, true, "layer: flush VRAM metadata tables");
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len().min(8));
+        let mut seen: Vec<usize> = Vec::with_capacity(copies.len().min(8));
+        // SAFETY: `list` is open; each destination `DEFAULT` buffer starts in
+        // COMMON, implicitly promotes to COPY_DEST on CopyBufferRegion, and is
+        // explicitly transitioned back to COMMON to flush copy caches before
+        // subsequent GRAPHICS/COMPUTE shaders read it.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                for copy in copies {
+                    list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
+                    let raw = copy.to.as_raw() as usize;
+                    if !seen.contains(&raw) {
+                        seen.push(raw);
+                        barriers.push(transition(
+                            copy.to,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ));
+                    }
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("VRAM metadata tables could not be flushed ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+    }
+
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
@@ -9575,11 +9633,6 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        // Flush any dirty 4 KiB pages of VRAM-resident metadata tables
-        // (`Memory::directory`, `SLOT_STRIDES`, `SLOT_SHIFTS`, `SLOT_SHIFTS_PACKED`)
-        // onto the copy queue before `self.behind_copies(queue)`.
-        crate::memory::flush_directory(self, this_submission);
-        crate::vram_table::flush_all(self, this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -9589,6 +9642,12 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // Flush any dirty 4 KiB pages of VRAM-resident metadata tables
+        // (`Memory::directory`, `SLOT_STRIDES`, `SLOT_SHIFTS`, `SLOT_SHIFTS_PACKED`)
+        // inline on GRAPHICS right after `card_before` and before `sends_signal`,
+        // so prior GRAPHICS/COMPUTE shaders finish before overwrite and subsequent
+        // GRAPHICS/COMPUTE shaders see L2-coherent updates.
+        crate::vram_table::flush_all(self, this_submission);
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's

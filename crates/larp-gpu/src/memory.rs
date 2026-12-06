@@ -46,9 +46,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{CopyClass, CopyRef, Host, HostList, host};
+use crate::host::{Host, HostList, host};
 use crate::shadow::Shadow;
-use crate::vram_table::{PAGE_BYTES as DIR_PAGE_BYTES, PAGE_SHIFT as DIR_PAGE_SHIFT};
+use crate::vram_table::{PAGE_BYTES as DIR_PAGE_BYTES, PAGE_SHIFT as DIR_PAGE_SHIFT, StagedCopy};
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
@@ -63,26 +63,20 @@ const PAGE: u64 = 1 << 16;
 const SECTION: u64 = crate::pieces::LARGE;
 
 /// Global fast-path flag: whether any 4 KiB page of a VRAM-staged directory
-/// needs flushing to the card on the copy queue before the next submission.
+/// needs flushing to the card ahead of the next submission.
 static DIR_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 
 struct DirectoryStaged {
-    staging: ID3D12Resource,
-    staging_ptr: *mut u8,
     bytes: u64,
     dirty: Box<[AtomicU64]>,
 }
-
-// SAFETY: `staging_ptr` is the persistent CPU mapping of `staging`, accessed
-// only under the `MEMORY` mutex.
-unsafe impl Send for DirectoryStaged {}
 
 struct Memory {
     /// Buffer, its direct CPU mapping (null when VRAM-staged via `dir_staged`),
     /// and its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
     /// When `Some`, `directory.0` is a VRAM `D3D12_HEAP_TYPE_DEFAULT` buffer
-    /// updated tear-free from `entries` via 4 KiB dirty-page copy-queue flushes.
+    /// updated tear-free from `entries` via ring-staged inline barrier flushes.
     dir_staged: Option<DirectoryStaged>,
     /// What the CPU wrote to the directory, two dwords a page: read here,
     /// not through the mapping (shaders never write the directory, and a
@@ -273,26 +267,19 @@ impl Memory {
             None => {
                 if crate::vram_table::enabled()
                     && let Some(card) = host.uav_buffer(crate::hostmem::Pool::Bind, dir_bytes)
-                    && let Some((staging, staging_ptr)) = host.upload_buffer(crate::hostmem::Pool::Bind, dir_bytes)
                 {
                     crate::host::name(&card, || "title memory by address: directory (VRAM)".into());
-                    crate::host::name(&staging, || "title memory by address: directory (staging)".into());
-                    // SAFETY: fresh staging mapping; `card` is a newly created committed DEFAULT buffer (zero-initialized).
-                    let gpu = unsafe {
-                        std::ptr::write_bytes(staging_ptr, 0, dir_bytes as usize);
-                        card.GetGPUVirtualAddress()
-                    };
+                    // SAFETY: `card` is a newly created committed DEFAULT buffer (zero-initialized).
+                    let gpu = unsafe { card.GetGPUVirtualAddress() };
                     let pages = (dir_bytes as usize).div_ceil(DIR_PAGE_BYTES as usize);
                     let words = pages.div_ceil(64);
                     tracing::info!(
                         mb = dir_bytes >> 20,
-                        "title memory by address: directory placed in VRAM (DEFAULT heap) with 4 KiB copy-queue staging (LARP_VRAM_TABLES=1)"
+                        "title memory by address: directory placed in VRAM (DEFAULT heap) with ring-staged inline barrier flushes (LARP_VRAM_TABLES=1)"
                     );
                     (
                         (card, std::ptr::null_mut(), gpu),
                         Some(DirectoryStaged {
-                            staging,
-                            staging_ptr,
                             bytes: dir_bytes,
                             dirty: (0..words).map(|_| AtomicU64::new(0)).collect(),
                         }),
@@ -618,49 +605,53 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Flushes dirty 4 KiB pages of a VRAM-staged `Memory::directory` onto `host`'s
-/// copy queue ahead of submission `number`. Copies are assembled tear-free from
-/// `entries` while holding `MEMORY`, then submitted without holding `MEMORY`.
-pub(crate) fn flush_directory(host: &Host, number: u64) {
+/// Collects dirty 4 KiB pages of a VRAM-staged `Memory::directory` into fresh
+/// disjoint ring-upload slices (`out`) for submission `number`, tear-free under
+/// `MEMORY`, to be flushed inline on the graphics queue by `vram_table::flush_all`.
+pub(crate) fn collect_dirty_directory(host: &Host, number: u64, out: &mut Vec<StagedCopy>) {
     if !DIR_ANY_DIRTY.swap(false, Ordering::SeqCst) {
         return;
     }
-    let pending = {
-        let guard = memory();
-        let Some(m) = guard.as_ref() else { return };
-        let Some(staged) = m.dir_staged.as_ref() else { return };
-        let runs = crate::vram_table::take_dirty_runs(&staged.dirty, staged.bytes);
-        if runs.is_empty() {
-            return;
-        }
-        let src_bytes = m.entries.as_ptr().cast::<u8>();
+    let guard = memory();
+    let Some(m) = guard.as_ref() else { return };
+    let Some(staged) = m.dir_staged.as_ref() else { return };
+    let runs = crate::vram_table::take_dirty_runs(&staged.dirty, staged.bytes);
+    if runs.is_empty() {
+        return;
+    }
+    let total_bytes: u64 = runs.iter().map(|&(_, len)| len).sum();
+    let Some((upload, base_off, dst_ptr)) = crate::vram_table::stage_slice(host, number, total_bytes) else {
         for &(offset, len) in &runs {
-            // SAFETY: `offset + len <= staged.bytes == m.entries.len() * 4`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src_bytes.add(offset as usize),
-                    staged.staging_ptr.add(offset as usize),
-                    len as usize,
-                );
+            let first = (offset as usize) >> DIR_PAGE_SHIFT;
+            let last = ((offset + len.saturating_sub(1)) as usize) >> DIR_PAGE_SHIFT;
+            for page in first..=last {
+                staged.dirty[page >> 6].fetch_or(1u64 << (page & 63), Ordering::Release);
             }
         }
-        (m.directory.0.clone(), staged.staging.clone(), runs)
+        DIR_ANY_DIRTY.store(true, Ordering::SeqCst);
+        return;
     };
-    let (card, staging, runs) = pending;
-    let copies: Vec<CopyRef<'_>> = runs
-        .iter()
-        .map(|&(offset, len)| CopyRef {
-            class: CopyClass::Heap,
-            to: &card,
-            from: &staging,
-            offset,
+    let src_bytes = m.entries.as_ptr().cast::<u8>();
+    let mut cursor = 0u64;
+    for &(offset, len) in &runs {
+        // SAFETY: `offset + len <= staged.bytes == m.entries.len() * 4` and
+        // `cursor + len <= total_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_bytes.add(offset as usize),
+                dst_ptr.add(cursor as usize),
+                len as usize,
+            );
+        }
+        out.push(StagedCopy {
+            to: m.directory.0.clone(),
             at: offset,
+            from: upload.clone(),
+            offset: base_off + cursor,
             len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
-    drop(copies);
-    crate::host::retire_release(0, (card, staging));
+        });
+        cursor += len;
+    }
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's

@@ -787,7 +787,7 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, rumble, stop_rumble, wait_stop_sent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -836,6 +836,9 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
+// Not wired in yet: `gameinput`'s `Host::pad` fills empty slots with HID
+// pads on its own. Kept, with its tests, for when it takes this over.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn slots(
     mode: Mode,
     mut xinput: [Option<PadState>; super::PADS],
@@ -871,7 +874,7 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -886,8 +889,8 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -928,10 +931,46 @@ mod host {
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
+        /// The pad's handle (as an address), for [`stop_rumble`] to wake its
+        /// reader; 0 for none.
+        handle: usize,
+        /// Since [`stop_rumble`]: what the reader did with the stop.
+        stop: Stop,
+    }
+
+    /// What a pad's reader did with the stop of [`stop_rumble`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stop {
+        /// Not answered yet (or no stop asked).
+        Pending,
+        /// The report went out.
+        Sent,
+        /// Nothing to send: the pad was already still, triggers released.
+        Unchanged,
+        /// The pad takes no output report (it does not rumble).
+        NoOutput,
+        /// The report did not go out.
+        Failed,
+    }
+
+    /// How the readers answered [`stop_rumble`] ([`wait_stop_sent`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct StopWait {
+        /// A reader had not answered when the wait ended.
+        pub timed_out: bool,
+        /// Pads whose stop report did not go out.
+        pub failed: usize,
     }
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+
+    /// The game is ending ([`stop_rumble`]): each reader sends its pad the
+    /// stop at once and says how it went ([`Pad::stop`], [`STOP_SENT`]).
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+
+    /// Told (with [`PADS`]) when a reader has sent its pad the stop.
+    static STOP_SENT: std::sync::Condvar = std::sync::Condvar::new();
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -972,8 +1011,9 @@ mod host {
 
     /// Asks every open pad to stop its motors and release DualSense adaptive
     /// triggers (the game is ending: a pad left rumbling or with latched trigger
-    /// resistance would stay active until switched off, #875). Their readers
-    /// send it with their next report, within a few milliseconds.
+    /// resistance would stay active until switched off, #875). Each reader is
+    /// woken from its read (which may wait for a quiet pad) and sends it at
+    /// once; [`wait_stop_sent`] waits for them.
     pub(in super::super) fn stop_rumble() -> bool {
         *super::HOOKED
             .lock()
@@ -985,8 +1025,41 @@ mod host {
         let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
+            pad.stop = Stop::Pending;
+        }
+        // Before the reads are cancelled: a reader that starts a read after
+        // this sees it and cancels its own read (see `read`).
+        STOPPING.store(true, Ordering::SeqCst);
+        for pad in pads.iter().filter(|pad| pad.handle != 0) {
+            // SAFETY: the reader's open handle (it is closed only after the
+            // pad leaves the list, which this lock holds); a read cancelled
+            // here ends with `ERROR_OPERATION_ABORTED` in the reader.
+            unsafe { CancelIoEx(pad.handle as HANDLE, std::ptr::null()) };
         }
         any
+    }
+
+    /// Waits until every open pad's reader has answered the stop asked for
+    /// by [`stop_rumble`], at most `limit`: whether one had not, and how many
+    /// stop reports did not go out (a failed write is not a stop).
+    pub(in super::super) fn wait_stop_sent(limit: Duration) -> StopWait {
+        let pads = lock();
+        let (pads, timeout) = STOP_SENT
+            .wait_timeout_while(pads, limit, |pads| pads.iter().any(|pad| pad.stop == Stop::Pending))
+            .unwrap_or_else(PoisonError::into_inner);
+        StopWait {
+            timed_out: timeout.timed_out(),
+            failed: pads.iter().filter(|pad| pad.stop == Stop::Failed).count(),
+        }
+    }
+
+    /// Records what pad `id`'s reader did with the stop and tells
+    /// [`wait_stop_sent`].
+    fn note_stop(id: u64, stop: Stop) {
+        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+            pad.stop = stop;
+        }
+        STOP_SENT.notify_all();
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -1166,6 +1239,8 @@ mod host {
                         mac,
                         state: None,
                         rumble: (0, 0),
+                        handle: handle as usize,
+                        stop: Stop::Pending,
                     });
                     id
                 })
@@ -1239,12 +1314,22 @@ mod host {
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        // Whether this reader has answered the stop of `stop_rumble`.
+        let mut stop_sent = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
+            // The game is ending: send the stop now, not after the next
+            // report (a quiet pad may send none for a long while).
+            let stopping = !stop_sent && STOPPING.load(Ordering::SeqCst);
+            if stopping && let Some(asked) = lock().iter().find(|pad| pad.id == id).map(|pad| pad.rumble) {
+                wanted = asked;
+            }
             let wanted_triggers = triggers();
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            // Whether a report was written this time, and went out.
+            let mut wrote_report = None;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -1262,7 +1347,9 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
+                let went = write(handle, wrote, &report);
+                wrote_report = Some(went);
+                if !went && !write_failed {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1270,6 +1357,17 @@ mod host {
                         "a PlayStation pad rumble report did not go out"
                     );
                 }
+            }
+            if stopping {
+                // `write` has waited for the report to go out (or given up).
+                let stop = match wrote_report {
+                    Some(true) => Stop::Sent,
+                    Some(false) => Stop::Failed,
+                    None if reports.output == 0 || wrote.is_null() => Stop::NoOutput,
+                    None => Stop::Unchanged,
+                };
+                stop_sent = true;
+                note_stop(id, stop);
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1290,6 +1388,12 @@ mod host {
             if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
                 break 'pad "read failed";
             }
+            // `stop_rumble` may have cancelled the reads just before this one
+            // started: then this one is cancelled here.
+            if !stop_sent && STOPPING.load(Ordering::SeqCst) {
+                // SAFETY: the read started above; it ends below.
+                unsafe { CancelIoEx(handle, &overlapped) };
+            }
             loop {
                 // SAFETY: the read started above.
                 let done =
@@ -1301,7 +1405,12 @@ mod host {
                     break;
                 }
                 // SAFETY: plain query.
-                if unsafe { GetLastError() } != WAIT_TIMEOUT {
+                let error = unsafe { GetLastError() };
+                // Woken by `stop_rumble`: the read has ended; send the stop.
+                if error == ERROR_OPERATION_ABORTED && !stop_sent && STOPPING.load(Ordering::SeqCst) {
+                    continue 'pad;
+                }
+                if error != WAIT_TIMEOUT {
                     break 'pad "read failed";
                 }
                 // Silent: whatever was held is not held any more, and the
@@ -1485,6 +1594,140 @@ mod host {
             SetupDiDestroyDeviceInfoList(set);
         }
         paths
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            CancelIoEx, CloseHandle, Duration, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
+            GetLastError, GetOverlappedResultEx, HANDLE, OVERLAPPED, Ordering, Pad, ReadFile,
+            STOPPING, Stop, StopWait, lock, note_stop, rumble, stop_rumble, wait_stop_sent,
+        };
+
+        /// The tests share the open pads.
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        fn serial() -> std::sync::MutexGuard<'static, ()> {
+            SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn pad(id: u64, handle: usize) -> Pad {
+            Pad {
+                id,
+                path: Vec::new(),
+                mac: None,
+                state: None,
+                rumble: (0, 0),
+                handle,
+                stop: Stop::Pending,
+            }
+        }
+
+        /// A quiet pad's reader waits in a read that may not end for a long
+        /// while: stopping for exit wakes it at once (the read ends
+        /// cancelled, and the reader sends the stop), and the exit waits
+        /// for the reader to say it has, not for a fixed time. An
+        /// overlapped pipe that nobody writes to stands in for the pad.
+        #[test]
+        fn stopping_wakes_a_quiet_pads_pending_read_and_waits_for_its_stop() {
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            };
+            use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+            use windows_sys::Win32::System::Threading::CreateEventW;
+            let _serial = serial();
+            let name: Vec<u16> = format!(r"\\.\pipe\larp-pad-stop-{}", std::process::id())
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            // SAFETY: a fresh pipe and its client, closed below.
+            let (server, client) = unsafe {
+                let server = CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE,
+                    1,
+                    64,
+                    64,
+                    0,
+                    std::ptr::null(),
+                );
+                let client = CreateFileW(
+                    name.as_ptr(),
+                    0xC000_0000, // GENERIC_READ | GENERIC_WRITE
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                );
+                (server, client)
+            };
+            assert!(!server.is_null() && server as isize != -1 && client as isize != -1);
+            let id = u64::MAX - 7;
+            lock().push(pad(id, server as usize));
+            // The reader's read: pending, nothing will come.
+            // SAFETY: plain data; an event of our own.
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            let mut buffer = [0u8; 64];
+            let mut got = 0;
+            // SAFETY: the buffer and `overlapped` outlive the read, which ends below.
+            let started = unsafe {
+                ReadFile(server, buffer.as_mut_ptr(), 64, std::ptr::null_mut(), &mut overlapped)
+            };
+            assert!(started == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING);
+
+            let asked = std::time::Instant::now();
+            assert!(stop_rumble());
+            // SAFETY: the read started above.
+            let done = unsafe { GetOverlappedResultEx(server, &overlapped, &mut got, 2_000, 0) };
+            assert_eq!(done, 0);
+            assert_eq!(unsafe { GetLastError() }, ERROR_OPERATION_ABORTED, "the read ended cancelled");
+            assert!(asked.elapsed() < Duration::from_millis(500), "woken at once, not after the quiet wait");
+
+            // The exit waits for the reader's word, and no longer.
+            assert_eq!(
+                wait_stop_sent(Duration::from_millis(50)),
+                StopWait { timed_out: true, failed: 0 },
+                "nothing answered yet"
+            );
+            let reader = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                note_stop(id, Stop::Sent);
+            });
+            assert_eq!(wait_stop_sent(Duration::from_secs(2)), StopWait { timed_out: false, failed: 0 });
+            reader.join().unwrap();
+            // A write that did not go out is an answer, but not a stop.
+            note_stop(id, Stop::Failed);
+            assert_eq!(wait_stop_sent(Duration::from_millis(50)), StopWait { timed_out: false, failed: 1 });
+
+            lock().retain(|pad| pad.id != id);
+            STOPPING.store(false, Ordering::SeqCst);
+            // SAFETY: ours, nothing pending on them.
+            unsafe {
+                CancelIoEx(server, std::ptr::null());
+                CloseHandle(overlapped.hEvent as HANDLE);
+                CloseHandle(client);
+                CloseHandle(server);
+            }
+        }
+
+        /// Stopping for exit zeroes every open pad's motors and says there
+        /// were pads to tell (their triggers are released too, rumbling or
+        /// not); with no pad open there is nothing to wait for.
+        #[test]
+        fn stopping_rumble_zeroes_every_open_pad() {
+            let _serial = serial();
+            let ids = [u64::MAX - 1, u64::MAX];
+            lock().extend(ids.map(|id| pad(id, 0)));
+            rumble(ids[1], 0x4000, 0xffff);
+            assert!(stop_rumble());
+            assert!(lock().iter().all(|pad| pad.rumble == (0, 0)));
+            lock().retain(|pad| !ids.contains(&pad.id));
+            assert!(!stop_rumble(), "no pad open");
+            STOPPING.store(false, Ordering::SeqCst);
+        }
     }
 }
 

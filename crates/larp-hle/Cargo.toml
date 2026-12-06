@@ -44,6 +44,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# A named pipe stands in for a quiet pad's pending read in a test.
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]

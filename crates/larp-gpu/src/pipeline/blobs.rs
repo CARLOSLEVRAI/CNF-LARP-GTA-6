@@ -289,6 +289,12 @@ pub(crate) fn is_on_disk_key(key: &[u8; 16]) -> bool {
     store().is_some_and(|s| s.on_disk_key(key))
 }
 
+/// The folder of this device's blobs, once it is known: what is kept by
+/// adapter, driver and capture mode beside them lies there (`super::used`).
+pub(crate) fn scoped() -> Option<PathBuf> {
+    store()?.entries.clone()
+}
+
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;

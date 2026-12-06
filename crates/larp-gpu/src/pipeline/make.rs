@@ -74,7 +74,7 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let key = key_of_hashed(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
             shaders,
             graphics,
@@ -246,15 +246,28 @@ impl Pending {
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
-/// container hash, and all its graphics state holds.
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+/// container hash, and all its graphics state holds (without allocating a
+/// description `String`).
+pub(crate) fn key_of_hashed<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    if let Some(g) = graphics {
+        g.hash_description(&mut key);
+    }
     key.finalize().to_hex()[..32].to_owned()
+}
+
+/// What identifies a title pipeline across runs: its shaders, by stage and
+/// container hash, and all its graphics state holds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_of_hashed(shaders, graphics)
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -1041,6 +1054,60 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+/// Puts a batch of [`listed`]'s pipelines (and the quad mask variants they
+/// want) in [`SHARED`] under one lock, then queues them under one [`QUEUE`]
+/// lock: per pipeline, what [`shared`] then [`queue`] do.
+fn flush_listed_batch(batch: &mut Vec<(Pending, bool)>, has_workers: bool, queued: &mut u64, variants: &mut u64) {
+    if batch.is_empty() {
+        return;
+    }
+    let resolved: Vec<Arc<Pending>> = {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared.get_or_insert_with(HashMap::new);
+        let mut out = Vec::with_capacity(batch.len());
+        for (p_new, want_quad) in batch.drain(..) {
+            let p = map.entry(p_new.key.clone()).or_insert_with(|| Arc::new(p_new)).clone();
+            *queued += 1;
+            let quad = if want_quad {
+                let q_new = Pending::quad_of(&p);
+                let q = map.entry(q_new.key.clone()).or_insert_with(|| Arc::new(q_new)).clone();
+                *variants += 1;
+                Some(q)
+            } else {
+                None
+            };
+            out.push(p);
+            if let Some(q) = quad {
+                out.push(q);
+            }
+        }
+        out
+    };
+    // One made and released already has its blob: its first draw makes it ([`queue`]).
+    let candidates = resolved.into_iter().filter(|p| {
+        !p.warmed.load(Ordering::Relaxed) && super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty()
+    });
+    if !has_workers {
+        for p in candidates {
+            start(&p, QUEUED);
+        }
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0u64;
+    for p in candidates {
+        if queue.push(&p, QUEUED) == Some(true) {
+            added += 1;
+        }
+    }
+    drop(queue);
+    if added > 0 {
+        let prev = WAITING.fetch_add(added, Ordering::Relaxed);
+        PEAK.fetch_max(prev + added, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1055,30 +1122,57 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        const LISTED_BATCH: usize = 1024;
         let began = Instant::now();
-        let list = super::created::list();
-        let bytes = super::created::container_bytes();
+        let (list, whole, bytes, with_variant) = super::created::load_startup_catalog_with_whole();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
+        let has_workers = workers();
+        let mut disk_keys = std::collections::HashSet::with_capacity(list.len());
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+
+        let mut compute_indices = Vec::new();
+        let mut graphics_indices = Vec::new();
+        for (idx, listed) in list.iter().enumerate() {
+            if matches!(listed.shaders.as_slice(), [("compute", _)]) {
+                compute_indices.push(idx);
+            } else {
+                graphics_indices.push(idx);
             }
         }
+
+        let mut batch = Vec::with_capacity(LISTED_BATCH);
+        for indices in [&compute_indices, &graphics_indices] {
+            for &idx in indices {
+                let listed = &list[idx];
+                let shaders: Option<Vec<Arc<Shader>>> = listed
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    disk_keys.insert(listed.key());
+                    without_shader += 1;
+                    continue;
+                };
+                let p_new = Pending::new(shaders, listed.graphics());
+                disk_keys.insert(p_new.key.clone());
+                let want_quad = p_new.graphics.is_some() && with_variant.contains(&p_new.key);
+                batch.push((p_new, want_quad));
+                if batch.len() >= LISTED_BATCH {
+                    flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+                }
+            }
+            flush_listed_batch(&mut batch, has_workers, &mut queued, &mut variants);
+        }
+
+        if super::blobs::dir().is_some() {
+            let shader_hashes = stored.shader_hashes();
+            let shaders_whole = stored.whole();
+            drop(stored);
+            drop(bytes);
+            super::created::seed_disk(disk_keys, whole, shader_hashes, shaders_whole, with_variant);
+        }
+
         tracing::info!(
             listed = list.len(),
             queued,
@@ -1805,6 +1899,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1911,5 +2006,29 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn key_of_hashed_matches_describe_key() {
+        let legacy = |shaders: &[(&str, &str)], g: Option<&GraphicsState>| {
+            let mut h = blake3::Hasher::new();
+            for (stage, hash) in shaders {
+                h.update(stage.as_bytes());
+                h.update(hash.as_bytes());
+            }
+            h.update(g.map(|g| g.describe()).unwrap_or_default().as_bytes());
+            h.finalize().to_hex()[..32].to_owned()
+        };
+        let shaders = [("vertex", "0123456789abcdef"), ("pixel", "fedcba9876543210")];
+        assert_eq!(
+            key_of_hashed(shaders.iter().copied(), None),
+            legacy(&shaders, None)
+        );
+        let mut g = GraphicsState::default();
+        g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        assert_eq!(
+            key_of_hashed(shaders.iter().copied(), Some(&g)),
+            legacy(&shaders, Some(&g))
+        );
     }
 }

@@ -432,7 +432,14 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        crate::barriers::global_or_legacy_uav(
+            list,
+            crate::barriers::host_enhanced_barriers(),
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+            crate::barriers::SYNC_COPY,
+            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

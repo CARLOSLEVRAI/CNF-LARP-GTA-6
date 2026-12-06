@@ -82,7 +82,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -92,7 +93,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -105,6 +106,41 @@ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(SYNC_COMPUTE_SHADING == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+    assert!(SYNC_COPY == D3D12_BARRIER_SYNC_COPY.0 as u32);
+    assert!(SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
+    assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
+    assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+    assert!(ACCESS_COPY_DEST == D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
+    assert!(ACCESS_COPY_SOURCE == D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
+};
+
+fn parse_host_enhanced_barriers(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether `host.rs` and `copyback/readbacks.rs` narrow internal null-resource
+/// legacy UAV barriers to Enhanced `D3D12_GLOBAL_BARRIER`
+/// (`LARP_HOST_ENHANCED_BARRIERS`, opt-in, default off / `0`;
+/// `1`/`on`/`true`/`yes` enables).
+pub(crate) fn host_enhanced_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_host_enhanced_barriers(std::env::var("LARP_HOST_ENHANCED_BARRIERS").ok().as_deref());
+        if on {
+            tracing::info!("barriers: LARP_HOST_ENHANCED_BARRIERS=1, host internal UAV barriers narrowed to Enhanced D3D12_GLOBAL_BARRIER");
+        }
+        on
+    })
+}
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -981,6 +1017,68 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records a single narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list7`.
+#[inline]
+pub(crate) fn record_global(
+    list7: &ID3D12GraphicsCommandList7,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    let g = Global { sync: [sync_before, sync_after], access: [access_before, access_after] };
+    record(list7, std::slice::from_ref(&g), &[]);
+}
+
+/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list.list7` when
+/// `enabled` is true, or falls back to a legacy null-resource UAV barrier.
+#[inline]
+pub(crate) fn host_list_global_or_uav(
+    list: &HostList,
+    enabled: bool,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    if enabled {
+        record_global(&list.list7, sync_before, sync_after, access_before, access_after);
+    } else {
+        // SAFETY: an open command list; null-resource legacy UAV barrier.
+        unsafe {
+            list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+    }
+}
+
+/// Records a narrowed Enhanced `D3D12_GLOBAL_BARRIER` on `list` when `enabled`
+/// is true and `list` supports `ID3D12GraphicsCommandList7`, otherwise falls
+/// back to a legacy null-resource UAV barrier.
+#[inline]
+pub(crate) fn global_or_legacy_uav(
+    list: &ID3D12GraphicsCommandList,
+    enabled: bool,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    if enabled && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        record_global(&list7, sync_before, sync_after, access_before, access_after);
+    } else {
+        // SAFETY: an open command list; null-resource legacy UAV barrier.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+    }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1602,5 +1700,61 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod host_enhanced_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn host_enhanced_barriers_defaults_off_and_honors_enable_values() {
+        assert!(!parse_host_enhanced_barriers(None));
+        assert!(!parse_host_enhanced_barriers(Some("")));
+        assert!(!parse_host_enhanced_barriers(Some("0")));
+        assert!(!parse_host_enhanced_barriers(Some("off")));
+        assert!(!parse_host_enhanced_barriers(Some("FALSE")));
+        assert!(!parse_host_enhanced_barriers(Some(" no ")));
+        assert!(!parse_host_enhanced_barriers(Some("invalid")));
+
+        assert!(parse_host_enhanced_barriers(Some("1")));
+        assert!(parse_host_enhanced_barriers(Some("on")));
+        assert!(parse_host_enhanced_barriers(Some("TRUE")));
+        assert!(parse_host_enhanced_barriers(Some(" yes ")));
+    }
+
+    #[test]
+    fn host_enhanced_barrier_site_masks_are_known_and_legal_d3d12_globals() {
+        let sites = [
+            // copyback/readbacks, prelude fills, card_constants_at
+            Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+            },
+            // readback object uploads (small_send / copy_batch)
+            Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+                    ACCESS_COPY_DEST,
+                ],
+            },
+            // compare pass entry
+            Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+            },
+            // compare -> inflight_fetch compute handoff
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
+        ];
+        for g in sites {
+            assert!(g.known(), "site barrier must use known D3D12 sync/access bits: {g:?}");
+            assert!(g.global_takes(), "site barrier must satisfy D3D12 global_takes: {g:?}");
+            assert_eq!(g.sync[0] & SYNC_ALL, 0, "narrowed barrier must not use SYNC_ALL");
+            assert_eq!(g.sync[1] & SYNC_ALL, 0, "narrowed barrier must not use SYNC_ALL");
+        }
     }
 }

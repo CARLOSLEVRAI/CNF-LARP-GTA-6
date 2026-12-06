@@ -1062,6 +1062,32 @@ extern "system" fn present(
                     .flatten()
             })
             .collect();
+        // Under an HDR output mode the title gives its interface plane
+        // first: the scene goes first, the interface over it
+        // (`crate::planes::hdr_scene_first`).
+        let (texture, over) = if !over.is_empty() && crate::hdr::display_info().is_some() {
+            // SAFETY: live resources.
+            let formats: Vec<_> =
+                std::iter::once(&texture).chain(&over).map(|plane| unsafe { plane.texture.GetDesc() }.Format).collect();
+            match crate::planes::hdr_scene_first(&formats) {
+                0 => (texture, over),
+                first => {
+                    static ONCE: AtomicBool = AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            formats = ?formats.iter().map(|f| f.0).collect::<Vec<_>>(),
+                            scene = first,
+                            "present: HDR output, the title gave its interface plane first; the scene plane is drawn first and the others over it (said once)"
+                        );
+                    }
+                    let mut all: Vec<_> = std::iter::once(texture).chain(over).collect();
+                    let scene = all.remove(first);
+                    (scene, all)
+                }
+            }
+        } else {
+            (texture, over)
+        };
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);

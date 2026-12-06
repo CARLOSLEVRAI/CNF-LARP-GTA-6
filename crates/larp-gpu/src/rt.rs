@@ -174,7 +174,7 @@ struct Ready {
 struct Copies {
     /// The pool, held for the process's life (the passes and binds use `gpu`): a reserved
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
-    pool: ID3D12Resource,
+    _pool: ID3D12Resource,
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
@@ -292,7 +292,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the

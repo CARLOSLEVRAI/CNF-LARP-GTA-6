@@ -156,6 +156,11 @@ mod gpu {
         ]
     }
 
+    /// VOP2 `op vdst, src0, vsrc1`.
+    const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
     const fn sgpr(n: u8) -> u16 {
         n as u16
     }
@@ -373,18 +378,20 @@ mod gpu {
     }
 
     /// What the view heap holds besides the raw view of the buffer at slot
-    /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
-    /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
+    /// 0: at `slot`, a typed view of `format` of `elements` elements, and
+    /// the host's table of strides by slot ([`super::super::SLOT_STRIDES`])
+    /// its `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first dwords are those (the rest
+    /// zero); of `R32_TYPELESS`, a raw view.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
+        elements: u32,
         stride: u32,
-        read: Option<[u32; 2]>,
+        read: Option<[u32; 4]>,
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -454,7 +461,7 @@ mod gpu {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_UAV { FirstElement: 8, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_UAV { FirstElement: 8, NumElements: t.elements, ..Default::default() },
                             },
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
@@ -464,14 +471,23 @@ mod gpu {
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
-                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
+                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 4);
                         b.Unmap(0, None);
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: t.elements,
+                                    Flags: if t.format == DXGI_FORMAT_R32_TYPELESS {
+                                        D3D12_BUFFER_SRV_FLAG_RAW
+                                    } else {
+                                        D3D12_BUFFER_SRV_FLAG_NONE
+                                    },
+                                    ..Default::default()
+                                },
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
@@ -712,9 +728,9 @@ mod gpu {
             for k in 0..2 {
                 for (what, slot, access, out, read) in [
                     ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
+                    ("loaded", 2, load, loads[k], Some([data[0], data[1], 0, 0])),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, elements: 4, stride, read };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -726,6 +742,45 @@ mod gpu {
                     });
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A four-dword scalar buffer load (`s_buffer_load_dwordx4`, one
+    /// `rawBufferLoad` of mask 0xF, `lower.rs` `raw_dwords`) through a raw
+    /// view the program picks from the heap, of 1 to 4 dwords: the dwords
+    /// within the view read as they are, those past its end zero, each on
+    /// its own (SM 5 `ld_raw`, DXIL `RawBufferLoad`). The memory past the
+    /// view holds more data, which must not show through.
+    #[test]
+    fn a_raw_load_partly_past_its_view_reads_zero_only_past_the_end() {
+        // A distinct byte per dword: their XOR tells which dwords came back.
+        let data = [0x0000_0011u32, 0x0000_2200, 0x0033_0000, 0x4400_0000];
+        // s7 = 0; s[12:15] the descriptor at byte s3 of the view heap;
+        // s_buffer_load_dwordx4 s[16:19], s[12:15], 0; v0 = s16 ^ s17 ^ s18 ^ s19.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend([0x3D << 26 | 0x0A << 18 | 16 << 6 | 12 >> 1, 125 << 25]);
+        body.push(vop1(0x001, 0, sgpr(16)));
+        for s in 17..20 {
+            body.push(vop2(0x1D, 0, sgpr(s), 0)); // v_xor_b32
+        }
+        let shader = build_cs(&body, true);
+        let mut wrong = Vec::new();
+        for elements in 1..=4u32 {
+            let typed = Typed {
+                slot: 2,
+                format: DXGI_FORMAT_R32_TYPELESS,
+                elements,
+                stride: 4,
+                read: Some(data),
+            };
+            let want = data[..elements as usize].iter().fold(0, |a, b| a ^ b);
+            run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                if got != want {
+                    wrong.push(format!("{backend}: a view of {elements} dwords: {got:#010x}, want {want:#010x}"));
+                }
+            });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

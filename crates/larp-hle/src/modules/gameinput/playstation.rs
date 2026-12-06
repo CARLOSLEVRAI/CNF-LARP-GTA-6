@@ -899,12 +899,19 @@ mod host {
         }
     }
 
-    /// Asks every open pad to stop its motors (the game is ending: a pad
-    /// left rumbling would run on until it is switched off). Their readers
+    /// Asks every open pad to stop its motors and release DualSense adaptive
+    /// triggers (the game is ending: a pad left rumbling or with latched trigger
+    /// resistance would stay active until switched off, #875). Their readers
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
+        *super::HOOKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+        *super::LEVELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -1835,6 +1842,16 @@ mod tests {
         }
         eprintln!("sending the fixed trigger effect for 8 seconds");
         std::thread::sleep(Duration::from_secs(8));
+    }
+
+    #[test]
+    fn zero_strength_vibration_releases_trigger_off() {
+        use super::super::ps5_trigger::{Trigger as Ps5Effect, encode};
+        assert_eq!(
+            encode(Ps5Effect::Vibration { position: 0, amplitude: 0, frequency: 40 }),
+            effect_off()
+        );
+        assert_eq!(encode_multi_position(0x21, [0; 10], 0), effect_off());
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then

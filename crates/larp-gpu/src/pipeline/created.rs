@@ -243,21 +243,52 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let (records, whole) = parse(&bytes);
-        let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
+        let (recipes_res, shaders_res, quads) = std::thread::scope(|scope| {
+            let recipes = scope.spawn(|| match std::fs::read(dir.join(FILE)) {
+                Ok(bytes) => Ok(parse(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), 0)),
+                Err(error) => Err(error),
+            });
+            let shaders = scope.spawn(|| shader_index(&dir.join(SHADERS_FILE)));
+            let quads = read_key_file(dir, QUADS_FILE);
+            (
+                recipes.join().expect("catalog recipes reader panicked"),
+                shaders.join().expect("catalog shaders reader panicked"),
+                quads,
+            )
+        });
+        let (records, whole) = recipes_res?;
+        let (shaders, shaders_whole) = shaders_res?;
         Ok(Self {
             keys: records.iter().map(Listed::key).collect(),
             whole,
             shaders,
             shaders_whole,
-            quads: read_key_file(dir, QUADS_FILE),
+            quads,
             drawn: read_key_file(dir, DRAWN_FILE),
         })
+    }
+}
+
+/// Seeds the cached on-disk catalog index from data already parsed during
+/// startup preloading so the first [`save`] never re-reads or re-hashes it.
+pub(crate) fn seed_disk(
+    keys: HashSet<String>,
+    whole: u64,
+    shaders: HashSet<String>,
+    shaders_whole: u64,
+    quads: HashSet<String>,
+) {
+    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.is_none() {
+        *disk = Some(Disk {
+            keys,
+            whole,
+            shaders,
+            shaders_whole,
+            quads,
+            drawn: drawn(),
+        });
     }
 }
 
@@ -460,6 +491,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
@@ -473,33 +505,130 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+/// What [`super::make`]'s listed thread reads at the start: the recipes and
+/// the length of their file up to its last whole record, the stored
+/// containers' bytes, the keys with a quad mask variant, and whether both
+/// catalog files were read whole or are absent. Only a complete read may
+/// seed [`DISK`] ([`seed_disk`]).
+pub(crate) struct StartupCatalog {
+    pub(crate) list: Vec<Listed>,
+    pub(crate) whole: u64,
+    pub(crate) shader_bytes: Vec<u8>,
+    pub(crate) quads: HashSet<String>,
+    pub(crate) complete: bool,
+}
+
+/// Reads `created-pipelines.bin`, `created-shaders.bin` and
+/// `quad-pipelines.txt` of the cache folder in parallel ([`StartupCatalog`]).
+pub(crate) fn load_startup_catalog() -> StartupCatalog {
+    match super::blobs::dir() {
+        Some(dir) => load_startup_catalog_in(dir),
+        None => StartupCatalog {
+            list: Vec::new(),
+            whole: 0,
+            shader_bytes: Vec::new(),
+            quads: HashSet::new(),
+            complete: false,
+        },
+    }
+}
+
+/// [`load_startup_catalog`] in `dir`. An absent file is an empty catalog;
+/// one that cannot be read (a sharing violation, say) is unknown: the
+/// catalog is then not complete, and the first save reads the files again
+/// (`Disk::read`) instead of writing over them from length 0.
+fn load_startup_catalog_in(dir: &Path) -> StartupCatalog {
+    let read = |name: &str| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                file = name,
+                "pipelines: a catalog file could not be read at the start; the earlier runs' pipelines it \
+                 names are not queued, and the first save reads it again"
+            );
+            None
+        }
+    };
+    std::thread::scope(|scope| {
+        let recipes = scope.spawn(|| read(FILE));
+        let shaders = scope.spawn(|| read(SHADERS_FILE));
+        let quads = read_key_file(dir, QUADS_FILE);
+        let recipes = recipes.join().expect("startup catalog recipes thread panicked");
+        let shaders = shaders.join().expect("startup catalog shaders thread panicked");
+        let complete = recipes.is_some() && shaders.is_some();
+        let (list, whole) = parse(&recipes.unwrap_or_default());
+        StartupCatalog { list, whole, shader_bytes: shaders.unwrap_or_default(), quads, complete }
+    })
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>, u64);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
-        });
-        Self(entries)
+        if !bytes.starts_with(SHADERS_TAG) {
+            return Self(HashMap::new(), 0);
+        }
+        let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+        let mut whole = SHADERS_TAG.len();
+        let mut containers = Vec::new();
+        while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            whole += 4 + container.len();
+            containers.push(container);
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+        let mut entries = HashMap::with_capacity(containers.len());
+        if containers.len() < 32 || threads <= 1 {
+            for container in containers {
+                let full = blake3::hash(container);
+                entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            }
+        } else {
+            let chunk_size = containers.len().div_ceil(threads);
+            let hashed: Vec<Vec<(String, blake3::Hash, &'a [u8])>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = containers
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&container| {
+                                    let full = blake3::hash(container);
+                                    (full.to_hex()[..16].to_owned(), full, container)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("listed shaders hashing thread panicked"))
+                    .collect()
+            });
+            for chunk in hashed {
+                for (short, full, container) in chunk {
+                    entries.insert(short, (full, container, None));
+                }
+            }
+        }
+        Self(entries, whole as u64)
+    }
+
+    pub(crate) fn whole(&self) -> u64 {
+        self.1
+    }
+
+    pub(crate) fn shader_hashes(&self) -> HashSet<String> {
+        self.0.keys().cloned().collect()
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
     }
-}
-
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
-pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
@@ -554,9 +683,9 @@ impl Listed {
         Some(graphics)
     }
 
-    /// The key the title pipeline has across runs (`make::key_of`).
+    /// The key the title pipeline has across runs (`make::key_of_hashed`).
     pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+        super::make::key_of_hashed(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
     }
 }
 
@@ -650,13 +779,6 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
-}
-
 #[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;
@@ -721,6 +843,69 @@ mod tests {
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absent catalog is complete and empty; one whose file cannot be
+    /// read is not complete (so it must not seed `DISK`); a readable one is
+    /// complete, with its length up to the last whole record.
+    #[test]
+    fn startup_catalog_is_complete_only_when_both_files_read_or_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-startup-catalog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let absent = load_startup_catalog_in(&dir);
+        assert!(absent.complete);
+        assert!(absent.list.is_empty() && absent.shader_bytes.is_empty());
+        assert_eq!(absent.whole, 0);
+
+        // A directory where a file should be: a read error that is not NotFound.
+        for name in [FILE, SHADERS_FILE] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            assert!(!load_startup_catalog_in(&dir).complete, "{name} unreadable");
+            std::fs::remove_dir_all(dir.join(name)).unwrap();
+        }
+
+        let mut shaders = SHADERS_TAG.to_vec();
+        shaders.extend_from_slice(&4u32.to_le_bytes());
+        shaders.extend_from_slice(b"abcd");
+        std::fs::write(dir.join(SHADERS_FILE), &shaders).unwrap();
+        std::fs::write(dir.join(FILE), TAG).unwrap();
+        let read = load_startup_catalog_in(&dir);
+        assert!(read.complete);
+        assert_eq!(read.shader_bytes, shaders);
+        assert_eq!(read.whole, TAG.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listed_shaders_parallel_hashing_matches_sequential_and_records_whole() {
+        let mut file = SHADERS_TAG.to_vec();
+        let mut expected = HashMap::new();
+        for i in 0u32..96 {
+            let payload = format!("parallel-shader-container-{i:04}");
+            let bytes = payload.as_bytes();
+            file.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            file.extend_from_slice(bytes);
+            let full = blake3::hash(bytes);
+            expected.insert(full.to_hex()[..16].to_owned(), (full, bytes.to_vec()));
+        }
+        let whole = file.len() as u64;
+        // Append a torn trailing record to verify `whole()` stops at the last complete entry.
+        file.extend_from_slice(&64u32.to_le_bytes());
+        file.extend_from_slice(b"torn");
+
+        let stored = ListedShaders::new(&file);
+        assert_eq!(stored.whole(), whole);
+        assert_eq!(stored.shader_hashes().len(), 96);
+        for (short, (full, payload)) in &expected {
+            let entry = stored.0.get(short).expect("missing shader hash");
+            assert_eq!(entry.0, *full);
+            assert_eq!(entry.1, payload.as_slice());
+        }
     }
 
     #[test]

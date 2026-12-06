@@ -266,7 +266,8 @@ impl VramTable {
     }
 
     /// Writes `value` at dword `index`, marking its 4 KiB page dirty when
-    /// running in staged VRAM mode.
+    /// running in staged VRAM mode. No-op writes that leave the value
+    /// unchanged skip marking the page dirty (avoiding needless GPU flushes).
     #[inline]
     pub(crate) fn write_u32(&self, index: u32, value: u32) {
         let byte_off = u64::from(index) * 4;
@@ -274,7 +275,13 @@ impl VramTable {
             return;
         }
         if !self.shadow.is_empty() {
-            self.shadow[index as usize].store(value, Ordering::Release);
+            let slot = &self.shadow[index as usize];
+            if slot.load(Ordering::Relaxed) == value {
+                return;
+            }
+            if slot.swap(value, Ordering::AcqRel) == value {
+                return;
+            }
             let page = (byte_off as usize) >> PAGE_SHIFT;
             self.dirty[page >> 6].fetch_or(1u64 << (page & 63), Ordering::Release);
             self.any_dirty.store(true, Ordering::SeqCst);
@@ -351,6 +358,49 @@ pub(crate) fn take_dirty_runs(dirty: &[AtomicU64], total_bytes: u64) -> Vec<(u64
     runs
 }
 
+/// Copies `len` bytes starting at `offset` from an `AtomicU32` CPU-RAM shadow
+/// into write-combined `UPLOAD` memory (`dst_ptr`) in 4 KiB L1-cached bounce
+/// chunks, so writes to WC memory issue as contiguous streaming `memcpy` bursts
+/// instead of per-dword scalar stores while remaining 100% atomic-load sound.
+fn copy_shadow_to_wc(shadow: &[AtomicU32], offset: u64, len: u64, dst_ptr: *mut u8) {
+    const BOUNCE_DWORDS: usize = (PAGE_BYTES as usize) / 4;
+    thread_local! {
+        static PAGE_BOUNCE: std::cell::RefCell<[u32; BOUNCE_DWORDS]> =
+            const { std::cell::RefCell::new([0u32; BOUNCE_DWORDS]) };
+    }
+    let mut start_dw = (offset as usize) / 4;
+    let mut rem_dw = (len as usize) / 4;
+    let mut dst_off = 0usize;
+    PAGE_BOUNCE.with(|cell| {
+        let mut bounce = cell.borrow_mut();
+        while rem_dw > 0 {
+            let chunk = rem_dw.min(BOUNCE_DWORDS);
+            for i in 0..chunk {
+                bounce[i] = shadow[start_dw + i].load(Ordering::Relaxed);
+            }
+            // SAFETY: `dst_off + chunk * 4 <= len`; `bounce` and `dst_ptr` do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bounce.as_ptr().cast::<u8>(),
+                    dst_ptr.add(dst_off),
+                    chunk * 4,
+                );
+            }
+            start_dw += chunk;
+            rem_dw -= chunk;
+            dst_off += chunk * 4;
+        }
+    });
+    let rem_bytes = (len as usize) & 3;
+    if rem_bytes != 0 {
+        let tail_val = shadow[start_dw].load(Ordering::Relaxed).to_le_bytes();
+        // SAFETY: `dst_off + rem_bytes == len`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tail_val.as_ptr(), dst_ptr.add(dst_off), rem_bytes);
+        }
+    }
+}
+
 /// Flushes all dirty 4 KiB pages of `Memory::directory` and staged `VramTable`s
 /// into fresh disjoint ring-upload slices and submits them inline on `host`'s
 /// graphics queue ahead of submission `number` (ordered after prior graphics
@@ -387,31 +437,14 @@ pub(crate) fn flush_all(host: &Host, number: u64) {
                 table.remark_dirty(&runs);
                 continue;
             };
+            // Single Acquire fence pairs with all prior `shadow.swap(..., AcqRel)`
+            // / `dirty.fetch_or(..., Release)` writers before Relaxed bulk copy.
+            std::sync::atomic::fence(Ordering::Acquire);
             let mut cursor = 0u64;
             for &(offset, len) in &runs {
-                let start_dw = (offset as usize) / 4;
-                let count_dw = (len as usize) / 4;
-                // SAFETY: `dst_ptr.add(cursor)` is 4-byte aligned (pages are 4 KiB
-                // multiples and staging slices are 16-byte aligned) and has `len` bytes.
-                let dst_dw = unsafe { dst_ptr.add(cursor as usize).cast::<u32>() };
-                for i in 0..count_dw {
-                    let val = table.shadow[start_dw + i].load(Ordering::Acquire);
-                    // SAFETY: within the allocated staging slice.
-                    unsafe { dst_dw.add(i).write(val) };
-                }
-                // Copy any trailing sub-dword bytes (if `table.bytes` is not 4-byte aligned).
-                let rem = (len as usize) & 3;
-                if rem != 0 {
-                    let tail_val = table.shadow[start_dw + count_dw].load(Ordering::Acquire).to_le_bytes();
-                    // SAFETY: within the allocated staging slice.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            tail_val.as_ptr(),
-                            dst_ptr.add(cursor as usize + count_dw * 4),
-                            rem,
-                        );
-                    }
-                }
+                // SAFETY: `cursor + len <= total_bytes`.
+                let slice_dst = unsafe { dst_ptr.add(cursor as usize) };
+                copy_shadow_to_wc(&table.shadow, offset, len, slice_dst);
                 staged.push(StagedCopy {
                     to: table.card.clone(),
                     at: offset,
@@ -510,5 +543,11 @@ mod tests {
         assert_eq!(runs, vec![(PAGE_BYTES, PAGE_BYTES), (5 * PAGE_BYTES, PAGE_BYTES)]);
         assert_eq!(shadow[1024].load(Ordering::Acquire), 0xDEAD_BEEF);
         assert_eq!(shadow[5123].load(Ordering::Acquire), 0x1234_5678);
+
+        // Verify bulk copy_shadow_to_wc copies exact bytes across multi-page runs.
+        let mut out = vec![0u8; (2 * PAGE_BYTES) as usize];
+        copy_shadow_to_wc(&shadow, PAGE_BYTES, 2 * PAGE_BYTES, out.as_mut_ptr());
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 0xDEAD_BEEF);
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
     }
 }

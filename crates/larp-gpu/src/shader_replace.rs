@@ -46,8 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_SHIFTS_PACKED, SLOT_STRIDES, SLOT_TABLES,
+    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -677,6 +677,28 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
     false
 }
 
+/// Precompiled replacement DXIL shaders bind the legacy 8 MiB shift table
+/// (`SLOT_SHIFTS`, `t253 space1`), whereas translated shaders bind the 512 KiB
+/// 2-bit packed shift table (`SLOT_SHIFTS_PACKED`, `t247 space1`). When a
+/// replacement binds `t253` and the translated program declared `t247`, swap
+/// `t247 -> t253` in `with.root_srvs` so the host root signature and `draw.rs`
+/// bind the 8 MiB table the replacement expects.
+fn remap_legacy_shifts(with: &mut HostShader, bindings: &[Binding]) {
+    let wants_legacy_shifts = bindings.iter().any(|b| {
+        b.kind == 4
+            && !b.structure
+            && b.space == ROOT_CBV_SPACE
+            && b.lower <= b.upper
+            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
+    });
+    if wants_legacy_shifts
+        && !with.root_srvs.contains(&SLOT_SHIFTS)
+        && let Some(pos) = with.root_srvs.iter().position(|&s| s == SLOT_SHIFTS_PACKED)
+    {
+        with.root_srvs[pos] = SLOT_SHIFTS;
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -685,7 +707,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -698,6 +720,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    remap_legacy_shifts(&mut with, &file.bindings);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -913,4 +936,59 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_host(root_srvs: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_shifts_remap_accepts_t253_when_translation_declares_t247() {
+        let mut host = empty_host(vec![SLOT_TABLES, SLOT_STRIDES, SLOT_SHIFTS_PACKED]);
+        let legacy = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_SHIFTS),
+            upper: u32::from(SLOT_SHIFTS),
+            structure: false,
+        };
+        assert!(!declared(&host, &legacy, u32::from(SLOT_SHIFTS)));
+        remap_legacy_shifts(&mut host, &[legacy]);
+        assert!(declared(&host, &legacy, u32::from(SLOT_SHIFTS)));
+        assert!(!host.root_srvs.contains(&SLOT_SHIFTS_PACKED));
+        assert!(host.root_srvs.contains(&SLOT_SHIFTS));
+    }
+
+    #[test]
+    fn legacy_shifts_remap_does_not_invent_t253_when_neither_shift_slot_declared() {
+        let mut host = empty_host(vec![SLOT_TABLES]);
+        let legacy = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_SHIFTS),
+            upper: u32::from(SLOT_SHIFTS),
+            structure: false,
+        };
+        remap_legacy_shifts(&mut host, &[legacy]);
+        assert!(!declared(&host, &legacy, u32::from(SLOT_SHIFTS)));
+    }
 }

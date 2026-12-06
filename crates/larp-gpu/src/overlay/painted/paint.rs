@@ -1053,7 +1053,11 @@ pub(super) fn paint_overlay(
         }
     }
 
-    bottom_graphs(&mut c, s, kx, k, by, false, 1.25);
+    // The bottom bar's graphs only where both show: with one or none, `painted::strips` makes its
+    // own (or none), and this bar would be painted for nothing.
+    if panels::shows(Part::FpsGraph) && panels::shows(Part::FrameGraph) {
+        bottom_graphs(&mut c, s, kx, k, by, false, 1.25);
+    }
     c
 }
 

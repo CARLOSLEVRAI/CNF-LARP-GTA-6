@@ -368,13 +368,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// `LARP_PIPELINE_DROP_GRACE_MS` (default 1500; 0 = a single drop).
 fn drop_grace() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
-    *MS.get_or_init(|| std::env::var("LARP_PIPELINE_DROP_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500))
+    *MS.get_or_init(|| parse_drop_grace(std::env::var("LARP_PIPELINE_DROP_GRACE_MS").ok().as_deref()))
+}
+
+/// [`drop_grace`]'s value: whole ms, 1500 when unset or not a number.
+fn parse_drop_grace(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
 }
 
 /// Whether a budgeted wait may drop a draw with `p` now ([`drop_grace`]).
 fn may_drop(p: &Pending) -> bool {
-    let at = p.dropped_at_ms.load(Ordering::Relaxed);
-    at == 0 || crate::host::now_ms().saturating_sub(at) < drop_grace()
+    may_drop_at(p.dropped_at_ms.load(Ordering::Relaxed), crate::host::now_ms(), drop_grace())
+}
+
+/// [`may_drop`] at host ms `now`: never dropped (`dropped_at` 0), or first
+/// dropped less than `grace` ms ago. A grace of 0 allows the first drop only.
+fn may_drop_at(dropped_at: u64, now: u64, grace: u64) -> bool {
+    dropped_at == 0 || now.saturating_sub(dropped_at) < grace
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1569,6 +1579,34 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn drop_grace_parses_whole_ms_and_defaults_to_1500() {
+        assert_eq!(parse_drop_grace(None), 1500);
+        assert_eq!(parse_drop_grace(Some("")), 1500);
+        assert_eq!(parse_drop_grace(Some("invalid")), 1500);
+        assert_eq!(parse_drop_grace(Some("-5")), 1500);
+        assert_eq!(parse_drop_grace(Some("0")), 0);
+        assert_eq!(parse_drop_grace(Some(" 250 ")), 250);
+    }
+
+    #[test]
+    fn may_drop_allows_retries_only_within_the_grace() {
+        // Never dropped: always allowed, whatever the grace.
+        assert!(may_drop_at(0, 5_000, 0));
+        assert!(may_drop_at(0, 5_000, 1500));
+        // Grace 0: the first drop only (the single drop of #335).
+        assert!(!may_drop_at(5_000, 5_000, 0));
+        assert!(!may_drop_at(5_000, 5_001, 0));
+        // Within the grace: retried drops allowed.
+        assert!(may_drop_at(5_000, 5_000, 1500));
+        assert!(may_drop_at(5_000, 6_499, 1500));
+        // Past the grace: the draw waits in full.
+        assert!(!may_drop_at(5_000, 6_500, 1500));
+        assert!(!may_drop_at(5_000, 60_000, 1500));
+        // A clock behind the drop's stamp counts as within the grace.
+        assert!(may_drop_at(5_000, 4_000, 1500));
     }
 
     #[test]

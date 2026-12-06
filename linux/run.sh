@@ -294,6 +294,7 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
+LARP_TOUCHPADS:               ${LARP_TOUCHPADS:-1 (linux/touchpads.py started for the game)}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
@@ -327,15 +328,43 @@ echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
 exit /b %LARP_RC%
 EOF
 
+# Steam Controller touchpads: under Proton the game cannot see them (winebus
+# keeps the interfaces that carry them from Windows), so linux/touchpads.py
+# reads them on this side and hands them to larp over UDP on 127.0.0.1. It
+# opens only Valve's pads, and only while the game asks for them.
+# LARP_TOUCHPADS=0: not started.
+TOUCHPADS_PID=""
+TOUCHPADS_LOG="$(dirname "$LARP_LINUX_LOG")/touchpads.log"
+start_touchpads_helper() {
+  local helper="$SCRIPT_DIR/touchpads.py"
+  [[ "${LARP_TOUCHPADS:-1}" != "0" && -f "$helper" ]] || return 0
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'note: python3 not found; Steam Controller touchpads stay off.\n' >&2
+    return 0
+  fi
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f 'python[0-9.]* .*touchpads\.py' >/dev/null 2>&1; then
+    # One runs already (started by hand or as a service).
+    return 0
+  fi
+  python3 -I "$helper" >> "$TOUCHPADS_LOG" 2>&1 &
+  TOUCHPADS_PID=$!
+}
+
 TAIL_PID=""
 cleanup() {
   if [[ -n "$TAIL_PID" ]]; then
     kill "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
   fi
+  if [[ -n "$TOUCHPADS_PID" ]]; then
+    kill "$TOUCHPADS_PID" 2>/dev/null || true
+    wait "$TOUCHPADS_PID" 2>/dev/null || true
+  fi
   rm -f "$BATCH_FILE"
 }
 trap cleanup EXIT
+
+start_touchpads_helper
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
   tail -n +1 -f "$LARP_LINUX_LOG" &

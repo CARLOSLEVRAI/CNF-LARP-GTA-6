@@ -4,9 +4,9 @@
 //! left one is the d-pad: pressed in, the quarter the finger is in (up, down,
 //! left or right of the middle) is held until it is let go.
 //!
-//! The touchpads come from SDL where `SDL3.dll` sees them (`sdl`, Windows;
-//! under Wine, winebus hands the Steam Controller on as an XInput pad with no
-//! touchpads, so they stay out of reach there). A pad with one
+//! The touchpads come from SDL where `SDL3.dll` sees them (`sdl`, Windows),
+//! else from the Linux helper (`touchbridge`): under Wine, winebus hands the
+//! Steam Controller on as an XInput pad with no touchpads. A pad with one
 //! touchpad (DualShock 4, DualSense) is left as it is. `LARP_TOUCHPADS=0`
 //! turns this off. The right one's speed is a factor (1 the default): the F10
 //! menu's "Touchpad camera speed" (`touchpad_speed`), `LARP_TOUCHPAD_SENS`.

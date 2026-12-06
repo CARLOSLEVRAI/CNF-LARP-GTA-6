@@ -7,7 +7,8 @@
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`). A pad with two
 //! touchpads (the Steam Controller) has them turn the camera and press the
-//! d-pad (`touchpad`), read by SDL.
+//! d-pad (`touchpad`): read by SDL, or under Wine sent by the Linux helper
+//! `linux/touchpads.py` (`touchbridge`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -32,6 +33,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod touchbridge;
 mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -756,7 +758,12 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let touch: [_; PADS] = std::array::from_fn(|slot| source.touchpads(slot));
+            // The touchpads: the source's, else the Linux helper's.
+            let touch: [_; PADS] = std::array::from_fn(|slot| {
+                source
+                    .touchpads(slot)
+                    .or_else(|| touchbridge::touchpads(slot))
+            });
             touchpad::apply(&mut pads, &touch);
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -918,6 +925,9 @@ pub fn set_touchpad_aim_speed(speed: f64) {
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
+    if touchpad::enabled() {
+        touchbridge::start();
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {

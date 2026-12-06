@@ -78,6 +78,14 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
   printf '  umu-run:     %s\n' "$(command -v umu-run || echo MISSING)"
   printf '  winetricks:  %s\n' "$(command -v winetricks || echo MISSING)"
+  # Optional: Steam Controller touchpads (linux/touchpads.py, started by run.sh).
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '  touchpads:   off (no python3; optional, Steam Controller touchpads only)\n'
+  elif python3 -I -c 'import ctypes, ctypes.util, os, sys; ctypes.CDLL(os.environ.get("LARP_SDL3_LIB") or ctypes.util.find_library("SDL3") or "libSDL3.so.0")' 2>/dev/null; then
+    printf '  touchpads:   ready (python3 + SDL3)\n'
+  else
+    printf '  touchpads:   off (no SDL3 library; optional, Steam Controller touchpads only)\n'
+  fi
   if [[ -f "$WINEPREFIX/pfx/system.reg" ]]; then
     printf '  prefix init: yes\n'
   else

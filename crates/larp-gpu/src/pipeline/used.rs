@@ -78,12 +78,14 @@ struct Used {
 
 impl Used {
     /// Reads the list in `dir`, keeps its `max` most recent keys and, when
-    /// the file held more lines than those, writes it again with them alone.
+    /// the file needs pruning or a final newline, rewrites it before appending.
     fn open(dir: &Path, max: usize) -> Used {
         let path = dir.join(FILE);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let kept = recent(&text, max);
-        if text.lines().count() > kept.len() {
+        // A run can end after the last hex digit but before the newline.
+        // Separate that valid key from the next append.
+        if (!text.is_empty() && !text.ends_with('\n')) || text.lines().count() > kept.len() {
             let whole: String = kept.iter().map(|k| format!("{k}\n")).collect();
             let tmp = dir.join(format!("{FILE}.tmp"));
             if std::fs::write(&tmp, whole).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
@@ -148,6 +150,21 @@ mod tests {
     const A: &str = "0123456789abcdef0123456789abcdef";
     const B: &str = "ffffffffffffffffffffffffffffffff";
     const C: &str = "00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn appending_after_a_complete_key_without_a_newline_preserves_both_keys() {
+        let dir = std::env::temp_dir().join(format!("larp-used-newline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), A).unwrap();
+        let mut run = Used::open(&dir, 2);
+        run.note(B);
+        drop(run);
+
+        let next = Used::open(&dir, 2);
+        assert!(next.earlier.contains(A) && next.earlier.contains(B));
+        drop(next);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_most_recent_keys_are_kept_each_at_its_last_line() {

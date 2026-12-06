@@ -13,8 +13,10 @@
 //!
 //! A placed buffer is not zeroed as a committed one is: only for copies whose
 //! every byte up to their length goes up from title memory before it is read
-//! (`Shadow::uploaded_copy`'s). Memory of heaps is counted into the copies'
-//! pool whole, as the card takes it.
+//! (`Shadow::uploaded_copy`'s); where no upload memory can be made for that
+//! first upload, `lookup` makes a committed (zeroed) copy instead.
+//! Memory of heaps is counted into the copies' pool whole, as the card takes
+//! it.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;

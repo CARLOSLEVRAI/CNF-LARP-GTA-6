@@ -110,13 +110,19 @@ pub(crate) fn in_use_is(dir: PathBuf) {
 /// `dir` as it can be written to the file and used: it must be writable as an
 /// ini value (a `;` or `#` would start a comment) and pass the start's own
 /// rules (outside the source tree, can be made). Made if it is not there.
-pub(super) fn validate(dir: &Path) -> Result<PathBuf, String> {
+pub(super) fn validate(kind: Kind, dir: &Path) -> Result<PathBuf, String> {
     if dir.to_string_lossy().contains([';', '#']) {
-        return Err("a folder with ; or # in its path cannot be saved in settings.ini \
-                    (set LARP_PIPELINE_CACHE_DIR instead)"
-            .to_owned());
+        return Err(format!(
+            "a folder with ; or # in its path cannot be saved in settings.ini (set {} instead)",
+            kind.env()
+        ));
     }
-    larp_core::config::cache_dir_at(dir).map_err(|e| format!("{e:#}"))
+    match kind {
+        Kind::Cache => larp_core::config::cache_dir_at(dir),
+        // The same rules as `larp run`'s start (a drive root is refused).
+        Kind::Saves => larp_core::config::saves_dir_at(dir),
+    }
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// `text` in at most `width` characters, its end kept (`...` before it).
@@ -322,21 +328,35 @@ mod tests {
 
     #[test]
     fn a_path_that_an_ini_value_cannot_hold_is_refused_before_anything_is_made() {
-        for bad in [r"D:\a;b", r"D:\a#b"] {
-            let e = validate(Path::new(bad)).unwrap_err();
-            assert!(e.contains("cannot be saved"), "{bad}: {e}");
+        for kind in [Kind::Cache, Kind::Saves] {
+            for bad in [r"D:\a;b", r"D:\a#b"] {
+                let e = validate(kind, Path::new(bad)).unwrap_err();
+                assert!(e.contains("cannot be saved"), "{bad}: {e}");
+                // The advice names this folder's own variable.
+                assert!(e.contains(kind.env()), "{bad}: {e}");
+            }
         }
     }
 
     #[test]
     fn a_folder_is_made_and_a_file_is_refused() {
         let root = std::env::temp_dir().join(format!("larp-cachedir-{}", std::process::id()));
-        let made = validate(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
+        let made = validate(Kind::Cache, &root.join("a").join("pipelines")).expect("a folder under the temporary folder");
         assert!(made.is_dir());
         let file = root.join("file");
         std::fs::write(&file, b"x").unwrap();
-        assert!(validate(&file.join("pipelines")).is_err());
+        assert!(validate(Kind::Cache, &file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_is_refused_for_the_saves_only() {
+        let e = validate(Kind::Saves, Path::new(r"E:\")).unwrap_err();
+        assert!(e.contains("drive root"), "{e}");
+        // Compiled pipelines may sit on a drive's top level; its check is not run
+        // here (it would create folders on the drive): only the rule is.
+        assert!(larp_core::config::saves_dir_at(Path::new(r"E:\")).is_err());
     }
 
     #[test]

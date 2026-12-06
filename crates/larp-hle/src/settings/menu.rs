@@ -862,12 +862,7 @@ fn apply_picked_folder(s: &mut State, kind: folders::Kind, result: Result<Option
     s.menu.note = Some(match result {
         Ok(None) => "Cancelled: the folder stays as it was.".to_owned(),
         Err(e) => format!("The folder dialog failed ({e})."),
-        Ok(Some(dir)) => match folders::validate(&dir) {
-            Ok(dir) if kind.in_use().is_some_and(|now| now == dir) && folder_wanted(s, kind).0.is_none() => {
-                // The default folder chosen by hand: the file says so.
-                set_folder(s, kind, None);
-                return;
-            }
+        Ok(Some(dir)) => match folders::validate(kind, &dir) {
             Ok(dir) => {
                 set_folder(s, kind, Some(&dir));
                 return;
@@ -1564,4 +1559,86 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::{Menu, State, apply_picked_folder, folders};
+    use crate::settings::{file, layer_value_in};
+
+    fn state_in(dir: &std::path::Path) -> State {
+        State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(&file::default_text()),
+            opts: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-storage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn picking_the_folder_in_use_again_after_a_reset_writes_that_folder() {
+        // The run started with `chosen` (its file line has since been reset to
+        // default): picking `chosen` again must write it, not `default`.
+        let root = scratch("repick");
+        let chosen = root.join("pipelines");
+        folders::in_use_is(chosen.clone());
+        let mut s = state_in(&root);
+        assert_eq!(layer_value_in(&s.file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        apply_picked_folder(&mut s, folders::Kind::Cache, Ok(Some(chosen.clone())));
+        let written = layer_value_in(&s.file.text(), "pipeline_cache_dir").expect("the key is in the file");
+        assert_eq!(std::path::PathBuf::from(&written), std::path::absolute(&chosen).unwrap());
+        assert_ne!(written, "default");
+        // And on disk, where the next start reads it.
+        let on_disk = std::fs::read_to_string(root.join("settings.ini")).unwrap();
+        assert_eq!(layer_value_in(&on_disk, "pipeline_cache_dir"), Some(written));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picked_saves_folder_is_written_and_nothing_in_it_or_the_old_one_is_touched() {
+        let root = scratch("saves");
+        let old = root.join("saves");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("slot1.sav"), b"old save").unwrap();
+        let new = root.join("elsewhere").join("saves");
+        let mut s = state_in(&root);
+        apply_picked_folder(&mut s, folders::Kind::Saves, Ok(Some(new.clone())));
+        assert!(layer_value_in(&s.file.text(), "saves_dir").is_some_and(|v| v != "default"));
+        assert_eq!(std::fs::read(old.join("slot1.sav")).unwrap(), b"old save");
+        assert_eq!(std::fs::read_dir(&new).unwrap().count(), 0, "nothing was copied");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_picked_for_the_saves_is_refused_and_the_file_stays() {
+        let root = scratch("root");
+        let mut s = state_in(&root);
+        let before = s.file.text();
+        apply_picked_folder(&mut s, folders::Kind::Saves, Ok(Some(std::path::PathBuf::from(r"E:\"))));
+        assert_eq!(s.file.text(), before);
+        assert!(!root.join("settings.ini").exists(), "nothing was written");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("cannot be used") && n.contains("drive root")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_with_a_semicolon_names_the_saves_variable_for_the_saves() {
+        let root = scratch("semi");
+        let mut s = state_in(&root);
+        apply_picked_folder(&mut s, folders::Kind::Saves, Ok(Some(root.join("a;b"))));
+        let note = s.menu.note.clone().unwrap();
+        assert!(note.contains("LARP_SAVES_DIR") && !note.contains("LARP_PIPELINE_CACHE_DIR"), "{note}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

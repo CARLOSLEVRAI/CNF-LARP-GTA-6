@@ -88,6 +88,21 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// [`cache_dir_at`] for the saves folder. A bare drive (or share) root such as
+/// `E:\` is refused: the title's save provider needs a folder with a parent
+/// and fails every save on a root, and the saves would be strewn over the
+/// drive's top level. Refused before anything is made.
+pub fn saves_dir_at(dir: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    anyhow::ensure!(
+        abs.parent().is_some_and(|p| !p.as_os_str().is_empty()),
+        "{} is a drive root: choose or create a folder on it (e.g. {})",
+        abs.display(),
+        abs.join("larp-saves").display()
+    );
+    cache_dir_at(&abs)
+}
+
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -104,6 +119,19 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_drive_root_is_no_saves_folder_and_a_folder_on_it_is() {
+        for root in [r"E:\", r"C:\", r"\\server\share\"] {
+            let e = saves_dir_at(Path::new(root)).unwrap_err().to_string();
+            assert!(e.contains("drive root"), "{root}: {e}");
+        }
+        let here = std::env::temp_dir().join(format!("larp-savesdir-{}", std::process::id())).join("saves");
+        let made = saves_dir_at(&here).expect("a folder under the temporary folder");
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(made.parent().unwrap());
     }
 
     #[test]

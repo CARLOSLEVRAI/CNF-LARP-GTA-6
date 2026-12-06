@@ -346,7 +346,7 @@ mod pipeline_residency_tests {
 /// that cannot be used ends the start, since the default folder would show
 /// other saves than the user's and the next save would split them.
 fn saves_dir(cfg: &larp_core::Config, title_id: u32) -> Result<Option<std::path::PathBuf>> {
-    use larp_core::config::{PipelinesFrom, cache_dir_at, saves_override};
+    use larp_core::config::{PipelinesFrom, saves_dir_at, saves_override};
     let settings = cfg.data_dir.join(format!("{title_id:08X}")).join("settings.ini");
     let setting = larp_hle::settings::layer_value(&settings, "saves_dir");
     let env = std::env::var_os("LARP_SAVES_DIR");
@@ -355,7 +355,7 @@ fn saves_dir(cfg: &larp_core::Config, title_id: u32) -> Result<Option<std::path:
         PipelinesFrom::Env => "LARP_SAVES_DIR".to_owned(),
         PipelinesFrom::Settings => format!("saves_dir in {}", settings.display()),
     };
-    match cache_dir_at(&dir) {
+    match saves_dir_at(&dir) {
         Ok(dir) => {
             println!("saves          kept in {} (from {by})", dir.display());
             Ok(Some(dir))

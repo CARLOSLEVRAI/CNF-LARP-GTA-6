@@ -774,4 +774,41 @@ mod tests {
         let first = vop3(V_INTERP_P1LL_F16, 1, [attr(0, 0, false), vgpr(0), 0], 0);
         let io = raise_ps(&[first[0], first[1]]);
         assert_eq!(io.interps.len(), 0, "an unread first half interpolates nothing");
-    }}
+    }    /// The same first half reaching a use through a phi node keeps its partial
+    /// value: the use is not a direct read, and dropping it would leave the
+    /// value undefined on the path the phi came from.
+    #[test]
+    fn a_first_half_read_through_a_phi_is_weighted() {
+        const S_BRANCH: u32 = 0xBF82_0000;
+        const S_CBRANCH_VCCZ: u32 = 0xBF85_0000;
+
+        let first = vop3(V_INTERP_P1LL_F16, 2, [attr(0, 0, false), vgpr(0), 0], 0);
+        let join_from_interp = S_BRANCH | 1; // over the other path's define
+        let other_path = vop1(V_MOV_B32, 2, vgpr(0));
+        let use_it = vop1(V_MOV_B32, 4, vgpr(2));
+        // 0: if vcc is zero, skip the interpolation  (1..2) to the other path
+        // 1..2: v2 = interp
+        // 3: branch over that path to the use
+        // 4: v2 = v0
+        // 5: read v2 -> a phi of the two definitions
+        let words = [
+            S_CBRANCH_VCCZ | 3,
+            first[0],
+            first[1],
+            join_from_interp,
+            other_path,
+            use_it,
+        ];
+        let io = raise_ps(&words);
+        // The branch splits the blocks, so the site is where the interpolation
+        // landed rather than a fixed index: the claim is that it is raised at
+        // all, as a weighted first half.
+        assert!(
+            io.interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "a first half read through a phi is weighted, got {:?}",
+            io.interps
+        );
+    }
+}

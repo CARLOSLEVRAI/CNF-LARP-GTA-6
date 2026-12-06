@@ -263,17 +263,38 @@ pub(crate) fn share_pool() -> bool {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if let Some(asked) = *ASKED {
+        LOGGED.call_once(|| {
+            tracing::info!(share = asked, source = "LARP_ALIAS_SHARE", "alias pool: host memory sharing");
+        });
+        return asked;
+    }
+    match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| {
+                let share = f.budget < SHARE_UNDER;
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        share,
+                        budget_mb = f.budget >> 20,
+                        share_under_mb = SHARE_UNDER >> 20,
+                        "alias pool: host memory sharing"
+                    );
+                });
+                share
+            })
+        }),
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): covers 8–16 GB cards (and `--card-budget 12288`) where
+/// unshared alias render targets and buffers waste ~1.5–2.5 GB of VRAM at
+/// 1440p+ Series X settings, while leaving 24 GB+ cards unshared unless
+/// `LARP_ALIAS_SHARE=1` is set.
+const SHARE_UNDER: u64 = 16 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

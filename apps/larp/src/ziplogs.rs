@@ -22,10 +22,12 @@ fn sanitize_text_for_user(input: &str, user: &str) -> String {
         return input.to_owned();
     }
     let bytes = input.as_bytes();
+    let user_char_count = user.chars().count();
+    let user_lower = user.to_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut copied_to = 0;
     let mut at = 0;
-    while at + 9 + user.len() <= bytes.len() {
+    while at + 9 <= bytes.len() {
         let separator = |byte| byte == b'\\' || byte == b'/';
         let profile_prefix = bytes[at].is_ascii_alphabetic()
             && bytes[at + 1] == b':'
@@ -34,20 +36,27 @@ fn sanitize_text_for_user(input: &str, user: &str) -> String {
             && separator(bytes[at + 8]);
         if profile_prefix {
             let name_start = at + 9;
-            let name_end = name_start + user.len();
-            if input
-                .get(name_start..name_end)
-                .is_some_and(|name| name.eq_ignore_ascii_case(user))
-                && (name_end == bytes.len()
-                    || separator(bytes[name_end])
-                    || (!bytes[name_end].is_ascii_alphanumeric()
-                        && !matches!(bytes[name_end], b'_' | b'-')))
-            {
-                out.push_str(&input[copied_to..name_start]);
-                out.push_str("<user>");
-                copied_to = name_end;
-                at = name_end;
-                continue;
+            if input.get(name_start..).is_some() {
+                let mut name_end = name_start;
+                let mut found = 0;
+                for (offset, ch) in input[name_start..].char_indices().take(user_char_count) {
+                    name_end = name_start + offset + ch.len_utf8();
+                    found += 1;
+                }
+                if found == user_char_count
+                    && input[name_start..name_end].to_lowercase() == user_lower
+                {
+                    let boundary = input[name_end..].chars().next();
+                    if boundary.map_or(true, |ch| {
+                        !ch.is_alphanumeric() && !matches!(ch, '_' | '-')
+                    }) {
+                        out.push_str(&input[copied_to..name_start]);
+                        out.push_str("<user>");
+                        copied_to = name_end;
+                        at = name_end;
+                        continue;
+                    }
+                }
             }
         }
         at += 1;
@@ -290,6 +299,17 @@ pub fn run() -> Result<()> {
 mod redaction_tests {
     use super::sanitize_text_for_user;
 
+    #[test]
+    fn redacts_unicode_profile_names_without_case_sensitivity() {
+        assert_eq!(
+            sanitize_text_for_user(r"C:\Users\ИвАн\Larp\logs\play.log", "иван"),
+            r"C:\Users\<user>\Larp\logs\play.log"
+        );
+        assert_eq!(
+            sanitize_text_for_user(r"D:\USERS\ЁЖ\data\settings.ini", "ёж"),
+            r"D:\USERS\<user>\data\settings.ini"
+        );
+    }
     #[test]
     fn redacts_profile_paths_independent_of_drive_and_path_casing() {
         let input = r"C:\Users\Alice\Larp\bin\larp.exe c:\USERS\ALICE\logs\play.log D:/users/Alice/data/settings.ini";

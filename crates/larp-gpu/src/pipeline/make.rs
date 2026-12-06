@@ -1008,6 +1008,28 @@ fn load_warm_index(dir: &std::path::Path, fp: &[u8; 32]) -> HashMap<[u8; 16], [u
     decode_warm_index(&bytes, fp).unwrap_or_default()
 }
 
+fn write_warm_encoded(dir: &std::path::Path, encoded: &[u8]) -> std::io::Result<()> {
+    let path = dir.join(WARM_INDEX_FILE);
+    let tmp = dir.join(format!("{WARM_INDEX_FILE}.{}.tmp", std::process::id()));
+    let write_res = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, encoded))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+#[cfg(test)]
+fn write_warm_index(
+    dir: &std::path::Path,
+    fp: &[u8; 32],
+    pairs: &HashMap<[u8; 16], [u8; 16]>,
+) -> std::io::Result<()> {
+    let encoded = encode_warm_index(fp, pairs);
+    write_warm_encoded(dir, &encoded)
+}
+
 pub(crate) fn save_warm_index() {
     if !WARM_DIRTY.swap(false, Ordering::AcqRel) {
         return;
@@ -1025,16 +1047,107 @@ pub(crate) fn save_warm_index() {
         }
         encode_warm_index(&warm_fingerprint(), pairs)
     };
-    let path = dir.join(WARM_INDEX_FILE);
-    let tmp = dir.join(format!("{WARM_INDEX_FILE}.{}.tmp", std::process::id()));
-    let write_res = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&tmp, &encoded))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = write_warm_encoded(dir, &encoded) {
+        let path = dir.join(WARM_INDEX_FILE);
         WARM_DIRTY.store(true, Ordering::Release);
         tracing::warn!(error = %e, path = %path.display(), "pipeline blobs index: not saved");
     }
+}
+
+fn try_warm_skip(
+    pending: &Pending,
+    warm_map: &HashMap<[u8; 16], [u8; 16]>,
+    on_disk: impl Fn(&[u8; 16]) -> bool,
+) -> bool {
+    if pending.computes() {
+        return false;
+    }
+    let skip = super::blobs::parse_hex_key(pending.key())
+        .and_then(|pk| warm_map.get(&pk))
+        .is_some_and(on_disk);
+    if skip {
+        pending.warmed.store(true, Ordering::Relaxed);
+    }
+    skip
+}
+
+fn build_listed_entry<F: Fn(&[u8; 16]) -> bool>(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+    quads: &HashSet<String>,
+    warm_map: &HashMap<[u8; 16], [u8; 16]>,
+    on_disk: &F,
+    base_items: &mut Vec<(String, Arc<Pending>, bool, bool)>,
+    variant_items: &mut Vec<(String, Arc<Pending>, bool)>,
+    warm_skipped: &mut u64,
+) {
+    let pending = Pending::new(shaders, graphics);
+    let key = pending.key().to_owned();
+    let computes = pending.computes();
+    let skip_base = try_warm_skip(&pending, warm_map, on_disk);
+    if skip_base {
+        *warm_skipped += 1;
+    }
+    let p = Arc::new(pending);
+    if p.graphics.is_some() && quads.contains(&key) {
+        let qp = Pending::quad_of(&p);
+        let qkey = qp.key().to_owned();
+        let skip_quad = try_warm_skip(&qp, warm_map, on_disk);
+        if skip_quad {
+            *warm_skipped += 1;
+        }
+        variant_items.push((qkey, Arc::new(qp), !skip_quad));
+    }
+    base_items.push((key, p, computes, !skip_base));
+}
+
+type ListedBatch = (
+    Vec<(String, Arc<Pending>, bool, bool)>,
+    Vec<(String, Arc<Pending>, bool)>,
+    u64,
+);
+
+fn plan_listed_queues(
+    batches: Vec<ListedBatch>,
+    shared_map: &mut HashMap<String, Arc<Pending>>,
+) -> (Vec<Arc<Pending>>, Vec<Arc<Pending>>, HashSet<String>, u64, u64, u64) {
+    let mut compute_queue = Vec::new();
+    let mut graphics_queue = Vec::new();
+    let mut keys = HashSet::with_capacity(batches.iter().map(|b| b.0.len()).sum());
+    let mut warm_skipped = 0u64;
+    let mut variants = 0u64;
+    let mut queued_total = 0u64;
+    for (base_items, variant_items, skipped) in batches {
+        warm_skipped += skipped;
+        for (key, candidate, computes, should_queue) in base_items {
+            keys.insert(key.clone());
+            let p = shared_map.entry(key).or_insert_with(|| candidate).clone();
+            queued_total += 1;
+            if should_queue
+                && !p.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&p.shaders).is_none()
+                && !p.shaders.is_empty()
+            {
+                if computes {
+                    compute_queue.push(p);
+                } else {
+                    graphics_queue.push(p);
+                }
+            }
+        }
+        for (qkey, candidate, should_queue) in variant_items {
+            let qp = shared_map.entry(qkey).or_insert_with(|| candidate).clone();
+            variants += 1;
+            if should_queue
+                && !qp.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&qp.shaders).is_none()
+                && !qp.shaders.is_empty()
+            {
+                graphics_queue.push(qp);
+            }
+        }
+    }
+    (compute_queue, graphics_queue, keys, warm_skipped, variants, queued_total)
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1105,31 +1218,16 @@ fn listed() {
             let mut variant_items = Vec::new();
             let mut warm_skipped = 0u64;
             for (recipe, shaders) in chunk {
-                let pending = Pending::new(shaders.clone(), recipe.graphics());
-                let key = pending.key().to_owned();
-                let computes = pending.computes();
-                let skip_base = !computes
-                    && super::blobs::parse_hex_key(&key)
-                        .and_then(|pk| warm_map.get(&pk))
-                        .is_some_and(super::blobs::is_on_disk_key);
-                if skip_base {
-                    pending.warmed.store(true, Ordering::Relaxed);
-                    warm_skipped += 1;
-                }
-                let p = Arc::new(pending);
-                if p.graphics.is_some() && quads.contains(&key) {
-                    let qp = Pending::quad_of(&p);
-                    let qkey = qp.key().to_owned();
-                    let skip_quad = super::blobs::parse_hex_key(&qkey)
-                        .and_then(|pk| warm_map.get(&pk))
-                        .is_some_and(super::blobs::is_on_disk_key);
-                    if skip_quad {
-                        qp.warmed.store(true, Ordering::Relaxed);
-                        warm_skipped += 1;
-                    }
-                    variant_items.push((qkey, Arc::new(qp), !skip_quad));
-                }
-                base_items.push((key, p, computes, !skip_base));
+                build_listed_entry(
+                    shaders.clone(),
+                    recipe.graphics(),
+                    &quads,
+                    &warm_map,
+                    &super::blobs::is_on_disk_key,
+                    &mut base_items,
+                    &mut variant_items,
+                    &mut warm_skipped,
+                );
             }
             (base_items, variant_items, warm_skipped)
         };
@@ -1151,46 +1249,11 @@ fn listed() {
             vec![build_chunk(&resolved_recipes)]
         };
 
-        let mut compute_queue = Vec::new();
-        let mut graphics_queue = Vec::new();
-        let mut keys = HashSet::with_capacity(resolved_recipes.len());
-        let mut warm_skipped = 0u64;
-        let mut variants = 0u64;
-        let mut queued_total = 0u64;
-        {
+        let (compute_queue, graphics_queue, keys, warm_skipped, variants, queued_total) = {
             let mut shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             let shared_map = shared_guard.get_or_insert_with(|| HashMap::with_capacity(resolved_recipes.len()));
-            for (base_items, variant_items, skipped) in batches {
-                warm_skipped += skipped;
-                for (key, candidate, computes, should_queue) in base_items {
-                    keys.insert(key.clone());
-                    let p = shared_map.entry(key).or_insert_with(|| candidate).clone();
-                    queued_total += 1;
-                    if should_queue
-                        && !p.warmed.load(Ordering::Relaxed)
-                        && super::skipped_shader(&p.shaders).is_none()
-                        && !p.shaders.is_empty()
-                    {
-                        if computes {
-                            compute_queue.push(p);
-                        } else {
-                            graphics_queue.push(p);
-                        }
-                    }
-                }
-                for (qkey, candidate, should_queue) in variant_items {
-                    let qp = shared_map.entry(qkey).or_insert_with(|| candidate).clone();
-                    variants += 1;
-                    if should_queue
-                        && !qp.warmed.load(Ordering::Relaxed)
-                        && super::skipped_shader(&qp.shaders).is_none()
-                        && !qp.shaders.is_empty()
-                    {
-                        graphics_queue.push(qp);
-                    }
-                }
-            }
-        }
+            plan_listed_queues(batches, shared_map)
+        };
         WARM_SKIPPED.fetch_add(warm_skipped, Ordering::Relaxed);
         if !compute_queue.is_empty() || !graphics_queue.is_empty() {
             if workers() {
@@ -1888,5 +1951,158 @@ mod tests {
         let mut corrupt = encoded.clone();
         corrupt[50] ^= 0xFF;
         assert!(decode_warm_index(&corrupt, &fp).is_none());
+    }
+
+    #[test]
+    fn warm_index_load_and_flush_fail_open_to_full_queue() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir_guard = TempDir(std::env::temp_dir().join(format!(
+            "larp-warm-index-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir_guard.0).unwrap();
+        let dir = &dir_guard.0;
+
+        let vs = super::super::shader("vertex", b"warm-test-vs");
+        let ps = super::super::shader("pixel", b"warm-test-ps");
+        let ms = super::super::shader("mesh", b"warm-test-ms");
+        let cs = super::super::shader("compute", b"warm-test-cs");
+
+        let mk_gfx = || {
+            (
+                vec![vs.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            )
+        };
+        let mk_mesh = || {
+            (
+                vec![ms.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            )
+        };
+        let mk_cs = || (vec![cs.clone()], None);
+
+        let sample_gfx = Pending::new(mk_gfx().0, mk_gfx().1);
+        let sample_gfx_arc = Arc::new(sample_gfx);
+        let gfx_key = sample_gfx_arc.key().to_owned();
+        let gfx_quad_key = Pending::quad_of(&sample_gfx_arc).key().to_owned();
+        let mesh_key = Pending::new(mk_mesh().0, mk_mesh().1).key().to_owned();
+        let cs_key = Pending::new(mk_cs().0, mk_cs().1).key().to_owned();
+
+        let mut quads = HashSet::new();
+        quads.insert(gfx_key.clone());
+
+        let gfx_pk = super::super::blobs::parse_hex_key(&gfx_key).unwrap();
+        let quad_pk = super::super::blobs::parse_hex_key(&gfx_quad_key).unwrap();
+        let mesh_pk = super::super::blobs::parse_hex_key(&mesh_key).unwrap();
+        let cs_pk = super::super::blobs::parse_hex_key(&cs_key).unwrap();
+
+        let gfx_bk = [0xA1u8; 16];
+        let quad_bk = [0xB2u8; 16];
+        let mesh_bk = [0xC3u8; 16];
+        let cs_bk = [0xD4u8; 16];
+
+        let mut pairs = HashMap::new();
+        pairs.insert(gfx_pk, gfx_bk);
+        pairs.insert(quad_pk, quad_bk);
+        pairs.insert(mesh_pk, mesh_bk);
+        // Include compute in the map as well to verify compute pipelines are never warm-skipped.
+        pairs.insert(cs_pk, cs_bk);
+
+        let run_listed = |warm_map: &HashMap<[u8; 16], [u8; 16]>, on_disk: &dyn Fn(&[u8; 16]) -> bool| {
+            let mut base_items = Vec::new();
+            let mut variant_items = Vec::new();
+            let mut warm_skipped = 0u64;
+            for (shaders, graphics) in [mk_gfx(), mk_mesh(), mk_cs()] {
+                build_listed_entry(
+                    shaders,
+                    graphics,
+                    &quads,
+                    warm_map,
+                    &on_disk,
+                    &mut base_items,
+                    &mut variant_items,
+                    &mut warm_skipped,
+                );
+            }
+            let mut shared_map = HashMap::new();
+            let (compute_queue, graphics_queue, _keys, planned_skipped, variants, queued_total) =
+                plan_listed_queues(vec![(base_items, variant_items, warm_skipped)], &mut shared_map);
+            assert_eq!(queued_total, 3);
+            assert_eq!(variants, 1);
+            (compute_queue, graphics_queue, planned_skipped, shared_map)
+        };
+
+        let fp = [0x42u8; 32];
+        let other_fp = [0x99u8; 32];
+        let index_path = dir.join(WARM_INDEX_FILE);
+
+        // Case A: valid flush + load skips gfx/gfx_quad/mesh (never compute), and partial disk falls back only for missing blob.
+        write_warm_index(dir, &fp, &pairs).unwrap();
+        let warm_map = load_warm_index(dir, &fp);
+        let (cq, gq, skipped, shared) = run_listed(&warm_map, &|_| true);
+        assert_eq!(skipped, 3);
+        assert!(gq.is_empty());
+        assert_eq!(cq.len(), 1);
+        assert_eq!(cq[0].key(), cs_key);
+        assert!(shared[&gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&mesh_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared[&cs_key].warmed.load(Ordering::Relaxed));
+
+        let (cq_partial, gq_partial, skipped_partial, shared_partial) =
+            run_listed(&warm_map, &|bk| *bk != mesh_bk);
+        assert_eq!(skipped_partial, 2);
+        assert_eq!(cq_partial.len(), 1);
+        assert_eq!(gq_partial.len(), 1);
+        assert_eq!(gq_partial[0].key(), mesh_key);
+        assert!(!shared_partial[&mesh_key].warmed.load(Ordering::Relaxed));
+
+        let assert_full_fallback = |warm_map: &HashMap<[u8; 16], [u8; 16]>| {
+            assert!(warm_map.is_empty());
+            let (cq, gq, skipped, shared) = run_listed(warm_map, &|_| true);
+            assert_eq!(skipped, 0);
+            assert_eq!(gq.len(), 3);
+            assert_eq!(cq.len(), 1);
+            for k in [&gfx_key, &gfx_quad_key, &mesh_key, &cs_key] {
+                assert!(!shared[k].warmed.load(Ordering::Relaxed));
+            }
+        };
+
+        // Case B: absent blobs-index.bin fails open to the full legacy queue.
+        std::fs::remove_file(&index_path).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case C: truncated blobs-index.bin fails open to the full legacy queue.
+        let valid_bytes = encode_warm_index(&fp, &pairs);
+        std::fs::write(&index_path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case D: bad footer (corrupted trailing BLAKE3 digest) fails open to the full legacy queue.
+        let mut bad_footer = valid_bytes.clone();
+        *bad_footer.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&index_path, &bad_footer).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case E: stale fingerprint fails open to the full legacy queue.
+        std::fs::write(&index_path, &valid_bytes).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &other_fp));
+
+        // Case F: flushing overwrites corrupt blobs-index.bin cleanly and leaves no .tmp behind.
+        std::fs::write(&index_path, b"corrupt-blobs-index").unwrap();
+        write_warm_index(dir, &fp, &pairs).unwrap();
+        assert_eq!(load_warm_index(dir, &fp), pairs);
+        let leftover_tmp = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
     }
 }

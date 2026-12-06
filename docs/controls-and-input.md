@@ -39,15 +39,15 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat of a car, boat, or bike (not an aircraft), `W` / `S` (`move_up` / `move_down`) are gas / brake, `Shift` / `Ctrl` lean, `Space` (`handbrake`) is handbrake (`A`), and the left mouse button fires `RB` (right mouse button does not strobe `LB`; in Cinematic Camera, RMB / LMB stay `LT` / `RT` alongside `W` / `S`).
+- **Vehicle camera auto-center** (`vehicle_auto_center = 0|auto|1` in `controls.ini`, or `LARP_VEHICLE_AUTO_CENTER=0|auto|1`): `1` (default) uses the game's behaviour, `auto` holds the camera free for 1.5 s after mouse motion before auto-centering, and `0` keeps the vehicle camera where you left it (no auto-center).
 
 Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
-`controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
+`controls.ini` is **optional** (defaults work automatically without creating it), and all bindings and options can also be edited live in-game via **`F10 -> Controls`**. To customize bindings manually:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game (or adjust them live in `F10 -> Controls`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:

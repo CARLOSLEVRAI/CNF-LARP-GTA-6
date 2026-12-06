@@ -395,12 +395,18 @@ pub(crate) fn ready_or_queue(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn quad_no_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_NO_WAIT").is_ok_and(|v| !v.is_empty() && v != "0");
+        let on = parse_quad_no_wait(std::env::var("LARP_QUAD_NO_WAIT").ok().as_deref());
         if on {
             tracing::info!("pipelines: quad mask variants being made are not waited for (LARP_QUAD_NO_WAIT)");
         }
         on
     })
+}
+
+/// `LARP_QUAD_NO_WAIT`'s value: on only for `1` (spaces around it allowed);
+/// anything else, unset or empty included, leaves it off.
+fn parse_quad_no_wait(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1595,6 +1601,22 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_quad_no_wait_is_on_only_for_one() {
+        assert!(!parse_quad_no_wait(None));
+        assert!(!parse_quad_no_wait(Some("")));
+        assert!(!parse_quad_no_wait(Some(" ")));
+        assert!(!parse_quad_no_wait(Some("0")));
+        assert!(!parse_quad_no_wait(Some("0 ")));
+        assert!(!parse_quad_no_wait(Some("false")));
+        assert!(!parse_quad_no_wait(Some("off")));
+        assert!(!parse_quad_no_wait(Some("2")));
+        assert!(!parse_quad_no_wait(Some("yes")));
+        assert!(parse_quad_no_wait(Some("1")));
+        assert!(parse_quad_no_wait(Some("1 ")));
+        assert!(parse_quad_no_wait(Some(" 1")));
     }
 
     #[test]

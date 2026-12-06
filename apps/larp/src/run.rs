@@ -144,16 +144,11 @@ pub fn run(
     //     no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox|pad: keep stock Xbox prompts
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
-        };
+        let style = prompt_style_override(env_lc.as_deref()).unwrap_or_else(auto_prompt_style);
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -620,6 +615,18 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+/// Explicit prompt-style aliases. The outer option distinguishes an
+/// unknown value (automatic selection) from an explicit Xbox choice.
+fn prompt_style_override(value: Option<&str>) -> Option<Option<larp_game::prompts::Style>> {
+    use larp_game::prompts::Style;
+    match value {
+        Some("xbox" | "pad") => Some(None),
+        Some("playstation" | "ps" | "dualsense") => Some(Some(Style::PlayStation)),
+        Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Some(Style::KeyCaps)),
+        _ => None,
+    }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -642,8 +649,28 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::pick_prompt_style;
+    use super::{pick_prompt_style, prompt_style_override};
     use larp_game::prompts::Style;
+
+    #[test]
+    fn pad_alias_forces_stock_xbox_prompts() {
+        assert_eq!(prompt_style_override(Some("pad")), Some(None));
+        assert_eq!(prompt_style_override(Some("xbox")), Some(None));
+    }
+
+    #[test]
+    fn prompt_style_overrides_recognize_existing_aliases() {
+        assert_eq!(
+            prompt_style_override(Some("playstation")),
+            Some(Some(Style::PlayStation))
+        );
+        assert_eq!(
+            prompt_style_override(Some("keys")),
+            Some(Some(Style::KeyCaps))
+        );
+        assert_eq!(prompt_style_override(Some("unknown")), None);
+        assert_eq!(prompt_style_override(None), None);
+    }
     use larp_hle::modules::gameinput::mouse::ControlsMode;
 
     #[test]

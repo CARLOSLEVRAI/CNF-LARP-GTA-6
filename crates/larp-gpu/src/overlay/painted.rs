@@ -38,7 +38,7 @@ const EVERY: Duration = Duration::from_millis(500);
 const GRAPH_MS: f64 = 30_000.0;
 /// What the percentiles cover.
 const MINUTE_MS: f64 = 60_000.0;
-/// The session's histogram: a bin each 0.1 ms, up to 250 ms.
+/// The bins of the session's histogram ([`FINE_BINS`] and [`COARSE_BINS`]).
 const SESS_BINS: usize = FINE_BINS + COARSE_BINS;
 /// Up to 250 ms a bin each 0.1 ms, then a bin each 10 ms up to 5 s (a longer frame is in the
 /// last): a pause of a second is not read as one of 250 ms.

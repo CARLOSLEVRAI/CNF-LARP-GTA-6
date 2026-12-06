@@ -279,3 +279,83 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn name_with_suffix_matches_concatenated_state() {
+    let root = b"serialized-root-signature";
+    let vs = b"vs-dxil-payload";
+    let ps = b"ps-dxil-payload";
+    let state = "graphics-state-description";
+    assert_eq!(
+        name("graphics", root, &[vs, ps], state),
+        name_with_suffix("graphics", root, &[vs, ps], state, "")
+    );
+    assert_eq!(
+        name("graphics", root, &[vs, ps], &format!("{state} quad mask")),
+        name_with_suffix("graphics", root, &[vs, ps], state, " quad mask")
+    );
+}
+
+#[test]
+fn sharded_store_persists_many_entries_in_parallel_and_reopens_warm() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let keys: Vec<String> = (0u32..64)
+        .map(|i| name("graphics", b"root", &[&i.to_le_bytes()], "state"))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        let payload = format!("compiled-blob-payload-{i:04}").into_bytes();
+        assert!(!store.on_disk(key));
+        let (res, skipped) = unless_on_disk(true, || {
+            pipeline_in(
+                Some(&store),
+                key,
+                "graphics",
+                |cached| {
+                    assert!(cached.is_none());
+                    Ok(Arc::<[u8]>::from(payload.as_slice()))
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        assert!(!skipped);
+        assert_eq!(&*res.unwrap(), payload.as_slice());
+        assert!(store.on_disk(key));
+    }
+    flush_queue(Duration::from_secs(5));
+    assert_eq!(COUNTS.queue.load(Relaxed), 0);
+    drop(store);
+
+    let reopened = disk(&scratch.0, A);
+    for (i, key) in keys.iter().enumerate() {
+        let expected = format!("compiled-blob-payload-{i:04}").into_bytes();
+        assert!(reopened.on_disk(key), "reopened shard index must see {key}");
+        let (res, skipped) = unless_on_disk(true, || {
+            pipeline_in(
+                Some(&reopened),
+                key,
+                "graphics",
+                |_| -> windows::core::Result<Arc<[u8]>> {
+                    panic!("warm graphics pipeline should be skipped")
+                },
+                |pso| Ok(pso.clone()),
+            )
+        });
+        assert!(skipped);
+        assert_eq!(res.unwrap_err().code(), E_ABORT);
+
+        let loaded = pipeline_in(
+            Some(&reopened),
+            key,
+            "graphics",
+            |cached| {
+                let bytes = cached.expect("disk blob must be passed to driver");
+                assert_eq!(bytes, expected.as_slice());
+                Ok(Arc::<[u8]>::from(bytes))
+            },
+            |pso| Ok(pso.clone()),
+        )
+        .unwrap();
+        assert_eq!(&*loaded, expected.as_slice());
+    }
+}

@@ -1887,6 +1887,62 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
 }
 
+/// Whether `desc` is a software adapter (Microsoft's Basic Render Driver or
+/// WARP), which is no hardware device.
+fn software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+/// Whether `name` at `index` is the adapter `requested` names: a DXGI index
+/// or a part of its name (case-insensitive).
+fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
+    if let Ok(wanted) = requested.parse::<u32>() {
+        wanted == index
+    } else {
+        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
+    }
+}
+
+/// The device on the adapter `LARP_D3D12_ADAPTER` names (a DXGI index or a
+/// part of its name, case ignored), when it makes one with enhanced
+/// barriers. A value that names no such adapter is said and passed over: a
+/// typo must not leave the run without a device.
+unsafe fn requested_adapter_device(requested: &str) -> Option<ID3D12Device> {
+    // SAFETY: plain adapter queries and device creation.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for index in 0..64 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            let name = String::from_utf16_lossy(&desc.Description);
+            let name = name.trim_end_matches(' ');
+            if software_adapter(&desc) || !adapter_matches(requested, index, name) {
+                continue;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            let made = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                .and_then(|()| device.ok_or_else(windows::core::Error::empty))
+                .and_then(|device| enhanced_barriers(&device).map(|()| device));
+            match made {
+                Ok(device) => {
+                    tracing::info!(adapter = name, index, "host device: adapter chosen (LARP_D3D12_ADAPTER)");
+                    return Some(device);
+                }
+                Err(e) => {
+                    tracing::warn!(adapter = name, index, error = %e, "host device: LARP_D3D12_ADAPTER's adapter made no usable device");
+                    break;
+                }
+            }
+        }
+        tracing::warn!(requested, "host device: no device on the adapter LARP_D3D12_ADAPTER names, chosen as without it");
+        None
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -2059,9 +2115,21 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
+/// `LARP_D3D12_ADAPTER` (a DXGI index or part of the adapter's name) is tried
+/// first; `default` goes straight to DXGI's default adapter, which follows
+/// Windows' per-program graphics preference.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    let requested = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    let default = requested.eq_ignore_ascii_case("default");
+    if !requested.is_empty()
+        && !default
+        && let Some(device) = unsafe { requested_adapter_device(requested) }
+    {
+        return Ok(device);
+    }
     let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+    if !default && let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)

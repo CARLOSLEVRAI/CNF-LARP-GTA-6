@@ -55,7 +55,7 @@ larp_load_config() {
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID)
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -149,22 +149,41 @@ larp_find_proton() {
     "$HOME/.steam/steam"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
   )
-  local root cand
+  # Also discover secondary Steam library folders from libraryfolders.vdf (#720).
+  local -a library_roots=()
+  local -A seen_roots=()
+  local root vdf lib cand
+  for root in "${steam_roots[@]}"; do
+    [[ -d "$root" ]] || continue
+    if [[ -z "${seen_roots[$root]:-}" ]]; then
+      seen_roots["$root"]=1
+      library_roots+=("$root")
+    fi
+    for vdf in "$root/steamapps/libraryfolders.vdf" "$root/config/libraryfolders.vdf"; do
+      [[ -r "$vdf" ]] || continue
+      while IFS= read -r lib; do
+        [[ -n "$lib" && -d "$lib" ]] || continue
+        if [[ -z "${seen_roots[$lib]:-}" ]]; then
+          seen_roots["$lib"]=1
+          library_roots+=("$lib")
+        fi
+      done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$vdf" | sed 's/\\\\/\//g')
+    done
+  done
 
   # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
   # and offer FSR's ML frame generation (an amdxc64.dll exporting
   # UpdateFfxApiProviderEx): GE-Proton 11, proton-cachyos. Proton
   # Experimental runs FSR 3.1 only.
   if [[ "$(larp_detect_gpu)" == "amd" ]]; then
-    cand="$(larp_find_fsr4_proton "${steam_roots[@]}" || true)"
+    cand="$(larp_find_fsr4_proton "${library_roots[@]}" || true)"
     if [[ -n "$cand" ]]; then
       printf '%s\n' "$cand"
       return 0
     fi
   fi
 
-  for root in "${steam_roots[@]}"; do
-    [[ -d "$root" ]] || continue
+  for root in "${library_roots[@]}"; do
     cand="$root/steamapps/common/Proton - Experimental"
     if [[ -f "$cand/proton" ]]; then
       printf '%s\n' "$cand"
@@ -172,8 +191,7 @@ larp_find_proton() {
     fi
   done
 
-  for root in "${steam_roots[@]}"; do
-    [[ -d "$root" ]] || continue
+  for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
         printf '%s\n' "$cand"
@@ -186,8 +204,15 @@ larp_find_proton() {
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
+    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
   done
+
+  while IFS= read -r cand; do
+    if [[ -f "$cand/proton" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(compgen -G "/usr/share/steam/compatibilitytools.d/proton-*" "/usr/share/steam/compatibilitytools.d/GE-Proton*" 2>/dev/null | sort -r)
 
   return 1
 }

@@ -186,11 +186,6 @@ pub fn scale() -> f32 {
     percent(&SCALE, "panel_scale")
 }
 
-/// The count of changes so far (the medium panel finds its size again after one).
-pub(crate) fn changes() -> u32 {
-    CHANGES.load(Ordering::Relaxed)
-}
-
 /// Sets an option of the panels by its key in the menu's file, at once.
 /// False if the key is not one of theirs.
 pub fn set(key: &str, value: &str) -> bool {

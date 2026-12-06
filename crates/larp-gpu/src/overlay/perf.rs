@@ -143,6 +143,11 @@ pub(crate) fn times(cpu_ms: f64, gpu_ms: f64, copy_ms: f64, back_ms: f64, sleep_
     super::painted::times(cpu_ms, gpu_ms, copy_ms, back_ms, sleep_ms, present_ms);
 }
 
+/// The draws and dispatches a frame dropped in the host's last second (the panels').
+pub(crate) fn dropped(per_frame: f64) {
+    super::painted::dropped(per_frame);
+}
+
 /// Megabytes of title memory a frame copied in the frame line's last second (0 before it).
 pub(super) fn copied() -> f32 {
     let v = f32::from_bits(COPIED.load(Ordering::Relaxed));

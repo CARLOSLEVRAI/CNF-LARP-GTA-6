@@ -3,8 +3,8 @@
 //! processor's temperature is not among what Windows gives a program.)
 
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData,
-    PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,10 +20,21 @@ pub(super) struct Sensors {
     counters: Option<Option<[isize; 3]>>,
 }
 
+impl Drop for Sensors {
+    fn drop(&mut self) {
+        if let Some(Some(all)) = self.counters {
+            // SAFETY: the query opened by `open`, not used after.
+            unsafe {
+                PdhCloseQuery(all[0] as _);
+            }
+        }
+    }
+}
+
 impl Sensors {
     fn open() -> Option<[isize; 3]> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // SAFETY: a query of ours, never closed (as long as the run), and
+        // SAFETY: a query of ours, closed with the sensors (or here, when a counter fails), and
         // counters added to it by their English names.
         unsafe {
             let mut query = std::mem::zeroed();
@@ -38,6 +49,7 @@ impl Sensors {
                 let path = wide(&format!("\\Processor Information(_Total)\\{name}"));
                 let mut counter = std::mem::zeroed();
                 if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
+                    PdhCloseQuery(query);
                     return None;
                 }
                 all[i + 1] = counter as isize;

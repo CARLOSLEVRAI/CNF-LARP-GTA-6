@@ -59,6 +59,13 @@ static BACK_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The milliseconds a frame slept for Reflex, and spent in the swap chain's `Present`.
 static SLEEP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The draws and dispatches a frame dropped in the second just counted, as f32 bits.
+static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The draws and dispatches the host dropped a frame, of the second just counted.
+pub(crate) fn dropped(per_frame: f64) {
+    DROPPED.store((per_frame as f32).to_bits(), Ordering::Relaxed);
+}
 
 /// The host's per-frame times of the second just counted.
 pub(crate) fn times(
@@ -367,7 +374,7 @@ impl Recorder {
             },
             draws,
             draws_avg: self.draws_sum.0 / self.draws_sum.1.max(1),
-            skipped: 0,
+            skipped: figure(&DROPPED).round() as u64,
             width: w,
             height: h,
             gpu_name: gpu_name.unwrap_or_default(),
@@ -455,42 +462,46 @@ fn paint_loop(from: Receiver<Ask>) {
             continue;
         }
         let mut s = frozen.snapshot(now, &rates, busy);
-        let mut extra = frozen.extra();
-        s.hw = sensors.read();
-        meter.sample();
-        s.cpu_pct = meter.total_pct;
-        s.cores_pct = meter.cores_pct.clone();
-        s.cpu_name = cpu::cpu_name().to_owned();
-        let (used, total, commit_used, commit_total) = cpu::system_memory();
-        s.sys_ram_used_gb = used as f64 / (1u64 << 30) as f64;
-        s.sys_ram_total_gb = total as f64 / (1u64 << 30) as f64;
-        extra.cpu_game_pct = game.sample();
-        extra.ram_free = total.saturating_sub(used);
-        extra.commit_left = commit_total.saturating_sub(commit_used);
-        let vram_pct = extra
-            .vram
-            .map_or(0.0, |(u, _, b)| u as f32 / b.max(1) as f32 * 100.0);
-        let ram_pct = used as f32 / total.max(1) as f32 * 100.0;
-        let fps_pct = (if s.generation.0 > 1 {
-            s.screen_fps
-        } else {
-            s.fps
-        } as f32)
-            / 60.0
-            * 100.0;
-        for (h, v) in histories
-            .iter_mut()
-            .zip([s.cpu_pct, ram_pct, vram_pct, fps_pct])
-        {
-            h.push_back(v);
-            if h.len() > 60 {
-                h.pop_front();
+        let mut extra = medium::Extra::default();
+        // (The small panel shows the rate alone: none of the sensors and queries of the others.)
+        if size != Size::Small {
+            extra = frozen.extra();
+            s.hw = sensors.read();
+            meter.sample();
+            s.cpu_pct = meter.total_pct;
+            s.cores_pct = meter.cores_pct.clone();
+            s.cpu_name = cpu::cpu_name().to_owned();
+            let (used, total, commit_used, commit_total) = cpu::system_memory();
+            s.sys_ram_used_gb = used as f64 / (1u64 << 30) as f64;
+            s.sys_ram_total_gb = total as f64 / (1u64 << 30) as f64;
+            extra.cpu_game_pct = game.sample();
+            extra.ram_free = total.saturating_sub(used);
+            extra.commit_left = commit_total.saturating_sub(commit_used);
+            let vram_pct = extra
+                .vram
+                .map_or(0.0, |(u, _, b)| u as f32 / b.max(1) as f32 * 100.0);
+            let ram_pct = used as f32 / total.max(1) as f32 * 100.0;
+            let fps_pct = (if s.generation.0 > 1 {
+                s.screen_fps
+            } else {
+                s.fps
+            } as f32)
+                / 60.0
+                * 100.0;
+            for (h, v) in histories
+                .iter_mut()
+                .zip([s.cpu_pct, ram_pct, vram_pct, fps_pct])
+            {
+                h.push_back(v);
+                if h.len() > 60 {
+                    h.pop_front();
+                }
             }
+            extra.cpu_history = histories[0].iter().copied().collect();
+            extra.ram_history = histories[1].iter().copied().collect();
+            extra.vram_history = histories[2].iter().copied().collect();
+            extra.fps_history = histories[3].iter().copied().collect();
         }
-        extra.cpu_history = histories[0].iter().copied().collect();
-        extra.ram_history = histories[1].iter().copied().collect();
-        extra.vram_history = histories[2].iter().copied().collect();
-        extra.fps_history = histories[3].iter().copied().collect();
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
         let mut canvas = if size == Size::Small {
             small::paint(&s, s.height)

@@ -219,26 +219,18 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+/// A size reported to the title without the native-output path
+/// (`larp_core::NATIVE_OUTPUT`, which also drives the HUD layout and the
+/// present size): the 5120x2160 mode, whose mode entry the retail build
+/// is patched for (`hooks::ui_pool_for_resolution`).
 static DISPLAY_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
 
 /// Select the display mode before the title enumerates outputs.
 pub fn set_display_size(size: (u32, u32)) {
     let _ = DISPLAY_SIZE.set(size);
 }
-
-fn display_size() -> (u32, u32) {
-    DISPLAY_SIZE.get().copied().unwrap_or((3840, 2160))
-}
-
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// Report the native mode selected at startup. Other profiles keep the
+/// console's default 4K display. The title enumerates one mode at 60 Hz.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -258,7 +250,7 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
-    let (width, height) = display_size();
+    let (width, height) = larp_core::NATIVE_OUTPUT.get().or(DISPLAY_SIZE.get()).copied().unwrap_or((3840, 2160));
     let mode = Mode {
         width,
         height,

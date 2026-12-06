@@ -1232,7 +1232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cbuffer_load_legacy_clamps_rows_and_preserves_constant_pure_vs_dynamic_reads() {
+    fn cbuffer_load_legacy_clamps_rows_and_keeps_effect_pure() {
         let mut s = Shader::new(false);
         let block = s.entry;
         let cbv = s.root_cbv_handle(0);
@@ -1250,7 +1250,7 @@ mod tests {
         let effects = s.m.effects();
         assert_eq!(s.m.inst_effect(&effects, r_in), Effect::Pure);
         assert_eq!(s.m.inst_effect(&effects, r_oob), Effect::Pure);
-        assert_eq!(s.m.inst_effect(&effects, r_dyn), Effect::Reads);
+        assert_eq!(s.m.inst_effect(&effects, r_dyn), Effect::Pure);
 
         // Constant rows are clamped directly to 0x0FFF without emitting a binary.i32 clamp.
         let (_, in_args) = s.m.call_info(r_in).expect("r_in is a call");
@@ -1273,8 +1273,8 @@ mod tests {
             1
         );
 
-        // Verify optimizer behavior: constant loads remain Pure and merge across a write,
-        // whereas dynamic loads are Reads and are NOT merged across the intervening write.
+        // Constant buffers are read-only, so both constant and clamped dynamic loads stay
+        // Pure and merge across intervening UAV stores during Module::optimise.
         let mut opt_shader = Shader::new(false);
         let b = opt_shader.entry;
         let cbv = opt_shader.root_cbv_handle(0);
@@ -1308,12 +1308,9 @@ mod tests {
         opt_shader.m.terminate(b, Term::Ret);
 
         opt_shader.m.optimise(opt::MODULE);
-        let calls: Vec<_> = opt_shader
-            .m
-            .cbuffer_load_rows(b);
-        assert_eq!(calls.len(), 3, "constant pair merges to 1 while both dynamic loads survive across writes: {calls:?}");
+        let calls: Vec<_> = opt_shader.m.cbuffer_load_rows(b);
+        assert_eq!(calls.len(), 2, "both constant and clamped dynamic CBV pairs merge to 1 each: {calls:?}");
         assert_eq!(calls[0], Some(7));
         assert_eq!(calls[1], None);
-        assert_eq!(calls[2], None);
     }
 }

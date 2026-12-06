@@ -22,6 +22,9 @@ const MINUTE_MS: f64 = 60_000.0;
 /// After the panel opens, frames are not counted for this long (the first frames after a load or
 /// a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
+/// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
+/// a low; the medium panel waits for as many).
+const LOWS_LEAST: usize = 100;
 
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
@@ -115,7 +118,7 @@ impl Recorder {
             } else {
                 title
             },
-            counted: !minute.is_empty(),
+            counted: minute.len() >= LOWS_LEAST,
 
             height,
         }
@@ -218,6 +221,28 @@ fn shows(strip: Strip) -> super::Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
+    fn recorder_with(frames: usize) -> Recorder {
+        let (to_paint, _) = std::sync::mpsc::channel();
+        Recorder {
+            start: Instant::now(),
+            minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
+            counts: (0, 0.0, 0),
+            last_paint: -1e9,
+            last_frame: None,
+            to_paint,
+        }
+    }
+
+    /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
+    #[test]
+    fn low_needs_enough_frames() {
+        assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
+        assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
+        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, 0).counted);
+        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, 0).counted);
+    }
 
     /// The panel over a grey picture, at several screens' sizes, written where
     /// `LARP_PANEL_PICTURES` says (nothing is written without it).

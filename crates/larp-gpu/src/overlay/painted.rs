@@ -347,10 +347,10 @@ impl Recorder {
     fn small_snapshot(&self, rates: &Rates) -> Snapshot {
         // The 1 % low (a copy and a sort of the minute) only where the detail shows it.
         let detail = super::panels::shows(super::panels::Part::SmallDetail);
-        let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        let counted = minute.len() >= LOWS_LEAST;
+        let counted = self.minute.len() >= LOWS_LEAST;
         let mut p99 = 0.0;
         if detail {
+            let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
             minute.sort_by(f32::total_cmp);
             p99 = minute
                 .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))

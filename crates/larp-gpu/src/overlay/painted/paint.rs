@@ -993,7 +993,16 @@ pub(super) fn paint_overlay(
                     tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);
                 }
-                let limiter = if s.gpu_pct >= 90 { "GPU" } else { "CPU" };
+                // What the figures show, not a guess from the card's use alone: the card when it
+                // is busy, the CPU when preparing a frame takes about all of it, and neither (a
+                // cap, the sync, a wait) otherwise.
+                let limiter = if s.gpu_pct >= 90 {
+                    "GPU"
+                } else if s.submit_ms >= 0.85 * s.frame_ms && s.frame_ms > 0.0 {
+                    "CPU"
+                } else {
+                    "-"
+                };
                 tt(
                     &mut c,
                     l,

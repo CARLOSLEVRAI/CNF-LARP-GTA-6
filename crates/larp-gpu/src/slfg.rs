@@ -700,16 +700,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    if frame == 0 {
-        // Reflex is not active: no frame number, no markers, no generation.
-        if wanted != 0 {
-            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
-        }
-        switch(functions, state, false, wanted, size);
-        return;
-    }
-    let Some(token) = frame_token(sl, index(frame)) else {
-        once!(warn, frame, "Streamline: no frame token");
+    let Some(token) = token_or_stop(
+        frame,
+        wanted,
+        || frame_token(sl, index(frame)),
+        || switch(functions, state, false, wanted, size),
+    ) else {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -717,38 +713,35 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
+            let tagged = tag_frame(
+                // SAFETY: constants for this frame and viewport.
+                || unsafe { (sl.set_constants)(&constants, token, &viewport) },
+                // SAFETY: the tags reference live inputs whose writes preceded this present.
+                || unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) },
             );
-            code == 0
+            if tagged {
+                once!(
+                    info,
+                    render = ?f.render,
+                    motion_vectors = ?f.vectors_size,
+                    back_buffer = ?size,
+                    camera = f.camera,
+                    near = constants.camera_near,
+                    far = constants.camera_far,
+                    fov = constants.camera_fov,
+                    depth_inverted = constants.depth_inverted,
+                    jitter = ?constants.jitter_offset,
+                    mvec_scale = ?constants.mvec_scale,
+                    "Streamline: the first frame with depth and motion vectors tagged"
+                );
+            }
+            tagged
         }
         None => {
             if state.on {
@@ -770,6 +763,38 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+}
+
+fn token_or_stop<T>(
+    frame: u64,
+    wanted: u32,
+    get_token: impl FnOnce() -> Option<T>,
+    stop: impl FnOnce(),
+) -> Option<T> {
+    if frame == 0 {
+        if wanted != 0 {
+            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+        }
+    } else if let Some(token) = get_token() {
+        return Some(token);
+    } else {
+        once!(warn, frame, "Streamline: no frame token");
+    }
+    stop();
+    None
+}
+
+fn tag_frame(set_constants: impl FnOnce() -> i32, set_tags: impl FnOnce() -> i32) -> bool {
+    let code = set_constants();
+    if code != abi::RESULT_OK {
+        once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+        return false;
+    }
+    let code = set_tags();
+    if code != abi::RESULT_OK {
+        once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+    }
+    code == abi::RESULT_OK
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -905,4 +930,44 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_requires_constants_and_resource_tags_from_the_same_frame() {
+        assert!(!tag_frame(|| -1, || panic!("must not submit tags if constants were refused")));
+        assert!(!tag_frame(|| abi::RESULT_OK, || -1));
+        assert!(tag_frame(|| abi::RESULT_OK, || abi::RESULT_OK));
+    }
+
+    #[test]
+    fn missing_token_disables_generation_until_a_later_valid_frame() {
+        unsafe extern "C" fn accept_options(
+            _viewport: *const abi::ViewportHandle,
+            options: *const abi::DlssgOptions,
+        ) -> i32 {
+            // SAFETY: `switch` passes its live options; report success for its on/off modes.
+            match unsafe { (*options).mode } {
+                abi::DLSSG_ON | abi::DLSSG_OFF => abi::RESULT_OK,
+                _ => -1,
+            }
+        }
+        let functions = Functions { dlssg_set_options: Some(accept_options), ..Functions::default() };
+        let mut state = State { on: true, generated: 1, most: 1, ..State::default() };
+        let size = [2560, 1440];
+        assert_eq!(
+            token_or_stop::<u32>(1, 1, || None, || switch(&functions, &mut state, false, 1, size)),
+            None,
+        );
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+
+        assert_eq!(token_or_stop(2, 1, || Some(2), || panic!("valid token must not stop generation")), Some(2));
+        switch(&functions, &mut state, true, 1, size);
+        assert!(state.on);
+        assert_eq!(state.generated, 1);
+    }
 }

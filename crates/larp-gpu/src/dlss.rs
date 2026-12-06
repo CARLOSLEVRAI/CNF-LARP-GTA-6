@@ -345,8 +345,9 @@ pub(crate) struct ResultName {
 /// The name and meaning NGX's header gives a failure (`NVSDK_NGX_Result`).
 /// None: a success, or a failure the header has no name for.
 ///
-/// From `include/nvsdk_ngx_defs.h` of NVIDIA/DLSS (commit 9981c63), lines
-/// 96 to 178; each arm names the line of its value.
+/// From `include/nvsdk_ngx_defs.h` of NVIDIA/DLSS at commit 9981c63, lines
+/// 96 to 178; each arm names the line of its value:
+/// <https://github.com/NVIDIA/DLSS/blob/9981c63/include/nvsdk_ngx_defs.h#L96-L178>
 pub(crate) fn result_name(result: u32) -> Option<ResultName> {
     let (name, meaning) = match result {
         // Line 102.

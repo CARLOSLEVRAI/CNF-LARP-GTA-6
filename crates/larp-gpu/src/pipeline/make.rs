@@ -1013,6 +1013,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        from_legacy_folder = super::blobs::ADOPTED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"

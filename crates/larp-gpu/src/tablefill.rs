@@ -137,6 +137,10 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         Described::Transient(layout) => (layout, false),
         Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
     };
+    entries_for_layout(layout, persistent, out)
+}
+
+fn entries_for_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
@@ -566,23 +570,27 @@ mod cache_tests {
         let buf = make_layout(4, [1, 1, 1, 0, 0, 1], &words);
         let addr = buf.as_ptr() as u64;
 
-        // First decode as transient, then check persistent-style decode would differ by +10/+12
-        // and that caching transient does not corrupt a subsequent transient hit.
         let mut t1 = Vec::new();
-        assert_eq!(entries(Described::Transient(addr), &mut t1), Some(4));
-        assert_eq!(t1, vec![0 | (SRV << CLASS_SHIFT), 1 | (CBV << CLASS_SHIFT)]);
+        assert_eq!(entries_for_layout(addr, false, &mut t1), Some(4));
+        let expected_transient = vec![0 | (SRV << CLASS_SHIFT), 1 | (CBV << CLASS_SHIFT)];
+        assert_eq!(t1, expected_transient);
 
-        // Also test a distinct layout address colliding or not colliding returns exact entries.
-        let buf2 = make_layout(3, [0, 1, 0, 1, 0, 1], &[2u32 << 16, 1u32 << 16, 0u32 << 16]);
-        let mut t2 = Vec::new();
-        assert_eq!(entries(Described::Transient(buf2.as_ptr() as u64), &mut t2), Some(3));
-        assert_eq!(
-            t2,
-            vec![2 | (SRV << CLASS_SHIFT), 1 | (UAV << CLASS_SHIFT), 0 | (CBV << CLASS_SHIFT)]
-        );
+        let mut p1 = Vec::new();
+        assert_eq!(entries_for_layout(addr, true, &mut p1), Some(4));
+        let expected_persistent = vec![
+            0 | (SRV << CLASS_SHIFT),
+            1 | (SRV << CLASS_SHIFT),
+            2 | (UAV << CLASS_SHIFT),
+            3 | (CBV << CLASS_SHIFT),
+        ];
+        assert_eq!(p1, expected_persistent);
 
         let mut t1_hit = Vec::new();
-        assert_eq!(entries(Described::Transient(addr), &mut t1_hit), Some(4));
-        assert_eq!(t1_hit, t1);
+        assert_eq!(entries_for_layout(addr, false, &mut t1_hit), Some(4));
+        assert_eq!(t1_hit, expected_transient);
+
+        let mut p1_hit = Vec::new();
+        assert_eq!(entries_for_layout(addr, true, &mut p1_hit), Some(4));
+        assert_eq!(p1_hit, expected_persistent);
     }
 }

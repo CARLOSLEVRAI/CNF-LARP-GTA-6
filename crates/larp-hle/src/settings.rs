@@ -223,6 +223,16 @@ pub(crate) fn bypass_flags() {
     BYPASS.store(true, Ordering::Release);
 }
 
+/// Whether this ask is held back, and the only place the bypass token is
+/// spent: taken before the comparison, so an ask that is not busy consumes it
+/// too. Armed-but-unused would otherwise sit until some later ask found the
+/// flags set for a real reason and be let through on a token nobody meant for
+/// it.
+fn held(busy: bool, bypass: &AtomicBool) -> bool {
+    let token = bypass.swap(false, Ordering::AcqRel);
+    busy && !token
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1010,7 +1020,10 @@ pub unsafe fn asking(manager: usize) {
     let busy = pending != 0 || restart != 0;
     // A change the menu made is given anyway: those offsets are for one build
     // of the title, and a build laid out differently reads unrelated bytes.
-    if busy && !BYPASS.swap(false, Ordering::AcqRel) {
+    // The token is taken before the branch, so an ask that is not busy still
+    // spends it: the bypass stands for the ask that follows a menu change, not
+    // for whichever later ask happens to find the flags set.
+    if held(busy, &BYPASS) {
         #[cfg(feature = "diagnostics")]
         count::held();
         if HELD_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -1114,7 +1127,7 @@ fn thread() -> String {
 mod tests {
     use larp_game::settings::{SETTINGS, Target, size_of};
 
-    use super::{effective_block_value, legacy_ui_size, parse};
+    use super::{effective_block_value, held, legacy_ui_size, parse};
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1157,5 +1170,34 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+    /// The bypass stands for the ask that follows a menu change, and for that
+    /// one only. Armed on an ask that is not busy, it must not stay armed for
+    /// some later ask that finds the manager's flags set for a real reason.
+    #[test]
+    fn bypass_is_spent_by_the_next_ask_even_when_it_is_not_busy() {
+        use std::sync::atomic::AtomicBool;
+
+        let bypass = AtomicBool::new(false);
+        // Nothing armed, flags clear: not held, nothing to spend.
+        assert!(!held(false, &bypass));
+        // Flags set with nothing armed: held, as before.
+        assert!(held(true, &bypass));
+        // The menu queues a change, then an ask that is not busy comes first.
+        bypass.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!held(false, &bypass));
+        // That ask spent the token: the next busy ask is held again.
+        assert!(held(true, &bypass));
+    }
+
+    /// The change the menu queued is given on the ask that sees the flags set.
+    #[test]
+    fn bypass_is_given_to_the_busy_ask_that_follows_it() {
+        use std::sync::atomic::AtomicBool;
+
+        let bypass = AtomicBool::new(false);
+        bypass.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!held(true, &bypass), "the queued change is not held");
+        assert!(held(true, &bypass), "and the token is gone after it");
     }
 }

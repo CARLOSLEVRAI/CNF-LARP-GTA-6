@@ -333,7 +333,7 @@ impl Recorder {
             low01_fps: low(0.001),
             longest_ms: slowest.first().copied().unwrap_or(0.0),
             copied_mb: super::perf::copied(),
-            ram_process: crate::host::private_resident(),
+            ram_process: crate::host::private_bytes(),
             ..Default::default()
         };
         if let Some(g) = groups {

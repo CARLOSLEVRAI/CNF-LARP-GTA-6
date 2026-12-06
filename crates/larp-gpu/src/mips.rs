@@ -1367,6 +1367,8 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
+        // Whole reads already use the full layout. Borrow it instead of
+        // cloning its mip metadata once per array/cube slice.
         let relocated_layout;
         let (r, in_layout) = if whole {
             (layout, slice)

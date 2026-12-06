@@ -336,6 +336,20 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Hold to walk slowly: the left stick is shortened to walk_scale (LARP_WALK_SCALE, 0.4). Unbound unless set here or by LARP_WALK_KEY.",
         default_text: "none",
     },
+    ControlMeta {
+        key: "horn",
+        aliases: &[],
+        label: "Horn (in vehicle)",
+        about: "Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "radio_wheel",
+        aliases: &[],
+        label: "Radio wheel (in vehicle)",
+        about: "Hold to open the radio wheel while driving (presses LB; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
 ];
 
 const MB_LEFT: u32 = 1 << 0;
@@ -344,6 +358,7 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+#[derive(Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
@@ -364,6 +379,10 @@ struct Bindings {
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
+    /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
+    horn_vks: Vec<u8>,
+    /// Held while driving: opens the radio wheel (presses LB). None by default.
+    radio_vks: Vec<u8>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -548,6 +567,7 @@ struct LiveStore {
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
     enabled: bool,
+    profile: Profile,
 }
 
 fn default_controls_save_path() -> PathBuf {
@@ -669,6 +689,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         default
     };
 
+    // Keys that are unbound unless the file names them.
+    let optional_keys = |names: &[&str]| -> Vec<u8> {
+        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
+    };
+
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
@@ -681,6 +706,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
+        horn_vks: optional_keys(&["horn"]),
+        radio_vks: optional_keys(&["radio_wheel"]),
     }
 }
 
@@ -871,6 +898,7 @@ fn store() -> &'static Mutex<LiveStore> {
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
+        let profile = infer_profile(&custom);
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
@@ -885,6 +913,7 @@ fn store() -> &'static Mutex<LiveStore> {
             invert_y,
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
+            profile = profile.as_str(),
             "mouse & keyboard config ready"
         );
 
@@ -899,6 +928,7 @@ fn store() -> &'static Mutex<LiveStore> {
             vehicle_auto_center: auto_center,
             keyboard_driving,
             enabled,
+            profile,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -1067,6 +1097,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
+        None if meta.default_text == "none" => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
 }
@@ -1084,6 +1115,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         }
         s.entries.insert(meta.key.to_owned(), name.clone());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        mark_custom(s);
     })?;
     Ok((name, path))
 }
@@ -1099,6 +1131,200 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         }
         s.entries.insert(meta.key.to_owned(), "none".to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
+        mark_custom(s);
+    })
+}
+
+/// A set of key & mouse bindings the F10 Controls tab can switch between.
+///
+/// `Gta6` is the built-in layout (a file without binding keys); `Gta5` is the
+/// GTA V PC layout (`GTA5_PRESET`); `Custom` is whatever the file says, and is
+/// what any single rebind, clear or hand-edit turns the profile into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Gta6,
+    Gta5,
+    Custom,
+}
+
+impl Profile {
+    pub(crate) const ALL: [Profile; 3] = [Profile::Gta6, Profile::Gta5, Profile::Custom];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Profile::Gta6 => "gta6",
+            Profile::Gta5 => "gta5",
+            Profile::Custom => "custom",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Profile::Gta6 => "GTA 6 (default)",
+            Profile::Gta5 => "GTA 5",
+            Profile::Custom => "Custom",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Profile> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "gta6" | "default" | "gta 6" => Some(Profile::Gta6),
+            "gta5" | "gta 5" | "gtav" => Some(Profile::Gta5),
+            "custom" => Some(Profile::Custom),
+            _ => None,
+        }
+    }
+
+    /// The `controls.ini` entries the profile sets (every binding key it does
+    /// not list is unbound from the file, i.e. at the built-in default).
+    fn preset(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Profile::Gta5 => GTA5_PRESET,
+            Profile::Gta6 | Profile::Custom => &[],
+        }
+    }
+}
+
+/// The GTA V PC layout. Keys GTA V has no counterpart for keep the GTA 6
+/// default; the in-vehicle horn (G) and radio wheel (Q) are seat-aware binds.
+const GTA5_PRESET: &[(&str, &str)] = &[
+    ("move_up", "W"),
+    ("move_down", "S"),
+    ("move_left", "A"),
+    ("move_right", "D"),
+    ("walk", "G"),
+    ("sprint", "SHIFT"),
+    ("jump", "SPACE"),
+    ("crouch", "CTRL"),
+    ("reload", "R"),
+    ("enter_vehicle", "F"),
+    ("interact", "E"),
+    ("weapon_wheel", "TAB"),
+    ("cover", "Q"),
+    ("look_behind", "C"),
+    ("focus", "CAPSLOCK"),
+    ("melee", "MOUSE3, B"),
+    ("confirm", "ENTER"),
+    ("cancel", "BACKSPACE"),
+    ("view", "V, M"),
+    ("menu", "ESC"),
+    ("pause", "P"),
+    ("map", "none"),
+    ("dpad_up", "UP, T"),
+    ("dpad_down", "DOWN"),
+    ("dpad_left", "LEFT"),
+    ("dpad_right", "RIGHT, H"),
+    ("aim_key", "Z"),
+    ("shoot_key", "X"),
+    ("handbrake", "SPACE"),
+    ("right_stick_mouse", "ALT"),
+    ("horn", "G"),
+    ("radio_wheel", "Q"),
+];
+
+/// Every `controls.ini` key (and alias) that binds a key or mouse button.
+fn binding_key_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for m in CONTROLS {
+        names.push(m.key);
+        names.extend(m.aliases.iter().copied());
+    }
+    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names
+}
+
+/// `text` without the lines that set any of `names` (comments and the rest stay).
+fn remove_ini_keys(text: &str, names: &[&str]) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let kept: Vec<&str> = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .filter(|raw_line| {
+            let code = raw_line.split([';', '#']).next().unwrap_or("").trim();
+            if code.is_empty() || code.starts_with('[') {
+                return true;
+            }
+            match code.split_once('=') {
+                Some((lhs, _)) => !names.iter().any(|n| lhs.trim().eq_ignore_ascii_case(n)),
+                None => true,
+            }
+        })
+        .collect();
+    let mut joined = kept.join(eol);
+    if !joined.is_empty() {
+        joined.push_str(eol);
+    }
+    joined
+}
+
+/// The profile a file's entries stand for. `profile = ...` is believed only
+/// while the bindings still match it; a file without the key (every file
+/// from before profiles) is the GTA 6 default when it binds nothing, GTA 5
+/// when it holds exactly that layout, and Custom otherwise.
+fn infer_profile(entries: &HashMap<String, String>) -> Profile {
+    let effective = build_bindings(entries);
+    let matches = |p: Profile| {
+        let preset: HashMap<String, String> = p
+            .preset()
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        build_bindings(&preset) == effective
+    };
+    match entries.get("profile").and_then(|v| Profile::parse(v)) {
+        Some(Profile::Custom) => Profile::Custom,
+        Some(p) => {
+            if matches(p) {
+                p
+            } else {
+                Profile::Custom
+            }
+        }
+        None => [Profile::Gta6, Profile::Gta5]
+            .into_iter()
+            .find(|&p| matches(p))
+            .unwrap_or(Profile::Custom),
+    }
+}
+
+fn set_profile_entry(s: &mut LiveStore, p: Profile) {
+    s.profile = p;
+    s.entries.insert("profile".to_owned(), p.as_str().to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
+}
+
+/// Any edit of a single binding makes the profile Custom.
+fn mark_custom(s: &mut LiveStore) {
+    set_profile_entry(s, Profile::Custom);
+}
+
+/// Makes `p` the active profile in the file's text and entries: a preset
+/// replaces every binding (options such as sensitivity stay), Custom only
+/// names the bindings as they are.
+fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
+    if p != Profile::Custom {
+        let names = binding_key_names();
+        *raw_text = remove_ini_keys(raw_text, &names);
+        entries.retain(|k, _| !names.contains(&k.as_str()));
+        for &(k, v) in p.preset() {
+            entries.insert(k.to_owned(), v.to_owned());
+            *raw_text = upsert_ini_key(raw_text, k, &[], v);
+        }
+    }
+    entries.insert("profile".to_owned(), p.as_str().to_owned());
+    *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
+}
+
+/// The active profile.
+pub(crate) fn profile() -> Profile {
+    store().lock().unwrap_or_else(|e| e.into_inner()).profile
+}
+
+/// Switches to profile `p` and saves `controls.ini`.
+pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+        s.profile = p;
     })
 }
 
@@ -1115,7 +1341,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
             if keyboard_driving { "1" } else { "0" }
         ),
     ];
-    for m in CONTROLS.iter().filter(|m| m.key != "walk") {
+    for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
     }
     let mut text = lines.join("\n");
@@ -1132,6 +1358,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
+        set_profile_entry(s, Profile::Gta6);
     })
 }
 
@@ -1147,6 +1374,7 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
+        set_profile_entry(s, Profile::Custom);
     })
 }
 
@@ -1691,6 +1919,8 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
+    let in_vehicle = driving;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -1703,9 +1933,20 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
+                // Horn / radio keys do that, not their on-foot action, at the wheel.
+                && !(in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
+    if in_vehicle {
+        if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
+            buttons |= LEFT_STICK;
+        }
+        // Held through the wheel's opening, so the wheel does not close again.
+        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+            buttons |= LEFT_SHOULDER;
+        }
+    }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
     }
@@ -1722,6 +1963,7 @@ fn eval_buttons(
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
+            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1963,6 +2205,98 @@ mod tests {
         assert!(off.walk_vks.is_empty());
     }
 
+    fn preset_map(p: Profile) -> HashMap<String, String> {
+        p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    #[test]
+    fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
+        // No file / no binding keys: the built-in GTA 6 default.
+        assert_eq!(infer_profile(&parse_ini_text("sensitivity = 2.0\n")), Profile::Gta6);
+        // Bindings from before profiles: Custom, nothing is rewritten.
+        assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
+        // A file that holds exactly the GTA 5 layout is recognised as it.
+        assert_eq!(infer_profile(&preset_map(Profile::Gta5)), Profile::Gta5);
+    }
+
+    #[test]
+    fn profile_key_is_believed_only_while_bindings_match() {
+        let mut gta5 = preset_map(Profile::Gta5);
+        gta5.insert("profile".to_owned(), "gta5".to_owned());
+        assert_eq!(infer_profile(&gta5), Profile::Gta5);
+        gta5.insert("jump".to_owned(), "J".to_owned());
+        assert_eq!(infer_profile(&gta5), Profile::Custom, "one edited binding");
+        let mut gta6 = HashMap::new();
+        gta6.insert("profile".to_owned(), "gta6".to_owned());
+        assert_eq!(infer_profile(&gta6), Profile::Gta6);
+        gta6.insert("sprint".to_owned(), "Ctrl".to_owned());
+        assert_eq!(infer_profile(&gta6), Profile::Custom);
+        // Custom stays Custom even if the bindings equal a preset.
+        let mut custom = preset_map(Profile::Gta5);
+        custom.insert("profile".to_owned(), "custom".to_owned());
+        assert_eq!(infer_profile(&custom), Profile::Custom);
+    }
+
+    #[test]
+    fn switching_profile_replaces_bindings_and_keeps_options() {
+        let mut text = "# my file\nsensitivity = 2.5\nsprint = Ctrl\nA = Shift\nlb = Q\nprofile = custom\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Gta5);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed, entries, "text and entries agree");
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
+        assert_eq!(parsed.get("sprint").map(String::as_str), Some("SHIFT"));
+        assert!(!parsed.contains_key("a") && !parsed.contains_key("lb"));
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("gta5"));
+        assert!(text.contains("# my file"));
+        assert_eq!(infer_profile(&parsed), Profile::Gta5);
+
+        apply_profile_to(&mut text, &mut entries, Profile::Gta6);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("gta6"));
+        assert!(!parsed.contains_key("jump") && !parsed.contains_key("horn"));
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
+        assert_eq!(infer_profile(&parsed), Profile::Gta6);
+        // GTA 6 is exactly the default bindings.
+        assert_eq!(build_bindings(&parsed), build_bindings(&HashMap::new()));
+
+        // Custom keeps the bindings, only names them.
+        let mut text = "jump = J\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, Profile::Custom);
+        assert_eq!(parse_ini_text(&text).get("jump").map(String::as_str), Some("J"));
+        assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
+    }
+
+    #[test]
+    fn gta5_preset_only_uses_known_binding_keys_and_valid_keys() {
+        let names = binding_key_names();
+        for &(k, v) in GTA5_PRESET {
+            assert!(names.contains(&k), "{k} is not a binding key");
+            if !v.eq_ignore_ascii_case("none") {
+                for part in v.split(',') {
+                    assert!(parse_vk(part.trim()).is_some(), "{k} = {v}: bad key {part}");
+                }
+            }
+        }
+        assert_ne!(build_bindings(&preset_map(Profile::Gta5)), build_bindings(&HashMap::new()));
+    }
+
+    #[test]
+    fn horn_and_radio_keys_act_only_in_a_vehicle() {
+        let mut b = default_bindings();
+        b.horn_vks = vec![b'G'];
+        b.radio_vks = vec![b'Q'];
+        // On foot: Q is cover (RB), G does nothing.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false, false), 0);
+        // Driving: G is the horn (LS), Q opens the radio wheel (LB, not RB).
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT_SHOULDER);
+        // And Q keeps being LB while the wheel it opened is up.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, true), LEFT_SHOULDER);
+    }
+
     #[test]
     fn walk_stick_keeps_direction_and_shortens() {
         let (x, y) = walk_stick(1.0, 1.0, 0.4);
@@ -2039,6 +2373,8 @@ mod tests {
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
+            horn_vks: Vec::new(),
+            radio_vks: Vec::new(),
         }
     }
 

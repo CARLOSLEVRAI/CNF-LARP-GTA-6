@@ -1030,10 +1030,16 @@ static TITLE_JOB_LATE: AtomicU64 = AtomicU64::new(0);
 
 /// The wait of a title pipeline job in ms: `LARP_PSO_TITLE_JOB_WAIT_MS`
 /// (default 100; a create from the driver's cache takes a few ms, one from
-/// nothing 0.3-3.7 s); a value that is not a number gives the default.
+/// nothing 0.3-3.7 s); a value that is not a number gives the default, and
+/// one above [`TITLE_JOB_WAIT_MAX_MS`] is cut to it, so the deadline
+/// (`Instant + Duration`) cannot overflow and a job never waits near the
+/// title's 20 s watchdog.
 fn parse_title_job_wait(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(100)
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(100).min(TITLE_JOB_WAIT_MAX_MS)
 }
+
+/// The longest wait `LARP_PSO_TITLE_JOB_WAIT_MS` can set.
+const TITLE_JOB_WAIT_MAX_MS: u64 = 2_000;
 
 /// How long a title pipeline job waits for its pipeline ([`parse_title_job_wait`]).
 fn title_job_wait() -> Duration {
@@ -1691,6 +1697,12 @@ mod tests {
         assert_eq!(parse_title_job_wait(Some("-5")), 100);
         assert_eq!(parse_title_job_wait(Some("250")), 250);
         assert_eq!(parse_title_job_wait(Some(" 0 ")), 0);
+        // Oversized values are cut to the maximum (no `Instant` overflow).
+        assert_eq!(parse_title_job_wait(Some("2000")), 2_000);
+        assert_eq!(parse_title_job_wait(Some("2001")), TITLE_JOB_WAIT_MAX_MS);
+        assert_eq!(parse_title_job_wait(Some("18446744073709551615")), TITLE_JOB_WAIT_MAX_MS);
+        let deadline = std::time::Instant::now().checked_add(Duration::from_millis(parse_title_job_wait(Some("18446744073709551615"))));
+        assert!(deadline.is_some());
     }
 
     #[test]

@@ -137,6 +137,15 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Remove cached translated shaders and compiled pipeline blobs without
+    /// touching saves or settings (`data/`). With `--all`, also removes the
+    /// recorded pipeline catalog (`created-pipelines.bin`, `quad-pipelines.txt`,
+    /// and `imported-hints.txt`).
+    CleanCache {
+        /// Also delete `created-pipelines.bin`, `quad-pipelines.txt`, and `imported-hints.txt`.
+        #[arg(long)]
+        all: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -252,6 +261,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::CleanCache { all } => clean_cache(all),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -321,6 +331,47 @@ fn show_config() -> Result<()> {
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn clean_cache(all: bool) -> Result<()> {
+    use larp_hle::modules::d3d12x::cache_clean::CleanOutcome;
+    let cfg = larp_core::Config::load()?;
+    let shaders_dir = cfg.cache_dir.join("shaders");
+    let pipelines_dir = std::env::var_os("LARP_PIPELINE_CACHE_DIR")
+        .and_then(|v| larp_core::config::pipelines_override(Some(v.as_os_str()), None))
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| cfg.cache_dir.join("pipelines"));
+    match larp_hle::modules::d3d12x::cache_clean::clean_cache(
+        &shaders_dir,
+        &pipelines_dir,
+        &cfg.data_dir,
+        cfg.game_dir.as_deref(),
+        all,
+    )
+    .map_err(anyhow::Error::msg)?
+    {
+        CleanOutcome::Absent => {
+            println!(
+                "no cache found (shaders={}, pipelines={})",
+                shaders_dir.display(),
+                pipelines_dir.display()
+            );
+        }
+        CleanOutcome::AlreadyClean => {
+            println!("cache already clean ({})", cfg.cache_dir.display());
+        }
+        CleanOutcome::Removed(removed) => {
+            for path in &removed {
+                println!("removed      {}", path.display());
+            }
+            println!(
+                "done         removed {} cache item(s); saves/settings in {} untouched",
+                removed.len(),
+                cfg.data_dir.display()
+            );
         }
     }
     Ok(())

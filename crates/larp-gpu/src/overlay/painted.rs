@@ -11,7 +11,7 @@ mod sensors;
 mod small;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,9 +118,25 @@ static OUTPUT: AtomicU64 = AtomicU64::new(0);
 /// The frames frame generation shows for each of the title's (1: none), as the painting last saw it.
 static SHOWN: AtomicU32 = AtomicU32::new(1);
 
+/// Whether our own presents are the generated frames' too (not through Streamline, which presents
+/// them itself): the frames shown for a title's frame are then those our presents counted.
+static OWN_PRESENTS: AtomicBool = AtomicBool::new(false);
+
 /// The usual frame time (the median of the last 30 s), as f32 bits: figured by the painting thread
 /// at each painting, read by the presents to mark a stutter.
 static USUAL: AtomicU32 = AtomicU32::new(0);
+
+/// The frames frame generation showed for a title's frame: the `presented` since the last one
+/// where our presents are the generated ones too (never over the `configured` multiplier, nor
+/// under one), the multiplier otherwise.
+fn frames_shown(configured: u32, own_presents: bool, presented: u64) -> u32 {
+    let configured = configured.max(1);
+    if configured > 1 && own_presents {
+        (presented.min(u64::from(configured)) as u32).max(1)
+    } else {
+        configured
+    }
+}
 
 /// The frames recorded while the panel shows.
 struct Recorder {
@@ -135,6 +151,8 @@ struct Recorder {
     worst: f32,
     /// The draws' and the presents' counts at the last paint, and when.
     counts: (u64, u64, f64, u32),
+    /// The presents' count at the last frame.
+    last_presents: u64,
     draws_sum: (u64, u64),
     last_paint: f64,
     /// When the last frame was noted.
@@ -156,6 +174,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     let r = held.get_or_insert_with(|| {
         USUAL.store(0, Ordering::Relaxed);
         SHOWN.store(1, Ordering::Relaxed);
+        OWN_PRESENTS.store(false, Ordering::Relaxed);
         Recorder {
             start: Instant::now(),
             frames: VecDeque::new(),
@@ -163,6 +182,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             counts: (crate::draw::drawn(), presents, 0.0, 0),
+            last_presents: presents,
             draws_sum: (0, 0),
             last_paint: -1e9,
             last_frame: None,
@@ -171,6 +191,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     });
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
+    let since_presents = std::mem::replace(&mut r.last_presents, presents);
     // (The time since the last frame: none at the first.)
     let ms = r
         .last_frame
@@ -181,7 +202,15 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
         let counted = now >= WARM_MS;
         let usual = f32::from_bits(USUAL.load(Ordering::Relaxed));
         let red = counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
-        r.frames.push_back((now, ms, red, counted, SHOWN.load(Ordering::Relaxed).max(1) as u8));
+        // The frames shown for this one: the presents counted since the last frame where ours are
+        // the generated ones too (a generated frame dropped late is not counted as shown); the
+        // multiplier otherwise.
+        let shown = frames_shown(
+            SHOWN.load(Ordering::Relaxed),
+            OWN_PRESENTS.load(Ordering::Relaxed),
+            presents.saturating_sub(since_presents),
+        );
+        r.frames.push_back((now, ms, red, counted, shown as u8));
         while r.frames.front().is_some_and(|f| now - f.0 > GRAPH_MS) {
             r.frames.pop_front();
         }
@@ -235,6 +264,7 @@ impl Recorder {
             session: self.session.clone(),
             worst: self.worst,
             counts: self.counts,
+            last_presents: self.last_presents,
             draws_sum: self.draws_sum,
             last_paint: self.last_paint,
             last_frame: self.last_frame,
@@ -365,6 +395,7 @@ impl Recorder {
         }
         let (times, _, amd, streamline) = super::perf::generation();
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
+        OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
         let Rates { title, screen, .. } = *rates;
         Snapshot {
             fps: title,
@@ -422,6 +453,7 @@ impl Recorder {
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
             crate::dlss::FSR => "FSR".to_owned(),
+            crate::dlss::DITTO => "DittoSR".to_owned(),
             _ => larp_core::i18n::text("panel.native").to_owned(),
         };
         let usual = self.usual();
@@ -431,6 +463,7 @@ impl Recorder {
         let is_red = |ms: f32, counted: bool| counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
         // (Read by the frames from now on; each one keeps the number it was noted with.)
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
+        OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
         let rate30 = paint::rates(
             now,
             usual,
@@ -810,6 +843,17 @@ fn shows(strip: Strip) -> super::Painter {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_dropped_generated_frame_is_not_counted_as_shown() {
+        assert_eq!(super::frames_shown(3, true, 3), 3);
+        assert_eq!(super::frames_shown(3, true, 2), 2);
+        assert_eq!(super::frames_shown(3, true, 0), 1);
+        assert_eq!(super::frames_shown(3, true, 9), 3);
+        // (Through Streamline our presents are the title's: the multiplier stands.)
+        assert_eq!(super::frames_shown(3, false, 1), 3);
+        assert_eq!(super::frames_shown(1, true, 4), 1);
+    }
+
     use super::*;
 
     /// A made-up snapshot, for pictures of the panel without the game.
@@ -821,6 +865,7 @@ pub(crate) mod tests {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             counts: (0, 0, 0.0, 0),
+            last_presents: 0,
             draws_sum: (0, 0),
             last_paint: 0.0,
             last_frame: None,
@@ -937,6 +982,7 @@ pub(crate) mod tests {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             counts: (0, 0, 0.0, 0),
+            last_presents: 0,
             draws_sum: (0, 0),
             last_paint: -1e9,
             last_frame: None,

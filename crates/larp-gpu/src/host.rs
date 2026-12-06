@@ -12854,12 +12854,15 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the swap chain was created with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`
+/// (`ResizeBuffers` must keep the swap chain's creation flags unchanged).
+static SWAPCHAIN_ALLOW_TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    if SWAPCHAIN_ALLOW_TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -13482,12 +13485,20 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    let oversized = oversized_for_monitor(p.hwnd, width, height);
+                    OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+                    TEARING.store(
+                        SWAPCHAIN_ALLOW_TEARING.load(Ordering::Relaxed) && !oversized,
+                        Ordering::Relaxed,
+                    );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
                         format = format.0,
                         frame,
+                        oversized,
+                        tearing = TEARING.load(Ordering::Relaxed),
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
@@ -13667,33 +13678,11 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = oversized_for_monitor(hwnd, width, height);
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let allow_tearing = !no_tearing && !oversized && asked.is_ok() && tearing.as_bool();
+            SWAPCHAIN_ALLOW_TEARING.store(allow_tearing, Ordering::Relaxed);
+            TEARING.store(allow_tearing, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13785,6 +13774,34 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
             })
+        }
+    }
+}
+
+/// Physical monitor dimensions (`PER_MONITOR` DPI awareness) so Windows DPI scaling
+/// does not falsely mark native swap chains oversized.
+fn oversized_for_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: valid HWND/MONITORINFO and Win32 DPI context handles.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        if known {
+            let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+            let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+            width > mw || height > mh
+        } else {
+            false
         }
     }
 }

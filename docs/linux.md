@@ -115,6 +115,7 @@ Once configured, you can start the game simply with:
   - `F10`: Toggle live `larp` settings menu (writes to `settings.ini`).
   - `Alt+Enter`: Toggle borderless fullscreen (`LARP_DISPLAY_MODE=borderless` can also be used safely at startup).
 - **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed, keyboard-to-pad fallback steps aside automatically.
+- **Steam Controller touchpads**: `linux/run.sh` starts `linux/touchpads.py` (needs `python3` and the system's SDL3) so the right touchpad turns the camera and the left one pressed is the d-pad; with another launcher start it yourself. See [Controls & Input](controls-and-input.md#4-steam-controller-touchpads).
 
 ---
 

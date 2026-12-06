@@ -110,7 +110,29 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Steam Controller Touchpads
+
+The Steam Controller (2026) works as a gamepad like any other. Its two touchpads do this on top:
+
+- **Right touchpad = camera**, like a mouse: moving the finger turns the camera (it pushes the right stick, with the same curve as the mouse). Speed: **F10 menu → "Touchpad camera speed"** (0.25 to 4, takes effect at once and is saved), or `LARP_TOUCHPAD_SENS` (any factor from 0.05 to 20; default `1`). The game turns slower while aiming, so while the **left trigger** is held past half way that speed is multiplied by **"Touchpad camera speed when aiming"** (F10 menu, 1 to 6; `LARP_TOUCHPAD_AIM_SENS`; default `2`). In a vehicle the left trigger brakes, so it applies while braking too.
+- **Left touchpad = d-pad**: press it in; the side of the middle where the finger is (up, down, left, right) is held until you let go. A touch without a press does nothing.
+
+`LARP_TOUCHPADS=0` turns both off. Pads with one touchpad (DualShock 4, DualSense) are left as they are.
+
+**Windows:** with `SDL3.dll` in place (see [section 3](#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads)), larp reads the touchpads; close Steam first, or Steam Input takes the controller.
+
+**Linux (Wine / Proton):** Proton hands the Steam Controller to Windows as an XInput pad and keeps its touchpads out, so `SDL3.dll` cannot see them. A helper on the Linux side, `linux/touchpads.py`, reads them with your system's SDL3 (package `sdl3`, 3.4 or newer; Python 3, no modules to install) and sends them to larp over UDP on `127.0.0.1`.
+
+- **`linux/run.sh` starts it for you** and stops it when the game ends (its log: `touchpads.log` beside `play.log`; `LARP_TOUCHPADS=0` in `linux.env` does not start it). `linux/setup.sh --check` says whether python3 and SDL3 are there.
+- **With another launcher** (Lutris, Heroic, Steam, …) start it yourself before the game: `python3 linux/touchpads.py`. It waits for larp, takes the Steam Controller only while larp runs and gives its touchpads back to the desktop's mouse mode 3 s after larp stops, so it can also stay running (e.g. as a user service).
+- It opens only Valve's pads; other pads (DualSense, Xbox, …) are left to Wine and only keep their place: the helper's pads are taken in the order SDL lists them as larp's slots 0, 1, … (with one controller, slot 0).
+- `--show` prints the touchpads as you touch them (a check without larp); `--port N` uses another UDP port (also `LARP_TOUCHPADS_PORT`, same value for larp); `--verbose` logs what larp and the pads do; `LARP_SDL3_LIB` names another SDL3 library.
+- larp looks for the helper under Wine by default: `play.log` says `touchpads: asking the Linux helper`, then `touchpads: the Linux helper answered` (and `… pads changed` when a controller is switched on or off while playing).
+- If the touchpads do nothing while Steam runs, Steam Input may have taken the controller: close Steam.
+
+---
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

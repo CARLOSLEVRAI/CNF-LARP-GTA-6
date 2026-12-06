@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -90,7 +90,29 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+#[derive(Default)]
+struct Pending {
+    map: Mutex<HashMap<String, Arc<[u8]>>>,
+    /// Mirror of `map.len()`, updated under `map`'s lock with `Release` so
+    /// warm multi-worker lookups avoid acquiring the mutex when nothing is pending.
+    len: AtomicUsize,
+}
+
+impl Pending {
+    fn contains_key(&self, name: &str) -> bool {
+        if self.len.load(Acquire) == 0 {
+            return false;
+        }
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<[u8]>> {
+        if self.len.load(Acquire) == 0 {
+            return None;
+        }
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+    }
+}
 
 const SHARD_COUNT: usize = 256;
 
@@ -214,7 +236,7 @@ impl Store {
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending.contains_key(name) {
             return true;
         }
         if let Some(shards) = &self.shards
@@ -550,8 +572,8 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+    if let Some(blob) = store.pending.get(name) {
+        return Found::Blob(blob);
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     if let Some(shards) = &store.shards
@@ -797,8 +819,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     // Compute the header checksum on the compiling worker thread while `blob`
     // is hot in CPU cache, rather than serializing hashing on the writer pool.
     let hdr = store.entries.as_ref().map(|_| header(&blob));
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = store.pending.map.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
+    store.pending.len.store(pending.len(), Release);
     let (Some(dir), Some(hdr)) = (&store.entries, hdr) else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -811,15 +834,17 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
+        store.pending.len.store(pending.len(), Release);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+    let mut map = pending.map.lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+        map.remove(name);
+        pending.len.store(map.len(), Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }

@@ -165,6 +165,8 @@ def make_summary(tag: str = "run", **overrides) -> dict:
         "console": "series-s",
         "env": {"LARP_DATA_DIR": r"D:\larp-measure\data", "LARP_UPSCALER": "dlss"},
         "extra_args": "",
+        "measure_sec": 300,
+        "presentmon_version": None,
         "valid": True,
         "reason": "",
         "load_s": 42,

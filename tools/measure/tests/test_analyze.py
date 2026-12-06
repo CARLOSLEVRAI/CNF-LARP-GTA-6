@@ -153,7 +153,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(times, [])
         self.assertEqual(len(intervals), 100)
-        summary = support.make_summary()
+        summary = support.make_summary(measure_sec=2)
         for key in ("seconds", "fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -221,6 +221,37 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("device_removed", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -2005270523)
+
+    def test_unhandled_exception_is_crash(self):
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("crash", report["flags"])
+
+    def test_first_chance_exception_alone_is_not_fail(self):
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z INFO larp: first-chance exception 0xc0000005\n"
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 0)
+        self.assertNotIn("crash", report["flags"])
+
+    def test_panicked_is_crash(self):
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: title main thread panicked\n"
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("crash", report["flags"])
+
+    def test_title_exit_code_in_summary_is_crash(self):
+        summary = support.make_summary(title_exit_code=-1073741819)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 1)
+        self.assertIn("crash", report["flags"])
+        self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
+
+    def test_title_exit_code_in_summary_is_device_removal(self):
+        summary = support.make_summary(title_exit_code=-2005270523)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
 
     # -- inconclusive: summary ------------------------------------------------
 
@@ -316,6 +347,13 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("incomplete_timing", report["flags"])
 
+    def test_missing_measure_sec_is_inconclusive(self):
+        summary = support.make_summary()
+        del summary["measure_sec"]
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 2)
+        self.assertIn("measure_sec_unknown", report["flags"])
+
     def test_presentmon_nonzero_exit(self):
         code, report, _, _ = self.run_case(args=["--presentmon-exit", "3"])
         self.assertEqual(code, 2)
@@ -362,6 +400,20 @@ class AnalyzeTests(unittest.TestCase):
         with mock.patch.object(analyze, "_hostname", lambda: "abcdef"):
             self.assertEqual(analyze.redact(digest), digest)
             self.assertEqual(analyze.redact("host abcdef here"), "host <HOST> here")
+
+    def test_forward_slash_paths_are_redacted(self):
+        summary = support.make_summary(
+            larp="C:/Users/bob/builds/larp.exe",
+            env={"LARP_DATA_DIR": "C:/Users/bob/data", "LARP_GAME_DIR": "D:/game"},
+            extra_args="--cache C:/Users/bob/cache",
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        self.assertEqual(code, 0)
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
+        for leak in ("bob", "C:/Users", "D:/game", "C:/Users/bob/cache"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(report["env"]["LARP_DATA_DIR"], "<USER>")
+        self.assertEqual(report["env"]["LARP_GAME_DIR"], "<PATH>")
 
     def test_identity_hashes(self):
         files = {}
@@ -417,6 +469,18 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("report_serialization_failed", report["flags"])
         self.assertIn("title_exit_code", report["capture"])
         self.assertIsNone(report["metrics"]["card_vram_mb"])
+
+    def test_non_finite_metric_with_crash_stays_fail(self):
+        summary = support.make_summary()
+        summary["card_vram_mb"] = {"min": float("nan"), "median": 4200.0, "max": 4500.0}
+        log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
+        paths = support.write_run(self.dir, summary=summary, log_text=log)
+        code, report, _ = support.run_analyze(paths)
+        self.assertEqual(code, 1)
+        support.assert_valid_report(self, report)
+        self.assertEqual(report["status"], "fail")
+        self.assertIn("crash", report["flags"])
+        self.assertIn("report_serialization_failed", report["flags"])
 
     # -- schema ---------------------------------------------------------------------
 

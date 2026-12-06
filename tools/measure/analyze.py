@@ -43,10 +43,8 @@ EXIT_FOR_STATUS = {value: key for key, value in STATUS_FOR_EXIT.items()}
 
 CRASH_MARKERS = (
     "fatal exception",
-    "access violation",
-    "0xc0000005",
-    "0xc0000409",
-    "0x80000003",
+    "unhandled exception",
+    "title main thread panicked",
     "panicked",
 )
 DEVICE_REMOVED_MARKERS = (
@@ -121,6 +119,8 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     out = re.sub(r"(?i)c:\\users\\[^,;)\]\"'\r\n]+", "<USER>", out)
     out = re.sub(r"(?i)\b[a-z]:\\[^,;)\]\"'\r\n]+", "<PATH>", out)
     out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\[^,;)\]\"'\r\n]+", "<UNC>", out)
+    out = re.sub(r"(?i)\b[a-z]:/(?:users|documents and settings)/[^,;)\]\"'\r\n]+", "<USER>", out)
+    out = re.sub(r"(?i)\b[a-z]:/[^,;)\]\"'\r\n]+", "<PATH>", out)
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", out)
     if redact_ip:
         out = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", out)
@@ -418,6 +418,16 @@ def decide(
         evidence.append("the log predates the PresentMon capture by more than a day and is considered stale")
         return "inconclusive", flags, evidence
 
+    title_exit = _finite_int(summary.get("title_exit_code"))
+    if title_exit in DEVICE_REMOVED_EXIT_CODES:
+        flags.append("device_removed")
+        evidence.append(f"the title exited with the device-removal code {title_exit}")
+        return "fail", flags, evidence
+    if title_exit in CRASH_EXIT_CODES:
+        flags.append("crash")
+        evidence.append(f"the title exited with the crash code {title_exit}")
+        return "fail", flags, evidence
+
     if log_signals.get("device_removed"):
         flags.append("device_removed")
         evidence.append(
@@ -466,6 +476,11 @@ def decide(
     if csv_error:
         flags.append(csv_error)
         evidence.append("the PresentMon capture is not usable")
+        return "inconclusive", flags, evidence
+
+    if not measure_sec or measure_sec <= 0:
+        flags.append("measure_sec_unknown")
+        evidence.append("no requested measurement window was recorded; pass --measure-sec")
         return "inconclusive", flags, evidence
 
     seconds, duration_replaced = _effective_seconds(summary, csv_seconds)
@@ -542,6 +557,13 @@ def build_report(
 
     seconds, _ = _effective_seconds(summary, csv_seconds)
 
+    title_exit_code = log_signals.get("title_exit_code")
+    summary_exit = _finite_int(summary.get("title_exit_code"))
+    if summary_exit in CRASH_EXIT_CODES or summary_exit in DEVICE_REMOVED_EXIT_CODES:
+        title_exit_code = summary_exit
+    elif title_exit_code is None:
+        title_exit_code = summary_exit
+
     metrics = compute_metrics(summary, intervals)
     report = {
         "schema": SCHEMA_ID,
@@ -563,7 +585,7 @@ def build_report(
             "samples_with_picture": _finite_int(summary.get("samples_with_picture")),
             "integrity": _text_or_none(summary.get("integrity")),
             "presentmon_exit": presentmon_exit,
-            "title_exit_code": log_signals.get("title_exit_code"),
+            "title_exit_code": title_exit_code,
         },
         "metrics": metrics,
         "measure_sec": measure_sec,
@@ -827,14 +849,19 @@ def main(argv: list[str]) -> int:
     except OSError:
         pass
     if not write_report_json(report, report_path):
+        fallback_status = "fail" if status == "fail" else "inconclusive"
+        fallback_flags = list(flags) + ["report_serialization_failed"]
+        fallback_evidence = list(evidence) + [
+            "the report contained a non-finite value and could not be serialized"
+        ]
         report = _sanitize(_minimal_report(
             str(report.get("tag") or "run"),
-            "inconclusive",
-            ["report_serialization_failed"],
-            ["the report contained a non-finite value and could not be serialized"],
+            fallback_status,
+            fallback_flags,
+            fallback_evidence,
         ))
         write_report_json(report, report_path)
-        status = "inconclusive"
+        status = fallback_status
     try:
         write_summary_md(markdown_path, report)
     except OSError:

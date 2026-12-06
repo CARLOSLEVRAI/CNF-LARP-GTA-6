@@ -106,13 +106,16 @@ fn with_op_sel(op_sel: u8) -> Vec<u8> {
 /// `op_sel` bit 3 names the high half, and the emitted code has to differ when
 /// it is set: before the fix the bit was ignored and the low half was written
 /// either way.
-/// NOT YET PASSING, and left visible rather than deleted: this synthetic
-/// program does not reach the `write_half` path at all (both modules come out
-/// byte-identical), so it says nothing about the fix. Something in the
-/// declaration is not what the title emits - most likely the way the high half
-/// of a packed channel is named - and until that is right this test cannot be
-/// the check review asked for.
-#[ignore = "the synthetic program does not reach write_half yet; see the comment"]
+/// NOT YET PASSING, and left visible rather than deleted.
+///
+/// The synthetic program emits the *same* module as one with the export alone -
+/// 1264 bytes either way - so the interpolation is being eliminated rather than
+/// lowered, and the `op_sel` comparison says nothing about the fix yet. The
+/// decoded fields are right (`opsel=0b1000` reaches `write_half`'s own test),
+/// so what is missing is in the declaration: the export is not consuming the
+/// interpolated value. That is the next thing to find, and until it is found
+/// this is not the check review asked for.
+#[ignore = "the synthetic pixel program eliminates its interpolation; see the comment"]
 #[test]
 fn the_op_sel_half_reaches_the_emitted_code() {
     let low = with_op_sel(0);

@@ -260,11 +260,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        // One of the option's own values, by its text (as `settings.ini`
+        // takes it), or a part of the output's size.
+        Target::UpscalerScale => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1065,9 +1070,9 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use larp_game::settings::{SETTINGS, Target, size_of};
+    use larp_game::settings::{SETTINGS, Setting, Target, size_of};
 
-    use super::{effective_block_value, legacy_ui_size, parse};
+    use super::{effective_block_value, env, legacy_ui_size, parse};
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1110,5 +1115,42 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    /// `upscaler_mode` read from a variable of its own, so no other test
+    /// or the user's environment can race it.
+    fn scale_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::UpscalerScale)
+            .unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn upscaler_scale_env_takes_the_choice_names() {
+        assert_eq!(
+            scale_from_env("quality"),
+            Some(("quality".to_owned(), 2.0 / 3.0))
+        );
+        assert_eq!(
+            scale_from_env(" Ultra Performance "),
+            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
+        );
+        assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
+        // A number still works, in range only.
+        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
+        assert_eq!(scale_from_env("0.2"), None);
+        assert_eq!(scale_from_env("junk"), None);
     }
 }

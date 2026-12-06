@@ -38,11 +38,6 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
-/// Whether an external MFG Unlocker DLL was loaded.
-pub fn mfg_loaded() -> bool {
-    larp_hle::mfg::external_loaded()
-}
-
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
 /// environment's, or the settings menu's start option) or
 /// `LARP_MFG_UNLOCKER_DLL`.

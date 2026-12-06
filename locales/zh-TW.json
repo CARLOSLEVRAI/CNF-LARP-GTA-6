@@ -414,6 +414,8 @@
         "status.fg_ditto_active": "DittoSR 每幀生成 {0} 幀 ({1}x)。",
         "status.fg_dlss_active": "DLSS 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fg_fsr_active": "FSR 正在為每幀生成 {0} 幀（{1}x），版本 {2}。",
+        "status.fg_mako_next_start": "{0} 將在下次啟動遊戲時生效：MAKO 在遊戲啟動時選定其設定檔（\"{1}\"）。",
+        "status.fg_mako_runs": "{0} 每幀生成 {1} 幀 ({2}x)，在相容層之外，基於最終畫面。",
         "status.fg_most": "最高支援 {0}x。",
         "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
         "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",

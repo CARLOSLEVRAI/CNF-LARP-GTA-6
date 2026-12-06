@@ -411,6 +411,8 @@
         "status.fg_ditto_active": "DittoSR generuje {0} na klatkę ({1}x).",
         "status.fg_dlss_active": "DLSS generuje {0} na klatkę ({1}x).",
         "status.fg_fsr_active": "FSR generuje {0} na klatkę ({1}x), przez {2}.",
+        "status.fg_mako_next_start": "{0} od następnego uruchomienia gry: MAKO wybiera swój profil (\"{1}\") przy uruchomieniu gry.",
+        "status.fg_mako_runs": "{0} generuje {1} na klatkę ({2}x), poza warstwą, z gotowych klatek.",
         "status.fg_most": "Maksimum to {0}x.",
         "status.fg_mvfg_active": "MVFG generuje {0} na klatkę ({1}x).",
         "status.fg_needs_upscaler": "Wymaga włączonego skalera warstwy (DLSS lub FSR).",

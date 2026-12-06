@@ -412,6 +412,8 @@
         "status.fg_ditto_active": "DittoSR her kare için {0} kare üretiyor ({1}x).",
         "status.fg_dlss_active": "DLSS her kare için {0} kare üretiyor ({1}x).",
         "status.fg_fsr_active": "FSR her kare için {0} kare üretiyor ({1}x), {2} ile.",
+        "status.fg_mako_next_start": "{0} oyunun bir sonraki başlatılışında: MAKO profilini (\"{1}\") oyun başlarken seçer.",
+        "status.fg_mako_runs": "{0} her kare için {1} kare üretiyor ({2}x); katmanın dışında, tamamlanmış karelerden.",
         "status.fg_most": "En fazla {0}x.",
         "status.fg_mvfg_active": "MVFG her kare için {0} kare üretiyor ({1}x).",
         "status.fg_needs_upscaler": "Katman ölçekleyicisi (DLSS veya FSR) açık olmalı.",

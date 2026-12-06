@@ -253,6 +253,25 @@ impl Readers {
     }
 }
 
+/// Returns the wave size annotation to emit on DXIL for a compute shader.
+fn emitted_wave_size(
+    console_lanes: bool,
+    one_wave: bool,
+    lds_dwords: u32,
+    host_wave32: bool,
+    wave: u32,
+    group: u32,
+) -> Option<u32> {
+    if console_lanes
+        || (one_wave && lds_dwords > 0)
+        || (!host_wave32 && wave == 64 && group.is_multiple_of(64))
+    {
+        Some(wave)
+    } else {
+        None
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -2622,11 +2641,8 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes
-                || (one_wave && s.lds_dwords > 0)
-                || (!host_uses_wave32() && wave == 64 && group.is_multiple_of(64))
-            {
-                s.wave_size = Some(wave);
+            if let Some(w) = emitted_wave_size(console_lanes, one_wave, s.lds_dwords, host_uses_wave32(), wave, group) {
+                s.wave_size = Some(w);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -14733,4 +14749,121 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx10::{Encoding, Fields, Instruction};
+    use crate::ir::{Block, Exit, Inst, Program};
+    use crate::structure::{Bool, LaneExit, Structured};
+
+    fn ds_inst(opcode: u16, expected_name: &str) -> Inst {
+        let machine = Instruction {
+            offset: 0,
+            encoding: Encoding::Ds,
+            opcode,
+            words: vec![0, 0],
+        };
+        assert_eq!(machine.name(), Some(expected_name));
+        Inst {
+            machine,
+            fields: Fields::Ds {
+                dst: None,
+                addr: None,
+                data: Vec::new(),
+                offset0: 0,
+                offset1: 0,
+                gds: false,
+            },
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn program_with_divergent_ds(insts: Vec<Inst>) -> (Program, Structured) {
+        let blocks = vec![
+            Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::Branch { taken: 1, not_taken: 2 },
+            },
+            Block {
+                offset: 8,
+                preds: vec![0],
+                phis: Vec::new(),
+                insts,
+                exit: Exit::Jump(2),
+            },
+            Block {
+                offset: 16,
+                preds: vec![0, 1],
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+        ];
+        let program = Program {
+            wave64: true,
+            vgprs: 8,
+            blocks,
+            inputs: Vec::new(),
+        };
+        let st = Structured::test_with_exits(vec![
+            LaneExit::Branch { when: Bool::TRUE, taken: 1, not_taken: 2 },
+            LaneExit::Jump(2),
+            LaneExit::End,
+        ]);
+        (program, st)
+    }
+
+    #[test]
+    fn lds_meetings_refuses_mixed_plain_and_atomic_writes_but_allows_same_class_writes() {
+        let all = [true, false, true];
+
+        let (mixed_p, mixed_st) = program_with_divergent_ds(vec![
+            ds_inst(0x00d, "ds_write_b32"),
+            ds_inst(0x000, "ds_add_u32"),
+        ]);
+        assert!(lds_meetings(&mixed_p, &mixed_st, &all, None).is_none());
+
+        let (plain_p, plain_st) = program_with_divergent_ds(vec![
+            ds_inst(0x00d, "ds_write_b32"),
+            ds_inst(0x00d, "ds_write_b32"),
+        ]);
+        let plain_meet = lds_meetings(&plain_p, &plain_st, &all, None)
+            .expect("same-class plain ds_write* writes may meet at region boundaries");
+        assert!(plain_meet[0].exit);
+        assert!(plain_meet[0].exit_writes);
+        assert!(plain_meet[2].start);
+
+        let (atomic_p, atomic_st) = program_with_divergent_ds(vec![
+            ds_inst(0x000, "ds_add_u32"),
+            ds_inst(0x000, "ds_add_u32"),
+        ]);
+        let atomic_meet = lds_meetings(&atomic_p, &atomic_st, &all, None)
+            .expect("same-class atomic LDS writes may meet at region boundaries");
+        assert!(atomic_meet[0].exit);
+        assert!(atomic_meet[0].exit_writes);
+        assert!(atomic_meet[2].start);
+    }
+
+    #[test]
+    fn emitted_wave_size_differs_between_wave32_and_wave64_hosts_for_multi_wave_groups() {
+        // Multi-wave Wave64 group without console_lanes/one_wave: annotated as 64 only on Wave64 hosts.
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 128), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 256), Some(64));
+        assert_eq!(emitted_wave_size(false, false, 0, true, 64, 128), None);
+        assert_eq!(emitted_wave_size(false, false, 0, true, 64, 256), None);
+
+        // Groups not a multiple of 64 or lowered as Wave32 do not keep Wave64 annotation.
+        assert_eq!(emitted_wave_size(false, false, 0, false, 64, 32), None);
+        assert_eq!(emitted_wave_size(false, false, 0, false, 32, 128), None);
+
+        // Single-wave LDS or console_lanes paths still annotate on both hosts.
+        assert_eq!(emitted_wave_size(false, true, 16, true, 32, 64), Some(32));
+        assert_eq!(emitted_wave_size(true, false, 0, false, 64, 64), Some(64));
+    }
 }

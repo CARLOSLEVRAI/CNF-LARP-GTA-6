@@ -284,6 +284,11 @@ fn largest_fitting_view_heap(mut fits: impl FnMut(u32) -> bool) -> u32 {
     if fits(high) {
         return high;
     }
+    // Most hosts that cannot make the 2M heap have the portable 1M cap.
+    // Test the first larger size before doing the full search on those hosts.
+    if !fits(low + 1) {
+        return low;
+    }
     while low < high {
         let middle = low + (high - low) / 2 + 1;
         if fits(middle) {
@@ -3872,11 +3877,23 @@ mod tests {
         });
         assert_eq!(views, supported);
         assert!(probes.contains(&UNCAPPED_VIEWS));
+        assert!(probes.contains(&(PORTABLE_VIEWS + 1)));
         assert!(
             probes
                 .iter()
                 .all(|count| *count > PORTABLE_VIEWS && *count <= UNCAPPED_VIEWS)
         );
+    }
+
+    #[test]
+    fn view_heap_probe_stops_after_the_first_failed_intermediate_size() {
+        let mut probes = Vec::new();
+        let views = largest_fitting_view_heap(|count| {
+            probes.push(count);
+            count <= PORTABLE_VIEWS
+        });
+        assert_eq!(views, PORTABLE_VIEWS);
+        assert_eq!(probes.as_slice(), &[UNCAPPED_VIEWS, PORTABLE_VIEWS + 1]);
     }
 
     #[test]

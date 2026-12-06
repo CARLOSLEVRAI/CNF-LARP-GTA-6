@@ -16,10 +16,22 @@
 //! ([`submitted`], from `crate::host`), and the present of its target
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
+//!
+//! Two more overlays of the title's are kept out of the frames generated
+//! from a presented texture, the same way. Where the binocular scope's
+//! stack draws its processed frames back into the texture the title
+//! presents ([`SCOPE_STACK`]), the texture as it is before the stack's
+//! first write into it — after the hero composite, before the interface
+//! composite — is copied too ([`scope_snapshot`]), and the present takes
+//! it as the frame without the scope. Where the hero composite's scissor
+//! ([`HERO_COMPOSITE`]) leaves a cinematic's bars unwritten, the scissor
+//! is kept for the present ([`take_bars`]), which repaints the bars on
+//! the frames generated from the texture.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     ID3D12Resource,
@@ -36,6 +48,46 @@ use crate::pipeline::host::HostPipeline;
 /// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+
+/// The binocular/scope stack's passes, where the title looks through its
+/// scope: the vertex and pixel shaders' content hashes of its draws (as
+/// [`INTERFACE_COMPOSITE`]'s), any one of which names a pass of it. The
+/// stack draws its processed frames back into the texture the title
+/// presents after the hero composite and before the interface composite;
+/// the copy of that texture taken in front of the stack's first write
+/// into it is the frame without the scope. The hashes are of frame
+/// 113994's capture (F7); the same passes serve the scope's mirror view.
+const SCOPE_STACK: [&str; 19] = [
+    "76fa61b2c1517931",
+    "52ccd170a2c1e954",
+    "bb5e86510d160a59",
+    "a8c15d25bd5372b5",
+    "467e87cc8691a377",
+    "0ee37089fc317275",
+    "4ede689150a6a1d9",
+    "d1c080b20ff8c372",
+    "d7754b8e186657c7",
+    "2f6d15e0e561e6b5",
+    "9932994fa054f8b4",
+    "c6dbdcc019c5ad8f",
+    "232c667bf1d60cf9",
+    "201e16f293d35da2",
+    "2b628d3a190a187b",
+    "ef54c9edb8447292",
+    "c5ed13ea331fb787",
+    "4feb144b5ca80b1f",
+    "768b3b09838ccf17",
+];
+
+/// The title's hero composite where the interface is no plane of the
+/// present: the draw that puts the scene into the texture the title
+/// presents, under the scope stack and the interface composite. Its
+/// scissor leaves the bars of a cinematic's aspect unwritten — they stay
+/// the target's clear colour on the title's picture — and the scissor of
+/// each such draw into a presented texture is kept for the present
+/// ([`take_bars`]), which repaints them on the frames generated from it.
+/// The hashes are of frames 9190/10055's captures (F7).
+pub(crate) const HERO_COMPOSITE: [&str; 2] = ["7affbd5bbaa830f3", "7c649c422f6208e4"];
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
@@ -63,7 +115,7 @@ pub(crate) fn wanted() -> bool {
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A copy of a presented texture taken in front of the interface composite.
+/// A copy of a presented texture taken in front of a draw into it.
 struct Copied {
     id: u64,
     /// The host texture copied (its address).
@@ -72,13 +124,19 @@ struct Copied {
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
+/// not presented yet, in submission order: of the colour without the
+/// interface ([`HUD_PENDING`], [`HUD_SUBMITTED`]) and of the colour
+/// without the scope stack ([`SCOPE_PENDING`], [`SCOPE_SUBMITTED`]).
 static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static SCOPE_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static SCOPE_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
+/// lists may already be recorded), with their size and format: one ring
+/// for the colour without the interface, one for the colour without the
+/// scope stack.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
@@ -86,12 +144,20 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static SCOPE_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+/// The scissor rects of the hero composite's draws into each presented
+/// texture ([`hero_scissor`]), drained by [`take_bars`] at its present.
+static BARS: Mutex<Vec<(usize, RECT)>> = Mutex::new(Vec::new());
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
-// pipelines into a presented texture, copies with no free texture.
-static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+// pipelines into a presented texture, copies with no free texture; and of
+// the scope's copies the same where they stand, the scope-stack draws
+// into presented textures, the hero composite's draws whose scissor was
+// kept, and the presents that repaint bars on generated frames.
+static HUD_COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -99,30 +165,66 @@ const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
+const HUD_SCOPE_DRAWS: usize = 7;
+const HUD_SCOPE_COPIES: usize = 8;
+const HUD_SCOPE_AGAIN: usize = 9;
+const HUD_SCOPE_TAGGED: usize = 10;
+const HUD_BAR_DRAWS: usize = 11;
+const HUD_BAR_FRAMES: usize = 12;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
-/// generation: if `target` is a texture the title presents and the draw is
-/// the title's interface composite ([`INTERFACE_COMPOSITE`]; `triangle`:
-/// one triangle, one instance), the target as it is now, the frame
-/// without the interface, is copied into a texture of ours, recorded into
-/// `list` in front of the draw; the present after the list's submission
-/// takes it as the colour without the interface. One copy a list. Other
-/// pipelines that draw into a presented texture are named in the log once
-/// each with their shader hashes: the interface is in the copy if one of
-/// them draws it before the composite, and the hashes say whether the
-/// composite's are [`INTERFACE_COMPOSITE`]'s.
-pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
-    let Some(texture) = crate::resource::host_resource(target) else { return };
+/// generation: if `target` is a texture the title presents ([`SHOWN`]) and
+/// the draw is the title's hero composite ([`HERO_COMPOSITE`]), its
+/// scissor is kept for the present ([`take_bars`]); if it is a pass of the
+/// scope stack ([`SCOPE_STACK`]), the target as it is before the stack's
+/// first write into it is copied, the frame without the scope
+/// ([`scope_snapshot`]); if it is the title's interface composite
+/// ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one instance), the
+/// target as it is now, the frame without the interface, is copied into a
+/// texture of ours, recorded into `list` in front of the draw; the present
+/// after the list's submission takes it as the colour without the
+/// interface. One copy a list of each kind. Other pipelines that draw into
+/// a presented texture are named in the log once each with their shader
+/// hashes: the interface is in the copy if one of them draws it before the
+/// composite, and the hashes say whether the composite's are
+/// [`INTERFACE_COMPOSITE`]'s.
+pub(crate) fn before_target_draw(
+    list: &HostList,
+    target: This,
+    pipeline: &HostPipeline,
+    triangle: bool,
+    scissors: &[RECT],
+) {
+    let Some(texture) = crate::resource::host_resource(target) else {
+        return;
+    };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    if HERO_COMPOSITE
+        .iter()
+        .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+    {
+        hero_scissor(shown, scissors);
+    }
+    if scope_wanted()
+        && SCOPE_STACK
+            .iter()
+            .any(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+    {
+        HUD_COUNTS[HUD_SCOPE_DRAWS].fetch_add(1, Ordering::Relaxed);
+        scope_snapshot(list, target, texture, shown, pipeline);
+        return;
+    }
+    let composite = triangle
+        && INTERFACE_COMPOSITE
+            .iter()
+            .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -130,7 +232,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         let mut seen = lock(&SEEN);
         if !seen.contains(&key) && seen.len() < 24 {
             seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+            let hashes: Vec<&str> = pipeline
+                .stages
+                .iter()
+                .map(|s| s.shader.hash.as_str())
+                .collect();
             tracing::info!(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
@@ -150,23 +256,289 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    if record_copy(
+        list,
+        target,
+        texture,
+        shown,
+        id,
+        &HUD_TEXTURES,
+        &HUD_PENDING,
+        &HUD_SUBMITTED,
+    )
+    .is_some()
+    {
+        list.mark_hudless(id);
+        HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            // SAFETY: a live texture.
+            let desc = unsafe { texture.GetDesc() };
+            tracing::info!(
+                width = desc.Width,
+                height = desc.Height,
+                format = desc.Format.0,
+                pipeline = %pipeline.name,
+                state = %pipeline.state,
+                "frame generation: the colour without the interface is copied in front of the title's \
+                 interface composite (first time)"
+            );
+        }
+    }
+}
+
+/// The scope-stack copy is off unless asked for with `LARP_FG_SCOPE=1`:
+/// the binocular fix did not hold in testing (the bars repaint is
+/// unaffected); the capture stays in the tree, dormant, for a revisit.
+fn scope_wanted() -> bool {
+    static ON: AtomicBool = AtomicBool::new(false);
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let on = std::env::var("LARP_FG_SCOPE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        ON.store(on, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+        if on {
+            tracing::info!("hudless: LARP_FG_SCOPE=1, scope-stack copy on");
+        }
+    }
+    ON.load(Ordering::Relaxed)
+}
+
+/// A draw of the scope stack ([`SCOPE_STACK`]) into `target`, a texture
+/// the title presents: the target as it is before the stack's first write
+/// into it — the frame without the scope, the interface composite still
+/// to come — is copied into a texture of ours, recorded into `list` in
+/// front of the draw; the present after the list's submission takes it as
+/// the frame without the scope ([`presented`]). One copy a list.
+fn scope_snapshot(
+    list: &HostList,
+    target: This,
+    texture: &ID3D12Resource,
+    shown: usize,
+    pipeline: &HostPipeline,
+) {
+    if list.scope() != 0 {
+        HUD_COUNTS[HUD_SCOPE_AGAIN].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    if record_copy(
+        list,
+        target,
+        texture,
+        shown,
+        id,
+        &SCOPE_TEXTURES,
+        &SCOPE_PENDING,
+        &SCOPE_SUBMITTED,
+    )
+    .is_some()
+    {
+        list.mark_scope(id);
+        HUD_COUNTS[HUD_SCOPE_COPIES].fetch_add(1, Ordering::Relaxed);
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            // SAFETY: a live texture.
+            let desc = unsafe { texture.GetDesc() };
+            tracing::info!(
+                width = desc.Width,
+                height = desc.Height,
+                format = desc.Format.0,
+                pipeline = %pipeline.name,
+                state = %pipeline.state,
+                "frame generation: the colour without the scope is copied in front of the scope stack's \
+                 first write into the presented texture (first time)"
+            );
+        }
+    }
+}
+
+/// Before a draw of the hero composite ([`HERO_COMPOSITE`]) into presented
+/// texture `shown` (its address): its scissor, under which a cinematic's
+/// aspect leaves the bars unwritten, is kept for the present
+/// ([`take_bars`]).
+fn hero_scissor(shown: usize, scissors: &[RECT]) {
+    if scissors.is_empty() {
+        return;
+    }
+    let mut bars = lock(&BARS);
+    let mut added = false;
+    for sc in scissors {
+        let r = RECT {
+            left: sc.left.max(0),
+            top: sc.top.max(0),
+            right: sc.right,
+            bottom: sc.bottom,
+        };
+        if r.left >= r.right || r.top >= r.bottom {
+            continue;
+        }
+        if bars.iter().any(|(t, s)| *t == shown && *s == r) {
+            continue;
+        }
+        bars.push((shown, r));
+        added = true;
+    }
+    if added {
+        HUD_COUNTS[HUD_BAR_DRAWS].fetch_add(1, Ordering::Relaxed);
+        // A frame's worth of draws; entries of textures never presented
+        // again are let go with the oldest.
+        if bars.len() > 128 {
+            let n = bars.len() - 128;
+            bars.drain(..n);
+        }
+    }
+}
+
+/// The rectangles of presented texture `shown` (its address; `size` its
+/// width and height) the hero composite's scissor left unwritten since
+/// its last present — a cinematic's bars, which stay the clear colour on
+/// the title's picture — for the frames generated from it to repaint.
+/// The recorded scissors are drained; empty where they covered the whole
+/// texture (no bars).
+pub(crate) fn take_bars(shown: usize, size: [u32; 2]) -> Vec<RECT> {
+    let scissors = {
+        let mut bars = lock(&BARS);
+        let mut out = Vec::new();
+        bars.retain(|(t, r)| {
+            if *t == shown {
+                out.push(*r);
+                false
+            } else {
+                true
+            }
+        });
+        out
+    };
+    if scissors.is_empty() {
+        return Vec::new();
+    }
+    let bars = complement(&scissors, size);
+    if !bars.is_empty() {
+        HUD_COUNTS[HUD_BAR_FRAMES].fetch_add(1, Ordering::Relaxed);
+    }
+    bars
+}
+
+/// What of `size` ([width, height]) the `scissors` do not cover, as
+/// rectangles: the bars. The scissors' union is taken out of the whole
+/// texture, rectangle by rectangle; past a bound the answer is none (a
+/// scissor set that is not a few rectangles is not a cinematic's).
+fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
+    let whole = RECT {
+        left: 0,
+        top: 0,
+        right: size[0] as i32,
+        bottom: size[1] as i32,
+    };
+    let mut free = vec![whole];
+    for sc in scissors {
+        let cut = RECT {
+            left: sc.left.clamp(whole.left, whole.right),
+            top: sc.top.clamp(whole.top, whole.bottom),
+            right: sc.right.clamp(whole.left, whole.right),
+            bottom: sc.bottom.clamp(whole.top, whole.bottom),
+        };
+        if cut.left >= cut.right || cut.top >= cut.bottom {
+            continue;
+        }
+        let mut next: Vec<RECT> = Vec::with_capacity(free.len() + 3);
+        for r in free.drain(..) {
+            if cut.right <= r.left
+                || cut.left >= r.right
+                || cut.bottom <= r.top
+                || cut.top >= r.bottom
+            {
+                next.push(r);
+                continue;
+            }
+            let xl = r.left.max(cut.left);
+            let xr = r.right.min(cut.right);
+            let yt = r.top.max(cut.top);
+            let yb = r.bottom.min(cut.bottom);
+            // What of `r` the cut does not cover: the full-height strips
+            // beside it, and the strips above and below it between them.
+            if cut.left > r.left {
+                next.push(RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: xl,
+                    bottom: r.bottom,
+                });
+            }
+            if cut.right < r.right {
+                next.push(RECT {
+                    left: xr,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                });
+            }
+            if yt > r.top {
+                next.push(RECT {
+                    left: xl,
+                    top: r.top,
+                    right: xr,
+                    bottom: yt,
+                });
+            }
+            if yb < r.bottom {
+                next.push(RECT {
+                    left: xl,
+                    top: yb,
+                    right: xr,
+                    bottom: r.bottom,
+                });
+            }
+        }
+        if next.len() > 256 {
+            return Vec::new();
+        }
+        free = next;
+    }
+    free.retain(|r| r.left < r.right && r.top < r.bottom);
+    free
+}
+
+/// Copies the shown texture `texture` (host address `shown`) into a free
+/// texture of the `textures` ring as copy `id`, recorded into `list` in
+/// front of the draw; the copy is queued in `pending` for [`submitted`]
+/// and `submitted`'s queue is the one it lands in. The target's host copy
+/// and the layout it is in at this point of the list's recording bracket
+/// the copy's barriers. The texture copied into.
+fn record_copy(
+    list: &HostList,
+    target: This,
+    texture: &ID3D12Resource,
+    shown: usize,
+    id: u64,
+    textures: &Mutex<Option<HudlessTextures>>,
+    pending: &Mutex<Vec<Copied>>,
+    submitted: &Mutex<Vec<Copied>>,
+) -> Option<ID3D12Resource> {
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    let host_texture = crate::resource::host_copy(target)?;
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                "frame generation: the presented texture has more than one subresource; no colour without \
-                 the interface is copied for it (said once)"
+                "frame generation: the presented texture has more than one subresource; no copy is \
+                 taken of it (said once)"
             );
         }
-        return;
+        return None;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let copy = ring_texture(texture, id, textures, pending, submitted)?;
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [to, back] = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        layout,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
@@ -177,34 +549,27 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
+    let mut pending = lock(pending);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
-    list.mark_hudless(id);
-    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
-        tracing::info!(
-            width = desc.Width,
-            height = desc.Height,
-            format = desc.Format.0,
-            pipeline = %pipeline.name,
-            state = %pipeline.state,
-            "frame generation: the colour without the interface is copied in front of the title's \
-             interface composite (first time)"
-        );
-    }
+    pending.push(Copied {
+        id,
+        target: shown,
+        texture: copy.clone(),
+    });
+    Some(copy)
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// One of the four textures of a ring the copies go to (the first of them,
+/// from `id` on, that no pending or submitted copy still names), made like
+/// `target` in the swap chain's format; `None` if `target` is no plain 2D
+/// texture of a format that is shown, or all four are in use.
+fn ring_texture(
+    target: &ID3D12Resource,
+    id: u64,
+    textures: &Mutex<Option<HudlessTextures>>,
+    pending: &Mutex<Vec<Copied>>,
+    submitted: &Mutex<Vec<Copied>>,
+) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -219,15 +584,17 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
                 format = desc.Format.0,
                 levels = desc.MipLevels,
                 samples = desc.SampleDesc.Count,
-                "frame generation: the presented texture cannot be copied for the colour without the \
-                 interface; none is tagged (said once)"
+                "frame generation: the presented texture cannot be copied; none is tagged (said once)"
             );
         }
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    let mut slot = lock(textures);
+    if slot
+        .as_ref()
+        .is_none_or(|t| t.size != size || t.format != format.0)
+    {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -236,15 +603,22 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
         let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        *slot = Some(HudlessTextures {
+            size,
+            format: format.0,
+            textures,
+        });
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
+    let pending = lock(pending);
+    let submitted = lock(submitted);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        pending
+            .iter()
+            .chain(submitted.iter())
+            .any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -257,44 +631,86 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     None
 }
 
-/// A host list that recorded copy `id` of the colour without the interface
-/// is submitted (in submission order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
-    if id == 0 {
-        return;
-    }
+/// A copy recorded into a list, of either kind, is submitted (in submission
+/// order, before the present that follows it): moved from its kind's
+/// pending to its kind's submitted.
+fn submitted_one(id: u64, pending: &Mutex<Vec<Copied>>, submitted: &Mutex<Vec<Copied>>) -> bool {
     let copied = {
-        let mut pending = lock(&HUD_PENDING);
+        let mut pending = lock(pending);
         let at = pending.iter().position(|c| c.id == id);
         at.map(|i| pending.swap_remove(i))
     };
     if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
+        let mut submitted = lock(submitted);
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
         submitted.push(copied);
+        true
+    } else {
+        false
     }
 }
 
+/// A host list that recorded copies (`crate::hudless` `before_target_draw`,
+/// `scope_snapshot`) is submitted (in submission order, before the present
+/// that follows it).
+pub(crate) fn submitted(id: u64) {
+    if id == 0 {
+        return;
+    }
+    if !submitted_one(id, &HUD_PENDING, &HUD_SUBMITTED) {
+        submitted_one(id, &SCOPE_PENDING, &SCOPE_SUBMITTED);
+    }
+}
+
+/// What a present of a shown texture takes of the copies submitted for it
+/// since its last present.
+pub(crate) struct Presented {
+    /// The colour without the interface ([`INTERFACE_COMPOSITE`]).
+    pub hudless: Option<ID3D12Resource>,
+    /// The colour without the scope stack ([`SCOPE_STACK`]).
+    pub scope: Option<ID3D12Resource>,
+}
+
 /// At a present of host texture `shown`: it is one the title presents
-/// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface. Called for every
-/// present, frame generation or not: a copy is never left for a later
-/// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// ([`SHOWN`]), and the first copy of each kind submitted for it since its
+/// last present, if any, is the frame's colour without the interface and
+/// without the scope. Called for every present, frame generation or not:
+/// a copy is never left for a later frame's present to take.
+pub(crate) fn presented(shown: &ID3D12Resource) -> Presented {
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+    if !SHOWN
+        .iter()
+        .any(|s| s.load(Ordering::Relaxed) == shown_addr)
+    {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
+            .store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let first = submitted
+        .iter()
+        .position(|c| c.target == shown_addr)
+        .map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
+    drop(submitted);
+    let scoped = {
+        let mut submitted = lock(&SCOPE_SUBMITTED);
+        let first = submitted
+            .iter()
+            .position(|c| c.target == shown_addr)
+            .map(|i| submitted.remove(i));
+        submitted.retain(|c| c.target != shown_addr);
+        if first.is_some() {
+            HUD_COUNTS[HUD_SCOPE_TAGGED].fetch_add(1, Ordering::Relaxed);
+        }
+        first.map(|c| c.texture)
+    };
     // Every ten seconds: where the copies stand.
     static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut report = lock(&REPORT);
@@ -311,8 +727,17 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             again = take(HUD_AGAIN),
             others = take(HUD_OTHERS),
             busy = take(HUD_BUSY),
+            scope_draws = take(HUD_SCOPE_DRAWS),
+            scope_copies = take(HUD_SCOPE_COPIES),
+            scope_again = take(HUD_SCOPE_AGAIN),
+            scope_tagged = take(HUD_SCOPE_TAGGED),
+            bar_draws = take(HUD_BAR_DRAWS),
+            bar_frames = take(HUD_BAR_FRAMES),
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    Presented {
+        hudless: first.map(|c| c.texture),
+        scope: scoped,
+    }
 }

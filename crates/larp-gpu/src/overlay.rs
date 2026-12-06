@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+mod perf_darner;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -215,10 +216,62 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
+/// Shows `panel` in the configured corner/edge position from the next
+/// present on, in place of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows in the configured corner/edge position, from the next present on,
+/// the picture `painter` paints for the output.
+pub(crate) fn show_in_corner_painted(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
+pub(crate) fn painted_corner_inset(output_height: u32) -> u32 {
+    let pct = ((output_height * 117) / 1080).clamp(95, 275);
+    (10 * pct + 50) / 100
+}
+
+pub(crate) fn place_corner(
+    pos: perf::PerfPosition,
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    inset: u32,
+) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || w > width || h > height {
+        return None;
+    }
+    let ix = inset.min((width - w) / 2);
+    let iy = inset.min((height - h) / 2);
+    let x = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::BottomLeft => ix,
+        perf::PerfPosition::TopCenter | perf::PerfPosition::BottomCenter => (width - w) / 2,
+        perf::PerfPosition::TopRight | perf::PerfPosition::BottomRight => width - w - ix,
+    };
+    let y = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::TopCenter | perf::PerfPosition::TopRight => iy,
+        perf::PerfPosition::BottomLeft | perf::PerfPosition::BottomCenter | perf::PerfPosition::BottomRight => height - h - iy,
+    };
+    Some((x, y))
+}
+
+/// Resolves the top-left origin on the output surface for both copied and blended panels.
+fn place_on_output(
+    place: Place,
+    pos: perf::PerfPosition,
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    inset: u32,
+) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || w > width || h > height {
+        return None;
+    }
+    match place {
+        Place::Middle => Some(((width - w) / 2, (height - h) / 2)),
+        Place::Corner => place_corner(pos, (w, h), (width, height), inset),
+        Place::Top => Some(((width - w) / 2, inset.min(height - h))),
+    }
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -596,6 +649,21 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
+fn painted_picture(
+    place: Place,
+    output_height: u32,
+    squeeze_by: (f32, f32),
+    (width, height, pixels): (u32, u32, Vec<[u8; 4]>),
+) -> Option<(Picture, u32)> {
+    if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    let inset = if place == Place::Corner { painted_corner_inset(output_height) } else { 0 };
+    Some((squeeze(picture, squeeze_by.0, squeeze_by.1), inset))
+}
+
 /// The panel to draw at `place`: its number, its picture and the look it
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
@@ -621,13 +689,8 @@ fn picture(
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let (picture, inset) = painted_picture(place, output.1, squeeze_by, paint(output.0, output.1)?)?;
+            Some((number, picture, inset))
         }
     }
 }
@@ -1026,9 +1089,9 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, place, d);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1052,19 +1115,11 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
-        }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = super::place_on_output(place, super::perf::position(), (f.Width, f.Height), (width, height), d.inset)?;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1084,7 +1139,8 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over its slot on the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1092,14 +1148,12 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        place: Place,
         d: &Drawn,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
-            return None;
-        }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = super::place_on_output(place, super::perf::position(), (f.Width, f.Height), (width, height), d.inset)?;
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
@@ -1107,7 +1161,7 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::*;
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
@@ -1168,5 +1222,90 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn place_on_output_handles_all_positions_odd_dimensions_and_exact_fit() {
+        let odd_screen = (1921, 1081);
+        let odd_panel = (301, 401);
+        let inset = painted_corner_inset(odd_screen.1);
+        for pos in perf::PerfPosition::ALL {
+            let (x, y) = place_on_output(Place::Corner, pos, odd_panel, odd_screen, inset)
+                .expect("odd panel fits inside odd screen");
+            assert!(x + odd_panel.0 <= odd_screen.0);
+            assert!(y + odd_panel.1 <= odd_screen.1);
+            assert_eq!(
+                place_on_output(Place::Corner, pos, odd_screen, odd_screen, inset),
+                Some((0, 0)),
+                "exact-match panel must land at (0, 0) for {pos:?}"
+            );
+            assert_eq!(
+                place_on_output(Place::Corner, pos, (odd_screen.0 + 1, odd_screen.1), odd_screen, inset),
+                None
+            );
+            assert_eq!(
+                place_on_output(Place::Corner, pos, (odd_screen.0, odd_screen.1 + 1), odd_screen, inset),
+                None
+            );
+        }
+        assert_eq!(
+            place_on_output(Place::Middle, perf::PerfPosition::TopLeft, (300, 400), odd_screen, 20),
+            Some(((odd_screen.0 - 300) / 2, (odd_screen.1 - 400) / 2))
+        );
+        assert_eq!(
+            place_on_output(Place::Top, perf::PerfPosition::TopLeft, odd_panel, (301, 410), 20),
+            Some((0, 9))
+        );
+    }
+
+    #[test]
+    fn classic_copied_and_painted_rgba_paths_agree_across_positions_and_squeezes() {
+        let panel = Panel {
+            columns: 20,
+            rows: vec![Row {
+                band: Band::Plain,
+                spans: vec![Span { column: 0, text: "FPS".to_owned(), tone: Tone::Text }],
+            }],
+        };
+        let look = Look::corner(1.0);
+        let classic_raw = raster(&panel, look);
+        assert!(classic_raw.rgba.is_none());
+        let screen = (1921, 1081);
+        let inset = painted_corner_inset(screen.1);
+        let rgba_pixels = vec![[12, 24, 36, 200]; (classic_raw.width * classic_raw.height) as usize];
+        let (painted_sq, painted_inset) = painted_picture(
+            Place::Corner,
+            screen.1,
+            (0.75, 1.0),
+            (classic_raw.width, classic_raw.height, rgba_pixels),
+        )
+        .expect("painted picture succeeds");
+        assert_eq!(painted_inset, inset);
+        let classic_sq = squeeze(classic_raw, 0.75, 1.0);
+        assert_eq!((classic_sq.width, classic_sq.height), (painted_sq.width, painted_sq.height));
+        let painted_rgba = painted_sq.rgba.as_ref().expect("painted path preserves rgba");
+        assert_eq!(painted_rgba.len(), (painted_sq.width * painted_sq.height) as usize);
+        assert_eq!(classic_sq.pixels.len(), (classic_sq.width * classic_sq.height) as usize);
+
+        for pos in perf::PerfPosition::ALL {
+            let copied_at = place_on_output(
+                Place::Corner,
+                pos,
+                (classic_sq.width, classic_sq.height),
+                screen,
+                inset,
+            );
+            let blended_at = place_on_output(
+                Place::Corner,
+                pos,
+                (painted_sq.width, painted_sq.height),
+                screen,
+                painted_inset,
+            );
+            assert_eq!(copied_at, blended_at);
+            let (x, y) = copied_at.unwrap();
+            assert!(x + classic_sq.width <= screen.0);
+            assert!(y + classic_sq.height <= screen.1);
+        }
     }
 }

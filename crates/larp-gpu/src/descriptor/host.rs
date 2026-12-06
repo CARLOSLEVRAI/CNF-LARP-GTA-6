@@ -1524,7 +1524,13 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: `buffer` is a live D3D12 resource.
+        let width = unsafe { buffer.GetDesc().Width };
+        let elements = raw_buffer_elements(width, offset, len, false, crate::byteviews::supported(&host.device));
+        if elements == 0 {
+            self.null_raw_at(index);
+            return;
+        }
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1557,7 +1563,13 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        // SAFETY: `buffer` is a live D3D12 resource.
+        let width = unsafe { buffer.GetDesc().Width };
+        let elements = raw_buffer_elements(width, offset, len, true, false);
+        if elements == 0 {
+            self.null_raw_uav_at(index);
+            return;
+        }
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -2444,7 +2456,58 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+/// Computes clamped `NumElements` for a raw buffer SRV (`unordered = false`)
+/// or UAV (`unordered = true`). Non-byte-offset SRVs cap addressable width at
+/// `0xFFFF_FFC0` (~4 GiB) while UAVs and byte-offset SRVs use full buffer width.
+fn raw_buffer_elements(
+    width: u64,
+    offset: u64,
+    len: u64,
+    unordered: bool,
+    byteviews_supported: bool,
+) -> u32 {
+    let capped_width = if unordered || byteviews_supported {
+        width
+    } else {
+        width.min(0xFFFF_FFC0)
+    };
+    let avail = capped_width.saturating_sub(offset) / 4;
+    (len / 4).min(avail).min(u64::from(u32::MAX)) as u32
+}
+
+fn buffer_view_ok(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    unordered: bool,
+) -> bool {
+    let byteviews_supported = host().is_some_and(|h| crate::byteviews::supported(&h.device));
+    buffer_view_ok_with_limit(
+        format,
+        first,
+        count,
+        stride,
+        raw,
+        width,
+        unordered,
+        byteviews_supported,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn buffer_view_ok_with_limit(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    unordered: bool,
+    byteviews_supported: bool,
+) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2467,11 +2530,16 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             _ => return false,
         }
     };
+    let end_limit = if !unordered && !byteviews_supported {
+        0xFFFF_FFC0
+    } else {
+        u64::MAX
+    };
     count > 0
         && first
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
-            .is_some_and(|end| end <= width)
+            .is_some_and(|end| end <= width && end <= end_limit)
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -2792,7 +2860,7 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -2905,7 +2973,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -4378,5 +4446,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn buffer_view_ok_enforces_4gib_limit_for_legacy_srv_only_and_allows_uav_and_byteviews() {
+        const LIMIT: u64 = 0xFFFF_FFC0;
+        const WIDE: u64 = 0x1_0000_2000;
+        // 16-byte aligned raw start 16 bytes before LIMIT; counts 3/4/5 end at LIMIT-4, LIMIT, LIMIT+4.
+        const FIRST: u64 = (LIMIT - 16) / 4;
+        const ABOVE_FIRST: u64 = LIMIT / 4;
+
+        // Legacy SRV (unordered=false, byteviews_supported=false): allowed <= 0xFFFF_FFC0, refused > limit.
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 3, 0, true, WIDE, false, false));
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 4, 0, true, WIDE, false, false));
+        assert!(!buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 5, 0, true, WIDE, false, false));
+
+        // Byte-offset SRV (byteviews_supported=true): allowed above 0xFFFF_FFC0 within buffer width.
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 5, 0, true, WIDE, false, true));
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, ABOVE_FIRST, 4, 0, true, WIDE, false, true));
+
+        // UAV (unordered=true): bypasses the 0xFFFF_FFC0 SRV limit even when byteviews_supported=false.
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 3, 0, true, WIDE, true, false));
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 4, 0, true, WIDE, true, false));
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, FIRST, 5, 0, true, WIDE, true, false));
+        assert!(buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, ABOVE_FIRST, 4, 0, true, WIDE, true, false));
+        assert!(!buffer_view_ok_with_limit(DXGI_FORMAT_R32_TYPELESS, WIDE / 4, 1, 0, true, WIDE, true, false));
+
+        // raw_at / raw_uav_at element calculation respects the same SRV/UAV boundary.
+        assert_eq!(raw_buffer_elements(WIDE, LIMIT - 16, 16, false, false), 4);
+        assert_eq!(raw_buffer_elements(WIDE, LIMIT, 16, false, false), 0);
+        assert_eq!(raw_buffer_elements(WIDE, LIMIT + 16, 16, false, false), 0);
+        assert_eq!(raw_buffer_elements(WIDE, LIMIT, 16, false, true), 4);
+        assert_eq!(raw_buffer_elements(WIDE, LIMIT, 16, true, false), 4);
+        assert_eq!(raw_buffer_elements(WIDE, WIDE, 16, true, false), 0);
     }
 }

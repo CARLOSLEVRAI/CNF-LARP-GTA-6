@@ -1234,6 +1234,19 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// The spins a reader of a record makes while a write of its stripe is
+/// under way before it sleeps a millisecond between reads
+/// ([`read_record`]): some tens of microseconds, longer than a write that
+/// runs, so that only a writer that was preempted puts readers to sleep.
+/// (With 32 spins, about a microsecond, a reader also slept a millisecond
+/// through ordinary writes of other records of its stripe, on the threads
+/// recording the title's lists. Measured on an i5-14600KF with an RX 9070
+/// XT, 60 cap, the same drive: 32 spins, 7 of 39 five-second lines held a
+/// frame of 50 ms or more, the longest 87 ms, and 25.7 ms a frame at 9,000
+/// draws; 2048 spins, 1 of 37, the longest 52 ms, and 25.0 ms; v1.1.7,
+/// with no sleep, 0 of 39 and 24.8 ms.)
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1244,7 +1257,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {

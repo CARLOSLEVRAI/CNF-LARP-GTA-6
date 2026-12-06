@@ -78,6 +78,13 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// The saves folder asked for and what asked: `LARP_SAVES_DIR` before
+/// `saves_dir` of the title's settings file, by the same rules as
+/// [`pipelines_override`].
+pub fn saves_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    pipelines_override(env, setting)
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -86,6 +93,21 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
+}
+
+/// [`cache_dir_at`] for the saves folder. A bare drive (or share) root such as
+/// `E:\` is refused: the title's save provider needs a folder with a parent
+/// and fails every save on a root, and the saves would be strewn over the
+/// drive's top level. Refused before anything is made.
+pub fn saves_dir_at(dir: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    anyhow::ensure!(
+        abs.parent().is_some_and(|p| !p.as_os_str().is_empty()),
+        "{} is a drive root: choose or create a folder on it (e.g. {})",
+        abs.display(),
+        abs.join("larp-saves").display()
+    );
+    cache_dir_at(&abs)
 }
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
@@ -104,6 +126,19 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_drive_root_is_no_saves_folder_and_a_folder_on_it_is() {
+        for root in [r"E:\", r"C:\", r"\\server\share\"] {
+            let e = saves_dir_at(Path::new(root)).unwrap_err().to_string();
+            assert!(e.contains("drive root"), "{root}: {e}");
+        }
+        let here = std::env::temp_dir().join(format!("larp-savesdir-{}", std::process::id())).join("saves");
+        let made = saves_dir_at(&here).expect("a folder under the temporary folder");
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(made.parent().unwrap());
     }
 
     #[test]
@@ -209,5 +244,19 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn the_saves_folder_follows_the_same_rules() {
+        assert_eq!(saves_override(None, None), None);
+        assert_eq!(saves_override(None, Some("default")), None);
+        assert_eq!(
+            saves_override(None, Some(r"E:\my saves")),
+            Some((PathBuf::from(r"E:\my saves"), PipelinesFrom::Settings))
+        );
+        assert_eq!(
+            saves_override(env(r"D:\s"), Some(r"E:\my saves")),
+            Some((PathBuf::from(r"D:\s"), PipelinesFrom::Env))
+        );
     }
 }

@@ -75,6 +75,7 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let saves_dir = saves_dir(&cfg, title.id)?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -85,7 +86,7 @@ pub fn run(
     larp_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
-    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, saves_dir, ..title });
     // The command line's console, else the one chosen in the settings menu
     // (kept beside the settings file), else Series X.
     let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
@@ -335,6 +336,34 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+}
+
+/// Where the game saves are kept when the user moved them: `LARP_SAVES_DIR`,
+/// else `saves_dir` of the title's settings file (read here, before the title
+/// starts), else none (the `saves` folder beside the storage). Only the saves
+/// move: the settings file and the rest of the data folder stay. A folder
+/// that cannot be used ends the start, since the default folder would show
+/// other saves than the user's and the next save would split them.
+fn saves_dir(cfg: &larp_core::Config, title_id: u32) -> Result<Option<std::path::PathBuf>> {
+    use larp_core::config::{PipelinesFrom, saves_dir_at, saves_override};
+    let settings = cfg.data_dir.join(format!("{title_id:08X}")).join("settings.ini");
+    let setting = larp_hle::settings::layer_value(&settings, "saves_dir");
+    let env = std::env::var_os("LARP_SAVES_DIR");
+    let Some((dir, from)) = saves_override(env.as_deref(), setting.as_deref()) else { return Ok(None) };
+    let by = match from {
+        PipelinesFrom::Env => "LARP_SAVES_DIR".to_owned(),
+        PipelinesFrom::Settings => format!("saves_dir in {}", settings.display()),
+    };
+    match saves_dir_at(&dir) {
+        Ok(dir) => {
+            println!("saves          kept in {} (from {by})", dir.display());
+            Ok(Some(dir))
+        }
+        Err(e) => anyhow::bail!(
+            "the saves folder {} (from {by}) cannot be used ({e:#}); set it right, or remove it to use the default folder",
+            dir.display()
+        ),
     }
 }
 

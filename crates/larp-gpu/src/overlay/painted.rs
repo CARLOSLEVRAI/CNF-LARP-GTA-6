@@ -698,6 +698,25 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 /// None when the menu's scale changed while it was painted (the next painting is made at the new
 /// one).
 fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Strip>)> {
+    use super::panels::Part;
+    // With none of the columns and neither graph shown there is nothing to paint (nor a canvas to
+    // make for it): no bar, and the last ones painted must not stay.
+    if ![
+        Part::LargeFps,
+        Part::LargeTime,
+        Part::LargeInfo,
+        Part::LargePicture,
+        Part::LargeGpu,
+        Part::LargeCpu,
+        Part::LargeResponse,
+        Part::FpsGraph,
+        Part::FrameGraph,
+    ]
+    .into_iter()
+    .any(super::panels::shows)
+    {
+        return Some((None, None));
+    }
     let mut canvas = paint::paint_overlay(s, e, s.width, s.height);
     // One read of the scale for what follows, as the bars were painted at it.
     let menu = super::panels::scale();
@@ -765,7 +784,6 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Stri
     let bottom = Arc::new((w, bottom_h, straight[split..].to_vec()));
     // (A bar of no height is a bar not shown: the last one painted must not stay.)
     // (The same for the top bar with none of its columns shown.)
-    use super::panels::Part;
     let columns = [
         Part::LargeFps,
         Part::LargeTime,

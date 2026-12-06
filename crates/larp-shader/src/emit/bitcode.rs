@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod opt;
 mod pairs;
+mod uniform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

@@ -178,74 +178,88 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "D",
     },
     ControlMeta {
-        key: "sprint",
-        aliases: &["a"],
-        label: "Sprint / Handbrake (A)",
-        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
-        default_text: "Shift",
-    },
-    ControlMeta {
         key: "jump",
-        aliases: &["x"],
-        label: "Jump / Melee (X)",
-        about: "Xbox X: jump/climb/melee on foot, switch weapon in vehicles.",
+        aliases: &["a"],
+        label: "Jump / Climb (A)",
+        about: "Xbox A: jump / climb on foot, confirm in menus.",
         default_text: "Space",
     },
     ControlMeta {
+        key: "sprint",
+        aliases: &["ls"],
+        label: "Run / Sprint (LS)",
+        about: "Left stick click: run, press again to sprint.",
+        default_text: "Shift",
+    },
+    ControlMeta {
         key: "reload",
-        aliases: &["b"],
-        label: "Reload / Cancel (B)",
-        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
+        aliases: &["x", "melee"],
+        label: "Reload / Melee (X)",
+        about: "Xbox X: reload, or melee up close.",
         default_text: "R",
+    },
+    ControlMeta {
+        key: "crouch",
+        aliases: &["b"],
+        label: "Crouch / Back (B)",
+        about: "Xbox B: crouch on foot, back in menus.",
+        default_text: "C, Ctrl",
     },
     ControlMeta {
         key: "enter_vehicle",
         aliases: &["y"],
-        label: "Enter / Hijack (Y)",
-        about: "Xbox Y: enter, hijack, or exit vehicles.",
+        label: "Interact / Vehicle (Y)",
+        about: "Xbox Y: interact, enter or exit vehicles.",
         default_text: "F",
     },
     ControlMeta {
         key: "interact",
         aliases: &[],
-        label: "Interact (D-pad Right)",
-        about: "Context interact action (also drives D-pad Right).",
+        label: "Interact, second key (Y)",
+        about: "A second key for Xbox Y.",
         default_text: "E",
     },
     ControlMeta {
         key: "weapon_wheel",
         aliases: &["lb"],
-        label: "Weapon wheel (LB)",
-        about: "Left bumper: hold to open the weapon/item wheel.",
+        label: "Loadout / Holster (LB)",
+        about: "Left bumper: hold for the loadout wheel.",
         default_text: "Tab",
     },
     ControlMeta {
         key: "cover",
         aliases: &["rb"],
-        label: "Cover / Car fire (RB)",
-        about: "Right bumper: take cover on foot, fire weapon from vehicle.",
+        label: "Cover (RB)",
+        about: "Right bumper: take cover on foot, fire from a vehicle.",
         default_text: "Q",
-    },
-    ControlMeta {
-        key: "crouch",
-        aliases: &["ls"],
-        label: "Crouch / Horn (LS)",
-        about: "Left stick click: crouch/stealth on foot, horn in vehicles.",
-        default_text: "Ctrl",
     },
     ControlMeta {
         key: "look_behind",
         aliases: &["rs"],
         label: "Look behind (RS)",
-        about: "Right stick click: look behind you (MMB also triggers RS).",
-        default_text: "C",
+        about: "Right stick click: look behind you.",
+        default_text: "Mouse3",
     },
     ControlMeta {
         key: "focus",
         aliases: &[],
-        label: "Focus / Special (LS+RS)",
-        about: "Presses LS + RS together in one button (CapsLock, Mouse4, Mouse5, or any key).",
-        default_text: "CapsLock",
+        label: "Focus (LS+RS)",
+        about: "Presses LS + RS together in one button (any key or mouse button).",
+        default_text: "CapsLock, Mouse5",
+    },
+    ControlMeta {
+        key: "camera",
+        aliases: &[],
+        label: "Change camera (D-pad Down + X)",
+        about: "Cycle the camera view.",
+        default_text: "V",
+    },
+    ControlMeta {
+        key: "map",
+        aliases: &["view", "back", "select"],
+        label: "Map (View)",
+        about: "Open the map.",
+        default_text: "M",
     },
     ControlMeta {
         key: "menu",
@@ -253,13 +267,6 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         label: "Pause / Menu (Start)",
         about: "Open the pause menu.",
         default_text: "Esc",
-    },
-    ControlMeta {
-        key: "view",
-        aliases: &["back", "select"],
-        label: "Camera / View (Back)",
-        about: "Cycle camera distance or view mode.",
-        default_text: "V",
     },
     ControlMeta {
         key: "dpad_up",
@@ -551,7 +558,7 @@ fn default_controls_save_path() -> PathBuf {
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+    let key_for = |names: &[&str], default: &[u8]| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
                 let trimmed = raw.trim();
@@ -569,37 +576,42 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 }
             }
         }
-        vec![default]
+        default.to_vec()
     };
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+    let mut push_bind = |names: &[&str], default: &[u8], bit: u32| {
         for vk in key_for(names, default) {
             buttons.push((vk, bit));
         }
     };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // GTA 6's Default control scheme: the pad's A jumps, X reloads / melees,
+    // B crouches (back in menus), Y interacts and enters vehicles, the left
+    // stick pressed runs / sprints, View is the map and camera changes are
+    // d-pad down + X. Each control's own name comes first; the pad
+    // button's name (`a`, `x`, ...) still works.
+    push_bind(&["menu", "start"], &[0x1B], MENU);
+    push_bind(&["pause"], &[b'P'], MENU);
+    push_bind(&["map", "view", "back", "select"], &[b'M'], VIEW);
+    push_bind(&["camera"], &[b'V'], DOWN | X);
+    push_bind(&["jump", "a"], &[0x20], A);
+    push_bind(&["confirm"], &[0x0D], A);
+    push_bind(&["reload", "x", "melee"], &[b'R'], X);
+    push_bind(&["crouch", "b"], &[b'C', 0x11], B);
+    push_bind(&["cancel"], &[0x08], B);
+    push_bind(&["enter_vehicle", "y"], &[b'F'], Y);
+    push_bind(&["interact"], &[b'E'], Y);
+    push_bind(&["weapon_wheel", "lb"], &[0x09], LEFT_SHOULDER);
+    push_bind(&["cover", "rb"], &[b'Q'], RIGHT_SHOULDER);
+    push_bind(&["sprint", "ls"], &[0x10], LEFT_STICK);
+    push_bind(&["look_behind", "rs"], &[0x04], RIGHT_STICK);
+    push_bind(&["dpad_up", "dpadup"], &[0x26], UP);
+    push_bind(&["dpad_down", "dpaddown"], &[0x28], DOWN);
+    push_bind(&["dpad_left", "dpadleft"], &[0x25], LEFT);
+    push_bind(&["dpad_right", "dpadright"], &[0x27, b'G'], RIGHT);
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -624,15 +636,15 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: single_key(&["moveup", "move_up"], b'W'),
-        move_down: single_key(&["movedown", "move_down"], b'S'),
-        move_left: single_key(&["moveleft", "move_left"], b'A'),
-        move_right: single_key(&["moveright", "move_right"], b'D'),
+        focus_vks: key_for(&["focus"], &[0x14, 0x06]),
+        left_trigger_vk: single_key(&["aim_key", "lt"], b'Z'),
+        right_trigger_vk: single_key(&["shoot_key", "rt"], b'X'),
+        move_up: single_key(&["move_up", "moveup"], b'W'),
+        move_down: single_key(&["move_down", "movedown"], b'S'),
+        move_left: single_key(&["move_left", "moveleft"], b'A'),
+        move_right: single_key(&["move_right", "moveright"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_mouse_vk: single_key(&["right_stick_mouse", "rightstickmouse"], 0x12),
     }
 }
 
@@ -1562,11 +1574,11 @@ fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    // Space) acts as Xbox A handbrake instead of its on-foot binding. In
+    // Cinematic Camera it presses Xbox X instead, so holding Space enables /
+    // disables Auto Drive as prompted on screen.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let handbrake_active = driving && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
@@ -1577,7 +1589,7 @@ fn eval_buttons(
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
-        buttons |= A;
+        buttons |= if cinematic { X } else { A };
     }
 
     if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
@@ -1815,21 +1827,24 @@ mod tests {
         Bindings {
             buttons: vec![
                 (0x1B, MENU),
-                (b'V', VIEW),
-                (0x10, A),
+                (b'M', VIEW),
+                (b'V', DOWN | X),
+                (0x20, A),
                 (0x0D, A),
-                (0x20, X),
-                (b'R', B),
+                (b'R', X),
+                (b'C', B),
+                (0x11, B),
                 (0x08, B),
                 (b'F', Y),
-                (b'E', RIGHT),
+                (b'E', Y),
                 (0x27, RIGHT),
+                (b'G', RIGHT),
                 (0x09, LEFT_SHOULDER),
                 (b'Q', RIGHT_SHOULDER),
-                (0x11, LEFT_STICK),
-                (b'C', RIGHT_STICK),
+                (0x10, LEFT_STICK),
+                (0x04, RIGHT_STICK),
             ],
-            focus_vks: vec![0x14],
+            focus_vks: vec![0x14, 0x06],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
             move_up: b'W',
@@ -1856,14 +1871,18 @@ mod tests {
     fn prompts_get_the_keys_that_drive_each_control() {
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&default_bindings());
-        // Issue #62: the prompts named the stand-in pad's keys (Y, X, C, F, ...)
-        // while mouse & keyboard reads these.
-        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
-        assert_eq!(keys_of(&bound, C::X), vec![0x20]);
-        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
-        assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
-        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
-        assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
+        // Issue #62: the prompts name the keys mouse & keyboard reads (GTA 6's
+        // Default scheme).
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F', b'E']);
+        assert_eq!(keys_of(&bound, C::X), vec![b'R']);
+        assert_eq!(keys_of(&bound, C::A), vec![0x20, 0x0D]);
+        assert_eq!(keys_of(&bound, C::B), vec![b'C', 0x11, 0x08]);
+        assert_eq!(keys_of(&bound, C::Right), vec![0x27, b'G']);
+        assert_eq!(keys_of(&bound, C::View), vec![b'M']);
+        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x10]);
+        assert_eq!(keys_of(&bound, C::RightStick), vec![0x04]);
+        // Mouse 5 is Focus, so it is no longer named for RB.
+        assert_eq!(keys_of(&bound, C::RightShoulder), vec![b'Q']);
         assert_eq!(keys_of(&bound, C::LeftShoulder), vec![0x09, 0x05]);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
@@ -1879,7 +1898,7 @@ mod tests {
         cfg.buttons.push((b'F', Y));
         cfg.right_trigger_vk = 0x01;
         let bound = bound_keys_of(&cfg);
-        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F', b'E']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
 
@@ -1920,19 +1939,35 @@ mod tests {
     }
 
     #[test]
+    fn a_controls_own_name_wins_over_its_pad_alias() {
+        // Issue #371: F10 -> Controls shows and writes each control's own name;
+        // a file that also has the pad button's alias must not play another key.
+        let map = parse_ini_text("a = Shift
+jump = Space
+lt = Q
+aim_key = K
+");
+        let b = build_bindings(&map);
+        assert!(b.buttons.contains(&(0x20, A)));
+        assert!(!b.buttons.contains(&(0x10, A)));
+        assert_eq!(b.left_trigger_vk, b'K');
+    }
+
+    #[test]
     fn unbound_value_clears_control_binding() {
-        let map = parse_ini_text("jump = none\nsprint = unbound\nshoot_key = none\n");
+        let map = parse_ini_text("reload = none\nsprint = unbound\nshoot_key = none\n");
         let b = build_bindings(&map);
         assert!(!b.buttons.iter().any(|&(_, bit)| bit == X));
-        assert!(!b.buttons.iter().any(|&(vk, bit)| bit == A && vk == 0x10));
+        assert!(!b.buttons.iter().any(|&(vk, bit)| bit == LEFT_STICK && vk == 0x10));
         assert_eq!(b.right_trigger_vk, 0);
     }
 
     #[test]
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
-        // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
+        // Default: CapsLock and Mouse5 press LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
         assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X2, false, false, false), LEFT_STICK | RIGHT_STICK);
         assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
@@ -2005,21 +2040,21 @@ mod tests {
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
-        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+        assert_eq!(buttons & LEFT_STICK, 0, "Shift lean should suppress on-foot LS binding");
     }
 
     #[test]
     fn driving_handbrake_sends_a_normally_and_yields_to_x_in_cinematic_mode() {
         let mut cfg = default_bindings();
-        cfg.buttons.push((b'G', X));
+        cfg.buttons.push((b'K', X));
         let space = [ks(0x20)];
-        // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        // On foot: Space jumps (A).
+        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), A);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
         assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
-        let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        let space_and_k = [ks(0x20), ks(b'K')];
+        assert_eq!(eval_buttons(&cfg, &space_and_k, 0, true, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
         assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.

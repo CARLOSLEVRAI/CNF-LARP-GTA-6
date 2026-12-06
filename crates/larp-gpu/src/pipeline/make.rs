@@ -1490,7 +1490,8 @@ fn next() -> Arc<Pending> {
 ///
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// count, of which those past the first sit out while the title is not
+/// blocked on the queue ([`parks`]).
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -1565,11 +1566,27 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
+/// Whether the title is blocked on the pipeline queue and does nothing
+/// else: held at its menu ([`holding_input`]), or standing in
+/// [`wait_until_all_made`] while it builds its render phases (the world
+/// load's "Compiling pipelines" on a first run: 22,396 pipelines and
+/// 11.6 minutes with the title waiting, RX 7900 XT, 5600X). The workers run
+/// as in the hold then: all of them ([`hold_workers_for`]), at the hold's
+/// priority ([`raise_in_hold`]).
+fn title_waits_on_queue() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed)
 }
+
+/// Whether worker `index` sits out for now: one of those only the hold has
+/// ([`hold_workers_for`]), while the title is not blocked on the queue
+/// ([`title_waits_on_queue`]). It sits out rather than ending, so that the
+/// title's next wait on the queue has it again.
+fn parks(index: usize, steady: usize, title_waits: bool) -> bool {
+    index >= steady && !title_waits
+}
+
+/// How long a worker that sits out ([`parks`]) sleeps between looks.
+const PARKED_LOOK: Duration = Duration::from_millis(100);
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
@@ -1601,17 +1618,26 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
+                    let mut parked = false;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
+                        if parks(i, steady, title_waits_on_queue()) {
+                            if !parked {
+                                parked = true;
+                                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            std::thread::sleep(PARKED_LOOK);
+                            continue;
+                        }
+                        if parked {
+                            parked = false;
+                            WORKERS.fetch_add(1, Ordering::Relaxed);
                         }
                         let asked = Instant::now();
                         let p = next();
                         // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // but not while it is blocked on the queue, where it
+                        // has little to do ([`raise_in_hold`]).
+                        let raise = raised_now(title_waits_on_queue(), raise_in_hold());
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1661,9 +1687,11 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 
 const RAISE_IN_HOLD_DEFAULT: bool = false;
 
-/// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
-    holding && raise_in_hold
+/// Whether a worker runs at normal priority for the pipeline it makes next:
+/// with the hold's priority raised, while the title waits on the queue
+/// ([`title_waits_on_queue`]).
+fn raised_now(title_waits: bool, raise_in_hold: bool) -> bool {
+    title_waits && raise_in_hold
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -1930,11 +1958,14 @@ mod tests {
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..9 always run; 9..12 sit out while the title isn't
+        // blocked on the queue, and run again when it is (the hold, or its
+        // render phases' wait).
+        assert!(!parks(8, 9, false));
+        assert!(!parks(9, 9, true));
+        assert!(parks(9, 9, false));
+        assert!(parks(11, 9, false));
+        assert!(!parks(11, 9, true));
     }
 
     #[test]

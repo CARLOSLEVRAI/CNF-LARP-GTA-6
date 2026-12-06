@@ -37,7 +37,7 @@
 //! with the title's callers of the event that made the range final.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The classes of final ranges.
@@ -80,8 +80,20 @@ pub(crate) struct Final {
 static FINALS: RwLock<BTreeMap<usize, Arc<Final>>> = RwLock::new(BTreeMap::new());
 /// The lowest start and highest end any final range had (never narrowed):
 /// most ranges asked about lie outside, and are answered without a lock.
+///
+/// Published under a conservative seqlock (`SPAN_SEQ`):
+/// - Writers always hold `FINALS.write()`, serializing all `SPAN` updates.
+/// - Before `make()` inserts into `FINALS`, [`widen_span`] bumps `SPAN_SEQ` to
+///   odd, writes the widened `SPAN[0]`/`SPAN[1]` bounds (`Release`), and bumps
+///   `SPAN_SEQ` to even (`Release`).
+/// - [`touches`] reads `s1 = SPAN_SEQ.load(Acquire)`; if odd, it conservatively
+///   returns `true` without spinning. Otherwise it loads `SPAN[0]` and `SPAN[1]`
+///   (`Acquire`) and re-checks `s2 = SPAN_SEQ.load(Acquire)`; if `s1 != s2`, it
+///   conservatively returns `true`. Thus a reader can never observe a torn
+///   `(new_min, old_max)` pair and produce a false negative in `end()`/`in_class()`.
+static SPAN_SEQ: AtomicU64 = AtomicU64::new(0);
 static SPAN: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
-static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn finals() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Final>>> {
     FINALS.read().unwrap_or_else(|e| e.into_inner())
@@ -91,10 +103,48 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
     FINALS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Widens the monotone enclosing [`SPAN`] bounds to cover `[start, end)`.
+/// Caller must hold `FINALS.write()` so all writers are serialized.
+#[inline]
+fn widen_span(start: usize, end: usize) {
+    let cur_lo = SPAN[0].load(Relaxed);
+    let cur_hi = SPAN[1].load(Relaxed);
+    if start >= cur_lo && end <= cur_hi {
+        return;
+    }
+    let seq = SPAN_SEQ.load(Relaxed);
+    debug_assert_eq!(seq & 1, 0, "SPAN_SEQ must be even when FINALS.write() is held");
+    // Odd version signals a widening in progress; concurrent `touches()` returns
+    // `true` conservatively and synchronizes on `FINALS.read()`.
+    SPAN_SEQ.store(seq.wrapping_add(1), Release);
+    if start < cur_lo {
+        SPAN[0].store(start, Release);
+    }
+    if end > cur_hi {
+        SPAN[1].store(end, Release);
+    }
+    // Even version publishes both bounds atomically as a coherent snapshot.
+    SPAN_SEQ.store(seq.wrapping_add(2), Release);
+}
+
 /// Whether `[from, to)` may share a byte with a final range. No lock.
+/// Never produces a false negative: returns `true` conservatively if a writer
+/// is concurrently widening [`SPAN`].
 #[inline]
 pub(crate) fn touches(from: usize, to: usize) -> bool {
-    from < to && from < SPAN[1].load(Acquire) && to > SPAN[0].load(Acquire)
+    if from >= to {
+        return false;
+    }
+    let s1 = SPAN_SEQ.load(Acquire);
+    if s1 & 1 != 0 {
+        return true;
+    }
+    let lo = SPAN[0].load(Acquire);
+    let hi = SPAN[1].load(Acquire);
+    if SPAN_SEQ.load(Acquire) != s1 {
+        return true;
+    }
+    from < hi && to > lo
 }
 
 /// Whether any final range in `map` shares a byte with `[from, to)`.
@@ -333,6 +383,10 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
     #[cfg(feature = "diagnostics")]
     let chain = if check::on(class) { crate::writers::title_chain() } else { Default::default() };
     let mut map = finals_mut();
+    // Publish widened enclosing bounds under `SPAN_SEQ` before the range is
+    // visible in `FINALS`, so no concurrent `end()`/`in_class()` can take a
+    // false-negative fast-path exit.
+    widen_span(start, end);
     end_in(&mut map, start, end, Ended::Replaced);
     #[cfg(feature = "diagnostics")]
     counts::made(class, end - start);
@@ -354,8 +408,6 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
             check: Default::default(),
         }),
     );
-    SPAN[0].fetch_min(start, Release);
-    SPAN[1].fetch_max(end, Release);
     generation
 }
 
@@ -971,9 +1023,149 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset_finals() {
-        finals_mut().clear();
+        let mut map = finals_mut();
+        map.clear();
+        let seq = SPAN_SEQ.load(Relaxed);
+        SPAN_SEQ.store(seq.wrapping_add(1), Release);
         SPAN[0].store(usize::MAX, Release);
         SPAN[1].store(0, Release);
+        SPAN_SEQ.store(seq.wrapping_add(2), Release);
+    }
+
+    #[test]
+    fn touches_is_conservative_while_span_seq_is_odd() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_finals();
+        assert!(!touches(0x1000, 0x2000));
+        assert!(!touches(0x2000, 0x2000));
+
+        // Simulate an in-flight `widen_span` (odd sequence number while SPAN is
+        // still empty): `touches` must conservatively return `true` for any
+        // non-empty interval, and `false` only for empty intervals.
+        let seq = SPAN_SEQ.load(Relaxed);
+        SPAN_SEQ.store(seq.wrapping_add(1), Release);
+        assert!(touches(0x1000, 0x2000));
+        assert!(!touches(0x2000, 0x2000));
+        SPAN_SEQ.store(seq.wrapping_add(2), Release);
+        assert!(!touches(0x1000, 0x2000));
+    }
+
+    #[test]
+    fn span_widening_has_no_false_negatives_on_concurrent_touches_and_end() {
+        use std::sync::Barrier;
+
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let center = 0x5000_0000usize;
+        let stride = 0x4000usize;
+        let steps = 16usize;
+        let rounds = 64usize;
+
+        for _ in 0..rounds {
+            reset_finals();
+            // Seed a narrow initial range so every subsequent step expands BOTH
+            // `SPAN[0]` (lower) and `SPAN[1]` (higher) simultaneously.
+            make(Class::WcHeap, center, center + 0x1000, center, "seed");
+
+            let published = AtomicUsize::new(0);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let barrier = Barrier::new(5);
+
+            std::thread::scope(|s| {
+                let published_ref = &published;
+                let done_ref = &done;
+                let barrier_ref = &barrier;
+
+                // Writer simultaneously expands both ends across `steps` ranges.
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    for k in 1..=steps {
+                        let lo = center - k * stride;
+                        let hi = center + (k + 1) * stride;
+                        make(Class::WcHeap, lo, hi, lo, "expand-both");
+                        published_ref.store(k, Release);
+                    }
+                    done_ref.store(true, Release);
+                });
+
+                // 4 readers continuously check the latest published bounds (both
+                // the newly lowered start and newly raised end) — `touches()`
+                // must never return a false negative.
+                for _ in 0..4 {
+                    s.spawn(move || {
+                        barrier_ref.wait();
+                        loop {
+                            let k = published_ref.load(Acquire);
+                            if k > 0 {
+                                let lo = center - k * stride;
+                                let hi = center + (k + 1) * stride;
+                                assert!(
+                                    touches(lo, lo + 0x100),
+                                    "false negative on newly lowered start edge at step {k}"
+                                );
+                                assert!(
+                                    touches(hi - 0x100, hi),
+                                    "false negative on newly raised end edge at step {k}"
+                                );
+                                assert!(
+                                    touches(lo, hi),
+                                    "false negative on full expanded interval at step {k}"
+                                );
+                            }
+                            if done_ref.load(Acquire) {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    });
+                }
+            });
+
+            // Ending the full expanded range must never leave a stale final
+            // range behind due to a missed `touches()` check.
+            let full_lo = center - steps * stride;
+            let full_hi = center + (steps + 1) * stride;
+            end(full_lo, full_hi, Ended::Written);
+            assert!(
+                finals().is_empty(),
+                "end() left stale final ranges registered after concurrent SPAN widening"
+            );
+
+            // Phase 2: cross-thread handoff where `make()` expands both ends and
+            // another thread immediately calls `end()` targeting only the newly
+            // raised upper edge `[hi - 0x100, hi)`. A false negative in `touches()`
+            // would skip `end_in()` and leave the final range stale in `FINALS`.
+            reset_finals();
+            let step_state = AtomicUsize::new(0); // 2*k+1 = ready for end, 2*k+2 = ended
+            let step_ref = &step_state;
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    for k in 1..=steps {
+                        let lo = center - k * stride;
+                        let hi = center + (k + 1) * stride;
+                        make(Class::WcHeap, lo, hi, lo, "handoff-both");
+                        step_ref.store(2 * k - 1, Release);
+                        while step_ref.load(Acquire) != 2 * k {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+                s.spawn(move || {
+                    for k in 1..=steps {
+                        let hi = center + (k + 1) * stride;
+                        while step_ref.load(Acquire) != 2 * k - 1 {
+                            std::thread::yield_now();
+                        }
+                        end(hi - 0x100, hi, Ended::Written);
+                        assert!(
+                            finals().is_empty(),
+                            "stale final range left after cross-thread end() on newly raised edge at step {k}"
+                        );
+                        step_ref.store(2 * k, Release);
+                    }
+                });
+            });
+        }
+        reset_finals();
     }
 
     #[test]

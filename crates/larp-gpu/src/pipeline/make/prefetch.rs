@@ -26,7 +26,7 @@ fn requested(value: Option<&str>, all_resident: bool) -> bool {
 pub(in crate::pipeline) fn start(dir: &Path) {
     let switch = std::env::var("LARP_PSO_LOOKAHEAD").ok();
     if !requested(switch.as_deref(), super::keep_graphics_pipelines())
-        || std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0")
+        || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
     {
         return;
     }
@@ -132,10 +132,19 @@ pub(super) fn release_failed(p: &Pending) -> bool {
     true
 }
 
-// Check the same commit floor as startup retention, outside the queue lock.
-// A resident hit needs neither a Windows memory query nor another creation.
-fn may_prefetch(resident: bool, low_commit: impl FnOnce() -> bool) -> bool {
-    !resident && !low_commit()
+// Count live objects at lookup time, whether retained at startup or
+// requested by a draw. A published failure is final but is not a hit.
+// Neither case needs a Windows memory query or another creation.
+fn may_prefetch(
+    made: Option<bool>,
+    already_ready: &mut usize,
+    low_commit: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(success) = made {
+        *already_ready += usize::from(success);
+        return false;
+    }
+    !low_commit()
 }
 
 fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
@@ -151,6 +160,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
         .map(|s| plan::Plan::parse(&s))
         .unwrap_or_default();
     let mut keys = plan.order().into_iter().peekable();
+    let (mut already_ready, mut not_found) = (0usize, 0usize);
     let mut dirty = false;
     let mut report = Instant::now();
     let (mut prefetched, mut ready_first, mut waited_first, mut over_20ms) =
@@ -200,6 +210,10 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
                 ready_first,
                 waited_first,
                 over_20ms,
+                already_ready,
+                not_found,
+                remaining = keys.len(),
+                commit_low = super::DRAWN_COMMIT_LOW.load(Relaxed),
                 "PSO lookahead: totals"
             );
             report = Instant::now();
@@ -217,12 +231,18 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
             .as_ref()
             .and_then(|map| map.get(&key))
             .cloned();
-        if let Some(p) = p
-            && may_prefetch(p.made.get().is_some(), || {
+        let Some(p) = p else {
+            not_found += 1;
+            continue;
+        };
+        if may_prefetch(
+            p.made.get().map(Option::is_some),
+            &mut already_ready,
+            || {
                 super::refresh_drawn_commit_guard();
                 super::DRAWN_COMMIT_LOW.load(Relaxed)
-            })
-            && super::workers()
+            },
+        ) && super::workers()
             && claim(&p, super::waiting)
         {
             p.make_inner(true);
@@ -236,10 +256,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fully_ready_ranking_needs_no_replay() {
+        let mut ready = 0;
+        for _ in 0..plan::LIMIT {
+            assert!(!may_prefetch(Some(true), &mut ready, || panic!(
+                "already resident"
+            )));
+        }
+        assert_eq!(ready, plan::LIMIT);
+    }
+
+    #[test]
     fn lookahead_respects_drawn_residency_and_commit_floor() {
-        assert!(!may_prefetch(true, || panic!("already resident")));
-        assert!(!may_prefetch(false, || true));
-        assert!(may_prefetch(false, || false));
+        let mut ready = 0;
+        assert!(!may_prefetch(Some(false), &mut ready, || panic!("failed")));
+        assert!(!may_prefetch(None, &mut ready, || true));
+        assert!(may_prefetch(None, &mut ready, || false));
+        assert_eq!(ready, 0);
     }
 
     #[test]

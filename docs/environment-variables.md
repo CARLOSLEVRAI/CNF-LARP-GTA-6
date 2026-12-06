@@ -32,6 +32,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `0` (`1` in `launch.ps1`) | `1` enables DualSense adaptive triggers over USB & Bluetooth (and forwards the title's trigger effects and trigger rumble); `2` is a fixed strong-feedback test on both triggers, `3` the title's PlayStation preset demo. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB` hex, or `red`, `amber`/`orange`, `magenta`/`pink`, `white` | unset (no override) | Custom DualSense LED lightbar color (e.g. `FF0080`). Unset — like any unrecognised value, including `off` — sends no override (it does not command the LED off): the light bar shows the colours the title's own effects ask for, as on the PS5 (police lights and the like), and otherwise keeps the pad's own colour. |
+| `LARP_DS_HAPTICS` | `0`, `1` | `0` | `1` plays the title's haptic sounds (its `PadHaptics` submix, which the Xbox build sends nowhere) on a DualSense's actuators, channels 3 and 4 of its USB audio endpoint. USB only. |
+| `LARP_HAPTICS_GAIN_DB` | dB | `8` | Gain of the DualSense haptics (`LARP_DS_HAPTICS=1`). The title's PC setting with a PS5 controller is +14 dB, which clips its loudest events. |
+| `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs the haptics group's state once and its levels and frame counts every few seconds. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

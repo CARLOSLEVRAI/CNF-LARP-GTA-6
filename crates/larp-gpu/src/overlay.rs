@@ -150,9 +150,12 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// Along the output's top and bottom edges (the large performance panel).
+    ScreenTop = 3,
+    ScreenBottom = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::ScreenTop, Place::ScreenBottom];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +176,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -222,12 +225,6 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
     put_content(Place::Corner, Content::Painted(painter));
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
-}
-
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
@@ -242,6 +239,24 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows along the output's top and bottom edges, from the next present on,
+/// the pictures `top` and `bottom` paint.
+/// (A bar given none is taken away.)
+pub(crate) fn show_on_edges(top: Option<Painter>, bottom: Option<Painter>) {
+    for (place, painter) in [(Place::ScreenTop, top), (Place::ScreenBottom, bottom)] {
+        match painter {
+            Some(p) => put_content(place, Content::Painted(p)),
+            None => take_away(place),
+        }
+    }
+}
+
+/// Shows nothing along the output's edges from the next present on.
+pub(crate) fn hide_edges() {
+    take_away(Place::ScreenTop);
+    take_away(Place::ScreenBottom);
 }
 
 /// Whether a panel is to be drawn.
@@ -945,7 +960,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1012,6 +1027,7 @@ mod copy {
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
+                Place::ScreenTop | Place::ScreenBottom => return None,
             };
             Some((squeeze(picture, fx, fy), inset))
         };
@@ -1071,6 +1087,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::ScreenTop | Place::ScreenBottom => edge_at(place, width, height, f.Width, f.Height),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1108,6 +1125,7 @@ mod copy {
             return None;
         }
         let at = match place {
+            Place::ScreenTop | Place::ScreenBottom => edge_at(place, width, height, f.Width, f.Height),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
@@ -1115,6 +1133,12 @@ mod copy {
             .then(|| buffer.clone())
     }
 
+    /// Where a picture `w` x `h` goes on an edge of the output: centred
+    /// across, at the top or the bottom.
+    fn edge_at(place: Place, width: u32, height: u32, w: u32, h: u32) -> (u32, u32) {
+        let x = (width - w) / 2;
+        if place == Place::ScreenBottom { (x, height - h) } else { (x, 0) }
+    }
 }
 
 #[cfg(test)]

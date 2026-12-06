@@ -18,6 +18,8 @@ pub(crate) struct Canvas {
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
     pub k: f32,
+    /// Rows where a group of the picture starts (for cutting it in two columns).
+    pub cuts: Vec<u32>,
 }
 
 /// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
@@ -43,6 +45,8 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
+    Center,
 }
 
 impl Canvas {
@@ -53,6 +57,7 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             face: Face::Plain,
             k: 1.0,
+            cuts: Vec::new(),
         }
     }
 
@@ -69,6 +74,48 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// A rectangle of `color` at `alpha` (floating coordinates, rounded).
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3], alpha: f32) {
+        let (x0, y0) = (x.round() as i32, y.round() as i32);
+        let (x1, y1) = (
+            (x + w).round().max(x0 as f32 + 1.0) as i32,
+            (y + h).round().max(y0 as f32 + 1.0) as i32,
+        );
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                self.put(xx, yy, color, alpha);
+            }
+        }
+    }
+
+    /// The outline of a box with rounded corners, `thick` wide inside its edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_outline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        thick: f32,
+        color: [u8; 3],
+    ) {
+        let (x, y, w, h) = (x.round(), y.round(), w.round(), h.round());
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        for yy in y as i32..(y + h) as i32 {
+            for xx in x as i32..(x + w) as i32 {
+                // The pixel middle's distance outside the rounded box (negative inside).
+                let dx = (xx as f32 + 0.5 - cx).abs() - (w / 2.0 - radius);
+                let dy = (yy as f32 + 0.5 - cy).abs() - (h / 2.0 - radius);
+                let out = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                let cover = (0.5 - out).min(out + thick + 0.5).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    self.put(xx, yy, color, cover);
+                }
+            }
+        }
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
@@ -107,6 +154,8 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
+            Align::Center => x - w as f32 / 2.0,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
@@ -146,6 +195,26 @@ impl Canvas {
             }
         }
         w as f32
+    }
+
+    /// The width `text` would take.
+    pub fn measure(&self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
+            g.choose(if weight >= 600 {
+                Face::Names
+            } else {
+                self.face
+            });
+            g.measure(size, weight, text)
+        }) as f32
     }
 }
 
@@ -289,6 +358,20 @@ impl Gdi {
         };
         // SAFETY: our DC and a font of ours.
         unsafe { SelectObject(self.dc, font) };
+    }
+
+    fn measure(&mut self, size: f32, weight: i32, text: &str) -> u32 {
+        use windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+        let times = self.times(size);
+        self.font(size.round() * times as f32, weight);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if self.face == Face::Plain && tabular(weight, &wide) {
+            return self.places(&wide).1.div_ceil(times);
+        }
+        let mut sz = windows_sys::Win32::Foundation::SIZE::default();
+        // SAFETY: our DC; the string and its length.
+        unsafe { GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz) };
+        (sz.cx.max(0) as u32).div_ceil(times)
     }
 
     /// How many times as large a text of `size` is drawn before it is brought down: GDI fits

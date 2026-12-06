@@ -16,7 +16,8 @@
 
   Run it from Windows PowerShell 5.1 (`powershell -File ...`), which has System.Drawing. The title must not run
   as administrator: from an elevated shell pass -Restricted, which uses the same user's unelevated
-  explorer.exe token (medium integrity, Administrators deny-only) via RestrictedToken.cs, and checks that
+  explorer.exe token (medium integrity, Administrators deny-only) via RestrictedToken.cs, or a restricted copy
+  of the caller's token where there is no such token (built-in Administrator, UAC off), and checks that
   before measuring.
 
 .EXAMPLE

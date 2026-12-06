@@ -11,7 +11,7 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 | `Measure-Scene.ps1` | One run: starts larp, waits for the world, drives it with keys, captures presents with [PresentMon](https://github.com/GameTechDev/PresentMon), samples the picture, VRAM, RAM and CPU, closes the title, writes a summary. |
 | `Invoke-AB.ps1` | Several builds or settings ("arms"), interleaved over rounds, with a cache reset before each run; then `Compare-Runs.ps1`. |
 | `Compare-Runs.ps1` | Per-run table, per-arm means, and each arm's difference from the first, with differences under 5 % marked as noise. |
-| `RestrictedToken.cs` | Used by `-Restricted`: starts larp with the same user's unelevated desktop-shell token (medium integrity, no admin rights) from an elevated shell. |
+| `RestrictedToken.cs` | Used by `-Restricted`: starts larp at medium integrity (no admin rights) from an elevated shell: with the same user's unelevated desktop-shell token, or a restricted copy of the caller's token where there is none. |
 | `analyze.py` | Optional, standalone (Python 3.10+, stdlib only): turns one run's summary, CSV and log into a redacted, schema-checked `report.json` + `summary.md`. |
 
 ## What you need
@@ -28,8 +28,9 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
   your own saves.
 - Don't run the title as administrator. From an elevated shell pass `-Restricted`: it uses the same user's
   unelevated desktop-shell (`explorer.exe`) token, so larp runs at medium integrity with Administrators
-  deny-only, and the run stops if the child is not medium. It refuses if there is no unelevated token (UAC off
-  or built-in Administrator) or no desktop shell. The parent shell may stay elevated for PresentMon.
+  deny-only, and the run stops if the child is not medium. Where there is no unelevated token (UAC off,
+  built-in Administrator) or no desktop shell it starts larp with a restricted copy of the caller's own token
+  instead (Administrators deny-only, privileges dropped, medium integrity). The parent shell may stay elevated for PresentMon.
 
 ## One run
 

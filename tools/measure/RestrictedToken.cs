@@ -3,8 +3,10 @@
 // does not give the title admin rights. From an elevated split token it uses
 // the unelevated token of the same user's desktop shell (explorer.exe) with
 // CreateProcessWithTokenW; from an unelevated shell it duplicates the
-// caller's own token. It refuses to start anything above medium integrity
-// (e.g. built-in Administrator or UAC off, where no unelevated token exists).
+// caller's own token. Where no unelevated token exists (built-in Administrator
+// or UAC off) it falls back to a restricted copy of the caller's token: the
+// Administrators group deny-only, every privilege but SeChangeNotify dropped,
+// medium integrity. It never starts anything above medium integrity.
 using System;
 using System.Runtime.InteropServices;
 
@@ -16,6 +18,14 @@ public static class LarpRestricted
     static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr mem);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint disableCount, SidAndAttributes[] disable,
+        uint deleteCount, IntPtr delete, uint restrictCount, IntPtr restrict, out IntPtr newToken);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessAsUser(IntPtr token, string app, string cmd, IntPtr pa, IntPtr ta, bool inherit,
+        uint flags, IntPtr env, string dir, ref StartupInfo si, out ProcessInformation pi);
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr buffer, int length, out int returned);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -79,20 +89,21 @@ public static class LarpRestricted
     const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
     const uint CREATE_NEW_CONSOLE = 0x10;
     const int MEDIUM_RID = 0x2000;
+    const uint DISABLE_MAX_PRIVILEGE = 0x1;
+    const uint SE_GROUP_INTEGRITY = 0x20;
 
     /// Starts `commandLine` as a medium-integrity process; returns its process id.
     public static int Start(string commandLine)
     {
         IntPtr self;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, out self))
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS_FOR_START, out self))
             throw new Exception("OpenProcessToken failed: " + Marshal.GetLastWin32Error());
         IntPtr primary = IntPtr.Zero, env = IntPtr.Zero;
         try
         {
             if (ElevationType(self) != 2) // not the elevated half of a split token
             {
-                if (TokenIntegrity(self) > MEDIUM_RID)
-                    throw new Exception("No unelevated token available (UAC off or built-in Administrator); refusing to start a high-integrity child.");
+                if (TokenIntegrity(self) > MEDIUM_RID) return StartRestricted(self, commandLine); // UAC off or built-in Administrator
                 var si0 = new StartupInfo();
                 si0.cb = Marshal.SizeOf(si0);
                 ProcessInformation pi0;
@@ -103,11 +114,7 @@ public static class LarpRestricted
                 return pi0.pid;
             }
             primary = ShellToken();
-
-            int level = TokenIntegrity(primary);
-            if (level > MEDIUM_RID)
-                throw new Exception("No unelevated token available (integrity 0x" + level.ToString("x") +
-                    ", e.g. built-in Administrator or UAC off); refusing to start a high-integrity child.");
+            if (primary == IntPtr.Zero) return StartRestricted(self, commandLine);
 
             if (!CreateEnvironmentBlock(out env, primary, false))
                 throw new Exception("CreateEnvironmentBlock failed: " + Marshal.GetLastWin32Error());
@@ -131,13 +138,48 @@ public static class LarpRestricted
         }
     }
 
-    // The unelevated token of the desktop shell (explorer.exe). GetTokenInformation(TokenLinkedToken)
+    // The fallback: a restricted copy of the caller's own token, medium integrity.
+    static int StartRestricted(IntPtr self, string commandLine)
+    {
+        IntPtr admins = IntPtr.Zero, medium = IntPtr.Zero, restricted = IntPtr.Zero;
+        try
+        {
+            if (!ConvertStringSidToSid("S-1-5-32-544", out admins))
+                throw new Exception("ConvertStringSidToSid failed: " + Marshal.GetLastWin32Error());
+            var disable = new[] { new SidAndAttributes { Sid = admins } };
+            if (!CreateRestrictedToken(self, DISABLE_MAX_PRIVILEGE, 1, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted))
+                throw new Exception("CreateRestrictedToken failed: " + Marshal.GetLastWin32Error());
+            if (!ConvertStringSidToSid("S-1-16-8192", out medium))
+                throw new Exception("ConvertStringSidToSid failed: " + Marshal.GetLastWin32Error());
+            var label = new MandatoryLabel { Label = new SidAndAttributes { Sid = medium, Attributes = SE_GROUP_INTEGRITY } };
+            if (!SetTokenInformation(restricted, TokenIntegrityLevel, ref label, Marshal.SizeOf(label) + (int)GetLengthSid(medium)))
+                throw new Exception("SetTokenInformation failed: " + Marshal.GetLastWin32Error());
+            var si = new StartupInfo();
+            si.cb = Marshal.SizeOf(si);
+            ProcessInformation pi;
+            if (!CreateProcessAsUser(restricted, null, commandLine, IntPtr.Zero, IntPtr.Zero, false, CREATE_NEW_CONSOLE,
+                    IntPtr.Zero, null, ref si, out pi))
+                throw new Exception("CreateProcessAsUser failed: " + Marshal.GetLastWin32Error());
+            CloseHandle(pi.thread);
+            CloseHandle(pi.process);
+            return pi.pid;
+        }
+        finally
+        {
+            if (restricted != IntPtr.Zero) CloseHandle(restricted);
+            if (admins != IntPtr.Zero) LocalFree(admins);
+            if (medium != IntPtr.Zero) LocalFree(medium);
+        }
+    }
+
+    // The unelevated token of the desktop shell (explorer.exe), or IntPtr.Zero when it is not one.
+    //  GetTokenInformation(TokenLinkedToken)
     // only returns an identification-level token to a non-SYSTEM caller, which cannot be duplicated
     // into a primary token (DuplicateTokenEx fails with 1346), so the shell's token stands in for it.
     static IntPtr ShellToken()
     {
         IntPtr hwnd = GetShellWindow();
-        if (hwnd == IntPtr.Zero) throw new Exception("No shell window; cannot find an unelevated token.");
+        if (hwnd == IntPtr.Zero) return IntPtr.Zero; // no shell window
         uint pid;
         GetWindowThreadProcessId(hwnd, out pid);
         IntPtr proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -149,10 +191,8 @@ public static class LarpRestricted
                 throw new Exception("OpenProcessToken(shell) failed: " + Marshal.GetLastWin32Error());
             if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out self))
                 throw new Exception("OpenProcessToken failed: " + Marshal.GetLastWin32Error());
-            if (!SameUser(shell, self))
-                throw new Exception("The desktop shell runs as a different user; refusing to use its token.");
-            if (TokenIntegrity(shell) > MEDIUM_RID)
-                throw new Exception("The desktop shell is not medium integrity; no unelevated token available.");
+            // Another user's shell, or an elevated one (built-in Administrator), is no unelevated token of ours.
+            if (!SameUser(shell, self) || TokenIntegrity(shell) > MEDIUM_RID) return IntPtr.Zero;
             if (!DuplicateTokenEx(shell, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out primary))
                 throw new Exception("DuplicateTokenEx(shell) failed: " + Marshal.GetLastWin32Error());
             return primary;

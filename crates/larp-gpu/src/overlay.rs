@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+mod painted;
+pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -220,6 +222,11 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Shows in the corner, from the next present on, the picture `painter` paints.
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -1153,7 +1160,7 @@ mod copy {
     fn at(place: Place, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
         match place {
             Place::Middle => ((width - w) / 2, (height - h) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::panels::place((w, h), (width, height), inset),
             Place::Top => ((width - w) / 2, inset),
             // Its picture carries its own margins.
             Place::LoaderText => (0, height - h),
@@ -1178,10 +1185,13 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = at(place, (width, height), (f.Width, f.Height), 0);
+        // The corner's panel stands in by 14 of 941 lines when blended.
+        let inset = if place == Place::Corner { (14 * height).div_ceil(941) } else { 0 };
+        let at = at(place, (width, height), (f.Width, f.Height), inset);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
+
 }
 
 #[cfg(test)]

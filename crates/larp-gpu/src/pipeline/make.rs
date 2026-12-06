@@ -151,7 +151,9 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // With `blobs::precompile` (once per driver on NVIDIA) none is
+        // passed over: each is created and, unless kept, let go below.
+        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX && !super::blobs::precompile();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -1005,11 +1007,13 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // The once-per-driver pass is shown as the one-time compile.
+            let loading_cache = loaded > 0 && loaded >= compiled && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    super::blobs::precompile_done();
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,

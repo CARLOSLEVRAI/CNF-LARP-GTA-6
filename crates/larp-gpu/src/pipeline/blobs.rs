@@ -409,6 +409,74 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// `LARP_PSO_PRECOMPILE`: whether this start's hold makes every listed
+/// pipeline, from its blob when there, and lets it go (none passed over).
+///
+/// NVIDIA's driver rebuilds a pipeline from a cached blob as if from nothing
+/// (0.3-3 s for the large ones) unless its own shader cache already holds
+/// it; with it, a create takes a few ms. A start that passes the blobbed
+/// ones over leaves each to its first draw, which then waits for the full
+/// build whenever the driver's cache lost it (a new driver, a cleared
+/// cache). So once per driver the hold makes them all, which fills the
+/// driver's cache, and keeps only what it keeps anyway. `1`: every start;
+/// `0`: never; unset: on a discrete NVIDIA card, when `driver-cache.txt` in
+/// the cache folder does not name this adapter and driver
+/// ([`precompile_done`] writes it at the hold's end). Without blobs every
+/// pipeline is made at the hold anyway.
+pub(crate) fn precompile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let why = match std::env::var("LARP_PSO_PRECOMPILE").as_deref().map(str::trim) {
+            Ok("1") => Some("LARP_PSO_PRECOMPILE=1"),
+            Ok("0") => None,
+            _ => {
+                let nvidia = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+                let marked = marker_path().and_then(|p| std::fs::read_to_string(p).ok());
+                match driver_tag() {
+                    Some(tag) if nvidia && !marker_names(marked.as_deref(), &tag) => {
+                        Some("the driver's shader cache was not filled for this driver")
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(why) = why {
+            tracing::info!(why, "pipelines: this start makes every listed one once (driver shader cache), keeping only those kept anyway");
+        }
+        why.is_some()
+    })
+}
+
+/// The adapter and driver the blobs are scoped to ([`WindowsIdentity`]), as
+/// one line; `None` where they are not (no native device identity).
+fn driver_tag() -> Option<String> {
+    let identity = WINDOWS_IDENTITY.get().copied().flatten()?;
+    Some(format!("{}:{:016x}", blake3::Hash::from_bytes(identity.adapter), identity.driver))
+}
+
+/// Whether the text of `driver-cache.txt` (if the file was there) names
+/// `tag`, ignoring surrounding whitespace.
+fn marker_names(marked: Option<&str>, tag: &str) -> bool {
+    marked.map(str::trim) == Some(tag)
+}
+
+fn marker_path() -> Option<PathBuf> {
+    Some(dir()?.join("driver-cache.txt"))
+}
+
+/// The hold made every listed pipeline with [`precompile`] on: notes this
+/// adapter and driver, so later starts pass the blobbed ones over again.
+pub(crate) fn precompile_done() {
+    if !precompile() {
+        return;
+    }
+    let (Some(path), Some(tag)) = (marker_path(), driver_tag()) else { return };
+    match std::fs::write(&path, format!("{tag}\n")) {
+        Ok(()) => tracing::info!(driver = %tag, "pipelines: the driver's shader cache is filled for this driver"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "pipelines: the driver cache note is not written"),
+    }
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.

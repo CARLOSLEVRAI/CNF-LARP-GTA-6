@@ -151,14 +151,16 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        // One a draw of an earlier run asked for is made now and kept
-        // (`super::used`): its first draw of this run does not wait. In
-        // resident mode (`keep_graphics_pipelines`) an existing blob must
-        // still become a live D3D12 object during warmup, including for a
-        // quad-mask variant.
+        // A graphics pipeline a draw of an earlier run asked for is made now
+        // and kept: `super::used` (LARP_KEEP_USED) or `drawn-pipelines.txt`
+        // (LARP_KEEP_DRAWN_PIPELINES, paused when Windows commit headroom is
+        // low); its first draw of this run does not wait. In resident mode
+        // an existing blob must still become a live D3D12 object during
+        // warmup, including for a quad-mask variant.
         let compute = self.computes();
         let wanted = !compute && super::used::wanted(&self.key);
-        let keep_resident = compute || wanted || keep_graphics_pipelines();
+        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_resident = compute || wanted || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -184,7 +186,10 @@ impl Pending {
         }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if kept_compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if keep_drawn && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                refresh_drawn_commit_guard();
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -327,7 +332,71 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 // Warn about comparable workloads at startup without imposing a hard limit.
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+/// Stop retaining additional previously-drawn graphics pipelines once Windows
+/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+
+static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn keep_drawn_pipelines_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+    })
+}
+
+fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
+    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+fn refresh_drawn_commit_guard() {
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(commit) = SystemCommit::sample()
+        && drawn_commit_headroom_low(commit.headroom())
+    {
+        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                used_mib = commit.used >> 20,
+                limit_mib = commit.limit >> 20,
+                headroom_mib = commit.headroom() >> 20,
+                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline retention to avoid OOM"
+            );
+        }
+    }
+}
+
+fn drawn_before(key: &str) -> bool {
+    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DRAWN
+        .get_or_init(|| {
+            refresh_drawn_commit_guard();
+            let drawn = super::created::drawn();
+            tracing::info!(
+                count = drawn.len(),
+                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+            );
+            drawn
+        })
+        .contains(key)
+}
+
+fn keep_drawn_pipeline(key: &str) -> bool {
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
 
 /// Sets the startup policy before any host pipelines are created.
 pub fn configure_graphics_pipeline_residency(keep: bool) {
@@ -473,6 +542,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
+        }
+        if !p.computes() {
+            // The next start keeps it resident once made ([`drawn_before`]).
+            super::created::note_drawn(&p.key);
         }
     }
     if p.made.get().is_none() {
@@ -1249,7 +1322,7 @@ fn try_warm_skip(
 ) -> bool {
     // A pipeline `LARP_KEEP_USED` keeps (`super::used`) is queued, so it is
     // made at the menu from its blob rather than at its first draw.
-    if pending.computes() || super::used::wanted(pending.key()) {
+    if pending.computes() || super::used::wanted(pending.key()) || keep_drawn_pipeline(pending.key()) {
         return false;
     }
     let skip = super::blobs::parse_hex_key(pending.key())
@@ -1597,14 +1670,21 @@ fn progress() {
                 let held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = drained.wait_timeout(held, tick);
             }
-            if keep_graphics_pipelines() && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
+            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
+            {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
-                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                    if low && !commit_warning_active {
-                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                    if keep_graphics_pipelines() {
+                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                        if low && !commit_warning_active {
+                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                        }
+                        commit_warning_active = low;
                     }
-                    commit_warning_active = low;
+                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                        refresh_drawn_commit_guard();
+                    }
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2660,5 +2740,21 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
+        assert!(parse_keep_drawn_pipelines(None));
+        assert!(parse_keep_drawn_pipelines(Some("")));
+        assert!(parse_keep_drawn_pipelines(Some("1")));
+        assert!(parse_keep_drawn_pipelines(Some("on")));
+        assert!(!parse_keep_drawn_pipelines(Some("0")));
+        assert!(!parse_keep_drawn_pipelines(Some("off")));
+        assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
+        assert!(!parse_keep_drawn_pipelines(Some(" no ")));
+
+        assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        assert!(!drawn_commit_headroom_low(16 << 30));
     }
 }

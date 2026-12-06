@@ -22,6 +22,8 @@ const MINUTE_MS: f64 = 60_000.0;
 /// After the panel opens, frames are not counted for this long (the first frames after a load or
 /// a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
+/// The shortest while a rate is figured over.
+const MIN_RATE_MS: f64 = 100.0;
 /// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
 /// a low; the medium panel waits for as many).
 const LOWS_LEAST: usize = 100;
@@ -47,6 +49,11 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// One of the title's frames reached the host's present, while the small panel shows.
 pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    // The size is read again under the lock that hiding the panel takes: a present that read it
+    // before F9 turned the panel off must not make a record (and a thread) anew.
+    if super::perf::size() != super::perf::Size::Small {
+        return;
+    }
     let r = held.get_or_insert_with(|| Recorder {
         start: Instant::now(),
         minute: VecDeque::new(),
@@ -69,7 +76,8 @@ pub(super) fn frame(presents: u64) {
             r.minute.pop_front();
         }
     }
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 {
+    // (Not at the first frames: a rate over a few milliseconds is not one.)
+    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS {
         return;
     }
     r.last_paint = now;

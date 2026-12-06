@@ -233,9 +233,19 @@ pub(crate) fn pools(budget: u64, used: u64) -> (Vec<(String, u64, [u8; 3])>, u64
         parts.push((larp_core::i18n::text("perf.unnamed_vram").to_owned(), unnamed, UNNAMED));
     }
     parts.sort_by_key(|p| std::cmp::Reverse(p.1));
-    let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-    parts.retain(|p| p.1 >= ROW_LEAST);
+    // A pool near the threshold must not make the list (and the panel's height) come and go at
+    // every refresh: once it has a row it keeps it down to half the threshold, and the row of the
+    // smaller ones, once shown, stays.
+    static LISTED: std::sync::Mutex<(Vec<String>, bool)> = std::sync::Mutex::new((Vec::new(), false));
+    let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    let has_row = |listed: &[String], p: &(String, u64, [u8; 3])| p.1 >= ROW_LEAST || (p.1 >= ROW_LEAST / 2 && listed.contains(&p.0));
+    let small: u64 = parts.iter().filter(|p| !has_row(&listed.0, p)).map(|p| p.1).sum();
+    parts.retain(|p| has_row(&listed.0, p));
+    listed.0 = parts.iter().map(|p| p.0.clone()).collect();
     if small > 0 {
+        listed.1 = true;
+    }
+    if listed.1 {
         parts.push((larp_core::i18n::text("perf.smaller_pools").to_owned(), small, OTHER));
     }
     (parts, budget.max(used).max(named).max(1))

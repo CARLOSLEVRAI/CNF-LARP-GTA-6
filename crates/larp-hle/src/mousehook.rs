@@ -18,7 +18,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -59,9 +59,31 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera. A Raw Input packet's two axes
+/// must cross the camera-read or capture-reset boundary together.
+#[derive(Default)]
+struct Motion(AtomicU64);
+
+impl Motion {
+    fn unpack(bits: u64) -> (i32, i32) {
+        (bits as i32, (bits >> 32) as i32)
+    }
+
+    fn add(&self, dx: i32, dy: i32) {
+        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            let (x, y) = Self::unpack(bits);
+            let x = x.wrapping_add(dx) as u32;
+            let y = y.wrapping_add(dy) as u32;
+            Some(u64::from(x) | (u64::from(y) << 32))
+        });
+    }
+
+    fn take(&self) -> (i32, i32) {
+        Self::unpack(self.0.swap(0, Ordering::Relaxed))
+    }
+}
+
+static PENDING: Motion = Motion(AtomicU64::new(0));
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -139,15 +161,15 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        PENDING.add(dx, dy);
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// Drops pending counts and the last hand-out (capture or input mode changed).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    PENDING.take();
+    *latch = (0, 0, 0, 0);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -164,16 +186,14 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+fn take_motion(block: usize, now: u64) -> (i32, i32) {
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = PENDING.take();
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
@@ -206,7 +226,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let (dx, dy) = take_motion(block as usize, now_us());
     if dx == 0 && dy == 0 {
         return;
     }
@@ -361,5 +381,45 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_motion_invalidates_the_second_cameras_blend() {
+        LAST_LOOK_US.store(1, Ordering::Relaxed);
+        PENDING.add(50, -12);
+        assert_eq!(take_motion(1, 100), (50, -12));
+        assert_eq!(take_motion(2, 101), (50, -12));
+        clear_motion();
+
+        assert_eq!(take_motion(2, 102), (0, 0));
+        PENDING.add(3, 0);
+        assert_eq!(take_motion(2, 103), (3, 0));
+    }
+
+    #[test]
+    fn a_drain_cannot_split_a_raw_input_packet_between_axes() {
+        let motion = Motion::default();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..10_000 {
+                    motion.add(-2, 3);
+                }
+            });
+            let mut total = 0;
+            while !writer.is_finished() {
+                let (x, y) = motion.take();
+                assert_eq!(x * 3, y * -2);
+                total += y;
+            }
+            writer.join().unwrap();
+            let (x, y) = motion.take();
+            assert_eq!(x * 3, y * -2);
+            assert_eq!(total + y, 30_000);
+        });
     }
 }

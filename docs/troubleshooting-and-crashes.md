@@ -136,7 +136,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
 - **AMD Radeon `0x887A0006` / `0x887A0005` (`-2005270523`) at World Entry:**
-  - Use the **`v1.1.8-amd` (or newer `-amd` pre-release)** build, which adds **`LARP_NO_LIVE_QUADS`** (`#353`/`#430` live-quads kill-form fix) and raw null UAV views (`#761`/`#762`). If it still occurs, run once with `LARP_D3D12_DRED=1` and attach `zip-logs`.
+  - Use **`v1.1.8-amd` or any later release** (from the first single-build release on, AMD cards use the same zips as NVIDIA), which adds **`LARP_NO_LIVE_QUADS`** (`#353`/`#430` live-quads kill-form fix) and raw null UAV views (`#761`/`#762`). If it still occurs, run once with `LARP_D3D12_DRED=1` and attach `zip-logs`.
 - **240Hz+ DSC Monitor Shows "No Signal" in Borderless Fullscreen:**
   - **Fixed in v1.1.8 (`#804`)** — update to `v1.1.8+`.
 - **DualSense R2 Trigger Stuck Stiff / Pressed with `LARP_DS_TRIGGERS=1`:**

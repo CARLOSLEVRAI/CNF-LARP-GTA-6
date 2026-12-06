@@ -20,7 +20,7 @@ Thank you for helping improve `larp`! Because this project moves fast across Win
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
 1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.
-2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main` require green CI and PR review; release tags (`v*`) remain repository-admin only.
+2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main` require green CI and PR review; release tags (`v*`) remain repository-admin only, and pushing one publishes that version (see [docs/releases.md](docs/releases.md)).
 
 ### Maintainer Triage Queues
 - **New issues to triage:** `is:issue is:open label:triage`

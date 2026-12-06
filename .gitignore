@@ -1,4 +1,5 @@
 /target
+__pycache__/
 **/*.rs.bk
 
 # Prevent accidental commits of game, Windows, driver, or local runtime files

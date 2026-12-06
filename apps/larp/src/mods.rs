@@ -151,10 +151,14 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
     let mut lines = Vec::new();
     if matches!(missing, Missing::Proxy | Missing::Both) {
         lines.push(format!(
-            "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
+            "MFG Unlocker: winmm.dll / MFGUnlocker.dll was not found (looked for: {}), so it is not loaded",
             folders(proxy)
         ));
-        lines.push("put it in the mfg folder beside larp.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
+        lines.push(
+            "put either file in mfg\\ (or mfg-unlocker\\) beside larp.exe / under %LOCALAPPDATA%\\larp or \
+             %LOCALAPPDATA%\\darner, or set LARP_MFG_UNLOCKER_DLL to the file"
+                .to_owned(),
+        );
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
@@ -488,6 +492,8 @@ mod fg_choice_tests {
         let proxy = [PathBuf::from(r"C:\larp\bin\mfg\winmm.dll"), PathBuf::from(r"C:\larp\mfg\winmm.dll")];
         let text = fg_warning(Missing::Proxy, None, &proxy);
         assert!(text.contains(r"looked for: C:\larp\bin\mfg\winmm.dll, C:\larp\mfg\winmm.dll"), "{text}");
+        assert!(text.contains("winmm.dll / MFGUnlocker.dll"), "{text}");
+        assert!(text.contains("mfg-unlocker"), "{text}");
         assert!(text.contains("LARP_MFG_UNLOCKER_DLL"), "{text}");
         assert!(!text.contains("Streamline"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");

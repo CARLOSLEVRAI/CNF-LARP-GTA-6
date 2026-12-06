@@ -1615,7 +1615,7 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// The process's private bytes: its committed private memory
 /// (`PagefileUsage` of the short form of the counters), one counter read
 /// with no walk of the working set. Around the making of lists, and the
-/// performance panel's RAM row, made on the frame's path: there
+/// performance panel's Commit row, made on the frame's path: there
 /// [`private_resident`] cost a walk of every page of the working set (the
 /// system counts `PrivateWorkingSetSize` so), several ms at 30 GB and more,
 /// a late present then an early one each time the panel was made (every

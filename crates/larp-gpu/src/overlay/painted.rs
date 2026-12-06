@@ -441,6 +441,7 @@ impl Recorder {
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
             crate::dlss::FSR => "FSR".to_owned(),
+            crate::dlss::DITTO => "DittoSR".to_owned(),
             _ => larp_core::i18n::text("panel.native").to_owned(),
         };
         let usual = self.usual();

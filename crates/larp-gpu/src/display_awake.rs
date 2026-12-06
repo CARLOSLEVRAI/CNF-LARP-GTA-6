@@ -42,6 +42,7 @@ fn apply(want: bool) {
         return;
     }
     DISPLAY_REQUIRED.store(want, Ordering::Relaxed);
+    tracing::info!(display_required = want, "display power: presentation window keep-awake updated");
 }
 
 fn sync_for_hwnd(hwnd: HWND, shown_in: usize) {

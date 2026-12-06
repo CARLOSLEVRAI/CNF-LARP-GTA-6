@@ -12995,6 +12995,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::reflex::line();
+            crate::antilag::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -13384,6 +13385,10 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else if crate::dlssfg::generated_each() != 0 {
+                    // Frame generation is on and stepped aside for this
+                    // frame: AMD Anti-Lag 2 is told it is the title's own.
+                    crate::antilag::frame_type(false);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

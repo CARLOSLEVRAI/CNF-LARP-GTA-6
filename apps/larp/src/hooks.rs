@@ -1054,11 +1054,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`); with `LARP_ANTILAG=1` and
+/// Reflex off, AMD's driver's delay comes right before the function
+/// (`larp_gpu::antilag`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    larp_hle::antilag::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1090,7 +1093,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
-    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
+    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep (or Anti-Lag 2's delay) is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),

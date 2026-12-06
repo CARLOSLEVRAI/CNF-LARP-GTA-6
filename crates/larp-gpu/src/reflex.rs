@@ -165,6 +165,12 @@ pub fn status() -> String {
     }
 }
 
+/// Whether the driver has the low latency mode on now (as last given), for
+/// AMD's Anti-Lag 2 ([`crate::antilag`]), which steps aside while it has.
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 /// The mode asked for; at least on while Streamline generates frames,

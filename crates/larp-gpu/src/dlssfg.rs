@@ -1043,6 +1043,7 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        let generated = matches!(shown, Shown::Generated(_));
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1098,6 +1099,8 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
+            // AMD Anti-Lag 2 (`crate::antilag`): which picture this present is.
+            crate::antilag::frame_type(generated);
             self.present();
         }
     }
@@ -1514,6 +1517,9 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    // The title's lists for this frame are executed: AMD Anti-Lag 2's end
+    // of rendering (`crate::antilag`), before any present of the frame.
+    crate::antilag::end_of_frame();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();

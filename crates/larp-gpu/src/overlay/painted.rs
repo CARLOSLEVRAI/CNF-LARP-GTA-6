@@ -335,6 +335,12 @@ impl Recorder {
                 .copied()
                 .unwrap_or(0.0)
         };
+        // The mean of the slowest `share` of the minute's frames (the medium panel's 0.1 % low is
+        // that, and the large one's must be the same figure).
+        let mean_over = |share: f32| {
+            let k = ((minute.len() as f32 * share).ceil() as usize).max(1).min(minute.len());
+            if k == 0 { 0.0 } else { minute[minute.len() - k..].iter().sum::<f32>() / k as f32 }
+        };
         let minute_ms: f32 = minute.iter().sum();
         let counted: Vec<f32> = self.frames.iter().filter(|f| f.3).map(|f| f.1).collect();
         let share_under = |ms: f32| {
@@ -411,7 +417,7 @@ impl Recorder {
             },
             p95_ms: over(0.05),
             p99_ms: p99,
-            p999_ms: over(0.001),
+            p999_ms: mean_over(0.001),
             p9999_ms: self.session_over(0.0001),
             stalls: minute.iter().filter(|&&t| t > 100.0).count(),
             dlss: String::new(),
@@ -663,7 +669,20 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Stri
     let bottom_h = canvas.h - top_h;
     let bottom = Arc::new((w, bottom_h, straight[split..].to_vec()));
     // (A bar of no height is a bar not shown: the last one painted must not stay.)
-    Some(((top_h > 0).then_some(top), (bottom_h > 0).then_some(bottom)))
+    // (The same for the top bar with none of its columns shown.)
+    use super::panels::Part;
+    let columns = [
+        Part::LargeFps,
+        Part::LargeTime,
+        Part::LargeInfo,
+        Part::LargePicture,
+        Part::LargeGpu,
+        Part::LargeCpu,
+        Part::LargeResponse,
+    ]
+    .into_iter()
+    .any(super::panels::shows);
+    Some(((top_h > 0 && columns).then_some(top), (bottom_h > 0).then_some(bottom)))
 }
 
 /// A painter for the overlay giving `strip`, if it was painted for that output.

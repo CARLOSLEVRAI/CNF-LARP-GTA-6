@@ -37,6 +37,7 @@ pub(super) struct Snapshot {
     pub(super) fps_avg: f64,
     pub(super) p95_ms: f32,
     pub(super) p99_ms: f32,
+    /// The mean of the slowest thousandth of the last minute's frame times.
     pub(super) p999_ms: f32,
     /// The frame time 0.01 % of the session's frames are over (the 0.01 % low's).
     pub(super) p9999_ms: f32,

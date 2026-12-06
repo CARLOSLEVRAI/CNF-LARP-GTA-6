@@ -141,6 +141,7 @@ fn nvml() -> Option<&'static Nvml> {
                 .map(|(n, _)| n.to_ascii_lowercase());
             let mut cards = 0u32;
             let mut at = 0u32;
+            let mut best = 0usize;
             if let (Some(count), Some(name), Some(wanted)) = (count, name, wanted) {
                 if count(&mut cards) == 0 {
                     for i in 0..cards.min(16) {
@@ -151,9 +152,16 @@ fn nvml() -> Option<&'static Nvml> {
                         {
                             let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
                             let found = String::from_utf8_lossy(&text[..end]).to_ascii_lowercase();
-                            if !found.is_empty() && wanted.contains(&found) {
+                            // The same name; or, failing that, the longest of the names that
+                            // `wanted` holds ("RTX 4070" is in "RTX 4070 Ti": not the card).
+                            if found == wanted {
                                 at = i;
+                                best = usize::MAX;
                                 break;
+                            }
+                            if !found.is_empty() && wanted.contains(&found) && found.len() > best {
+                                best = found.len();
+                                at = i;
                             }
                         }
                     }
@@ -181,17 +189,6 @@ pub(super) struct Sensors {
     counters: Option<Option<[isize; 4]>>,
     /// The highest processor clock seen this run, the top of its meter.
     cpu_top: f64,
-}
-
-impl Drop for Sensors {
-    fn drop(&mut self) {
-        if let Some(Some(all)) = self.counters {
-            // SAFETY: the query opened by `open`, not used after.
-            unsafe {
-                PdhCloseQuery(all[0] as _);
-            }
-        }
-    }
 }
 
 impl Drop for Sensors {

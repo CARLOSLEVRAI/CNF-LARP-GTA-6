@@ -934,16 +934,39 @@ mod host {
         /// The pad's handle (as an address), for [`stop_rumble`] to wake its
         /// reader; 0 for none.
         handle: usize,
-        /// Since [`stop_rumble`]: the reader has sent the pad its stop (or
-        /// found nothing to send).
-        stop_sent: bool,
+        /// Since [`stop_rumble`]: what the reader did with the stop.
+        stop: Stop,
+    }
+
+    /// What a pad's reader did with the stop of [`stop_rumble`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stop {
+        /// Not answered yet (or no stop asked).
+        Pending,
+        /// The report went out.
+        Sent,
+        /// Nothing to send: the pad was already still, triggers released.
+        Unchanged,
+        /// The pad takes no output report (it does not rumble).
+        NoOutput,
+        /// The report did not go out.
+        Failed,
+    }
+
+    /// How the readers answered [`stop_rumble`] ([`wait_stop_sent`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) struct StopWait {
+        /// A reader had not answered when the wait ended.
+        pub timed_out: bool,
+        /// Pads whose stop report did not go out.
+        pub failed: usize,
     }
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
 
     /// The game is ending ([`stop_rumble`]): each reader sends its pad the
-    /// stop at once and says so ([`Pad::stop_sent`], [`STOP_SENT`]).
+    /// stop at once and says how it went ([`Pad::stop`], [`STOP_SENT`]).
     static STOPPING: AtomicBool = AtomicBool::new(false);
 
     /// Told (with [`PADS`]) when a reader has sent its pad the stop.
@@ -1002,7 +1025,7 @@ mod host {
         let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
-            pad.stop_sent = false;
+            pad.stop = Stop::Pending;
         }
         // Before the reads are cancelled: a reader that starts a read after
         // this sees it and cancels its own read (see `read`).
@@ -1016,20 +1039,25 @@ mod host {
         any
     }
 
-    /// Waits until every open pad's reader has sent the stop asked for by
-    /// [`stop_rumble`], at most `limit`; whether they all did.
-    pub(in super::super) fn wait_stop_sent(limit: Duration) -> bool {
+    /// Waits until every open pad's reader has answered the stop asked for
+    /// by [`stop_rumble`], at most `limit`: whether one had not, and how many
+    /// stop reports did not go out (a failed write is not a stop).
+    pub(in super::super) fn wait_stop_sent(limit: Duration) -> StopWait {
         let pads = lock();
-        let (_pads, timeout) = STOP_SENT
-            .wait_timeout_while(pads, limit, |pads| pads.iter().any(|pad| !pad.stop_sent))
+        let (pads, timeout) = STOP_SENT
+            .wait_timeout_while(pads, limit, |pads| pads.iter().any(|pad| pad.stop == Stop::Pending))
             .unwrap_or_else(PoisonError::into_inner);
-        !timeout.timed_out()
+        StopWait {
+            timed_out: timeout.timed_out(),
+            failed: pads.iter().filter(|pad| pad.stop == Stop::Failed).count(),
+        }
     }
 
-    /// Marks pad `id`'s stop as sent and tells [`wait_stop_sent`].
-    fn note_stop_sent(id: u64) {
+    /// Records what pad `id`'s reader did with the stop and tells
+    /// [`wait_stop_sent`].
+    fn note_stop(id: u64, stop: Stop) {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-            pad.stop_sent = true;
+            pad.stop = stop;
         }
         STOP_SENT.notify_all();
     }
@@ -1212,7 +1240,7 @@ mod host {
                         state: None,
                         rumble: (0, 0),
                         handle: handle as usize,
-                        stop_sent: false,
+                        stop: Stop::Pending,
                     });
                     id
                 })
@@ -1286,7 +1314,7 @@ mod host {
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
-        // Whether this reader has sent the stop of `stop_rumble`.
+        // Whether this reader has answered the stop of `stop_rumble`.
         let mut stop_sent = false;
         let why = 'pad: loop {
             if event.is_null() {
@@ -1300,6 +1328,8 @@ mod host {
             }
             let wanted_triggers = triggers();
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            // Whether a report was written this time, and went out.
+            let mut wrote_report = None;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -1317,7 +1347,9 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
+                let went = write(handle, wrote, &report);
+                wrote_report = Some(went);
+                if !went && !write_failed {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1328,8 +1360,14 @@ mod host {
             }
             if stopping {
                 // `write` has waited for the report to go out (or given up).
+                let stop = match wrote_report {
+                    Some(true) => Stop::Sent,
+                    Some(false) => Stop::Failed,
+                    None if reports.output == 0 || wrote.is_null() => Stop::NoOutput,
+                    None => Stop::Unchanged,
+                };
                 stop_sent = true;
-                note_stop_sent(id);
+                note_stop(id, stop);
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1563,7 +1601,7 @@ mod host {
         use super::{
             CancelIoEx, CloseHandle, Duration, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED,
             GetLastError, GetOverlappedResultEx, HANDLE, OVERLAPPED, Ordering, Pad, ReadFile,
-            STOPPING, lock, note_stop_sent, rumble, stop_rumble, wait_stop_sent,
+            STOPPING, Stop, StopWait, lock, note_stop, rumble, stop_rumble, wait_stop_sent,
         };
 
         /// The tests share the open pads.
@@ -1581,7 +1619,7 @@ mod host {
                 state: None,
                 rumble: (0, 0),
                 handle,
-                stop_sent: false,
+                stop: Stop::Pending,
             }
         }
 
@@ -1649,13 +1687,20 @@ mod host {
             assert!(asked.elapsed() < Duration::from_millis(500), "woken at once, not after the quiet wait");
 
             // The exit waits for the reader's word, and no longer.
-            assert!(!wait_stop_sent(Duration::from_millis(50)), "nothing sent yet");
+            assert_eq!(
+                wait_stop_sent(Duration::from_millis(50)),
+                StopWait { timed_out: true, failed: 0 },
+                "nothing answered yet"
+            );
             let reader = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(30));
-                note_stop_sent(id);
+                note_stop(id, Stop::Sent);
             });
-            assert!(wait_stop_sent(Duration::from_secs(2)));
+            assert_eq!(wait_stop_sent(Duration::from_secs(2)), StopWait { timed_out: false, failed: 0 });
             reader.join().unwrap();
+            // A write that did not go out is an answer, but not a stop.
+            note_stop(id, Stop::Failed);
+            assert_eq!(wait_stop_sent(Duration::from_millis(50)), StopWait { timed_out: false, failed: 1 });
 
             lock().retain(|pad| pad.id != id);
             STOPPING.store(false, Ordering::SeqCst);

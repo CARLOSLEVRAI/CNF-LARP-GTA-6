@@ -62,8 +62,14 @@ pub fn stop_rumble_before_exit() {
     static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !STOPPED.swap(true, std::sync::atomic::Ordering::Relaxed) && stop_playstation_rumble() {
         #[cfg(windows)]
-        if !playstation::wait_stop_sent(Duration::from_millis(250)) {
-            tracing::info!("PlayStation pads: a reader did not confirm the stop before the exit");
+        {
+            let waited = playstation::wait_stop_sent(Duration::from_millis(250));
+            if waited.timed_out {
+                tracing::info!("PlayStation pads: a reader did not answer the stop before the exit");
+            }
+            if waited.failed > 0 {
+                tracing::info!(pads = waited.failed, "PlayStation pads: the stop report did not go out");
+            }
         }
     }
 }

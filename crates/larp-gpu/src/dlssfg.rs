@@ -337,6 +337,45 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The pictures shown by frame generation since the last [`shown_line`]:
+/// when the last was shown, and the times between them (µs).
+static SHOWN: Mutex<(Option<Instant>, Vec<u32>)> = Mutex::new((None, Vec::new()));
+
+/// A picture was shown by frame generation (its own or the title's).
+fn shown_now() {
+    let now = Instant::now();
+    let mut shown = held(&SHOWN);
+    if let Some(last) = shown.0.replace(now) {
+        let gap = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
+        shown.1.push(gap);
+    }
+}
+
+/// The line, at the frame line's time, of the pictures frame generation
+/// showed since the last: how many a second and how even (the frame line
+/// and the line of times between presents count the title's frames
+/// alone). None while frame generation is off.
+pub(crate) fn shown_line(seconds: f64) {
+    let mut gaps = std::mem::take(&mut held(&SHOWN).1);
+    let Some(generator) = running() else { return };
+    if gaps.is_empty() || seconds <= 0.0 {
+        return;
+    }
+    gaps.sort_unstable();
+    let at = |share: f64| f64::from(gaps[((gaps.len() - 1) as f64 * share).round() as usize]) / 1e3;
+    tracing::info!(
+        "frame generation {} {}x: {:.1} pictures shown a second; times between them: median {:.1} ms, 95th \
+         percentile {:.1}, 99th {:.1}, longest {:.1}",
+        generator.name(),
+        generated_each() + 1,
+        gaps.len() as f64 / seconds,
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        at(1.0),
+    );
+}
+
 /// The title's camera for the frame it is drawing: its camera matrix (rows
 /// right, up, back and position in the world; a point of the camera's
 /// space times the matrix is the point in the world) and its projection's
@@ -1111,6 +1150,7 @@ impl Presenting {
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
+        shown_now();
     }
 
     /// The title's next frame is here: of what still waits, the generated

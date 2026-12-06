@@ -1075,6 +1075,58 @@ mod tests {
         assert_translated_eq(&reopened.get(&hash_cs, false).unwrap(), &cs);
     }
 
+    /// A rebuild that cannot be published leaves the last valid pack as it
+    /// was. Here another process holds the pack open without delete sharing,
+    /// so it cannot be moved aside: the pack on disk keeps its bytes (it is
+    /// written only through a temporary file and a rename, never truncated),
+    /// is mapped and read again, no temporary or old file is left behind, and
+    /// the new entry stays pending until a later flush publishes it.
+    #[test]
+    fn failed_rebuild_keeps_the_last_valid_pack() {
+        let scratch = Scratch::new();
+        let stamp = [0x5A; 32];
+        let hash_vs = *blake3::hash(b"vs-kept").as_bytes();
+        let hash_cs = *blake3::hash(b"cs-new").as_bytes();
+        let vs = sample_translated(HwStage::Vs, b"DXIL_KEPT");
+        let cs = sample_translated(HwStage::Cs, b"DXIL_NEW");
+        let path = scratch.0.join(PACK_FILE);
+
+        let store = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        store.put(hash_vs, false, &vs);
+        store.flush();
+        let before = std::fs::read(&path).unwrap();
+
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        store.put(hash_cs, false, &cs);
+        store.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the last valid pack keeps its bytes");
+        {
+            let mapped = store.mapped.read().unwrap();
+            let mapped = mapped.as_ref().expect("the last valid pack is mapped again");
+            assert_translated_eq(&mapped.get(&hash_vs, false).unwrap(), &vs);
+            assert!(mapped.get(&hash_cs, false).is_none());
+        }
+        assert!(store.dirty.load(Ordering::Acquire), "the new entry waits for the next flush");
+        let leftovers: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name.as_os_str() != PACK_FILE)
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+        drop(holder);
+
+        store.flush();
+        drop(store);
+        let reopened = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        assert_translated_eq(&reopened.get(&hash_vs, false).unwrap(), &vs);
+        assert_translated_eq(&reopened.get(&hash_cs, false).unwrap(), &cs);
+    }
+
     #[test]
     fn stamp_mismatch_invalidates_pack() {
         let scratch = Scratch::new();

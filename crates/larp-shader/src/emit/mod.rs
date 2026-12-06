@@ -101,6 +101,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
+#[cfg(test)]
+mod widen_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -778,6 +781,31 @@ fn emit_forms(
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
 }
 
+/// What [`widen`] stops with for a group barrier in a widened branch's region in a thread group
+/// of several console waves.
+const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
+    offset: 0,
+    what: "a group barrier in a wave-wide branch in a thread group of several console waves",
+};
+
+/// Whether a group barrier (`s_barrier`) of `p` stands in the region of one of the branches
+/// `wide` names (closing those IR blocks); where the regions are not known (an indirect exit),
+/// whether `p` has a group barrier at all.
+fn barrier_in_wide(p: &ir::Program, st: &structure::Structured, wide: &std::collections::HashSet<usize>) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    regions.iter().filter(|(b, _)| wide.contains(b)).any(|(_, region)| {
+        region.iter().enumerate().any(|(blk, &inside)| {
+            inside && p.blocks.get(blk).is_some_and(barrier)
+        })
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -785,6 +813,13 @@ fn emit_forms(
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+///
+/// A program whose console waves are the host's (the first arm below) is taken wave-wide in
+/// a group of several waves too: each wave then takes a widened branch on its own, as the
+/// console's waves do, and nothing has the waves meet. That holds only while no group
+/// barrier (`s_barrier`) of the program stands in a widened branch's region: a wave that does
+/// not enter would leave the others waiting there. Such a program is not widened
+/// ([`BARRIER_IN_WIDE`]); `emit_forms` then goes on with the program's other forms.
 ///
 /// `per_lane_resources`: the resources are tracked on the per-lane form of the program
 /// instead of the widened one. A waterfall loop is proven on what a lane knows where it
@@ -810,6 +845,11 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
+    // (a thread group of several console waves: see above)
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 },
+        _ => false,
+    };
     let mut wide = std::collections::HashSet::new();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
@@ -819,6 +859,9 @@ fn widen(
     };
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if several_waves && barrier_in_wide(p, &st, &wide) {
+            return Err(BARRIER_IN_WIDE);
+        }
         let io = io::raise(p, native)?;
         let tracked;
         let res = match &per_lane {

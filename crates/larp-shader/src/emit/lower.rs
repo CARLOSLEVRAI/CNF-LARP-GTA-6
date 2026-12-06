@@ -3065,6 +3065,19 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A `v_readlane` of a constant lane after a whole-wave section ([`super::wave::Section::reads`]):
+    /// the scalar is what the simulation found that lane to hold.
+    fn section_read(&mut self, b: usize, i: usize, shape: super::wave::Shape) {
+        let inst = &self.x.p.blocks[b].insts[i];
+        for &(_, w) in &inst.writes {
+            let val = match self.shape(shape, false) {
+                Ok(x) => Val::I32(x),
+                Err(why) => Val::Missing(why),
+            };
+            self.vals.insert(w, val);
+        }
+    }
+
     /// A value a whole-wave section leaves, as DXIL wave operations over the
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
@@ -3497,6 +3510,13 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                let read = self.sections.get(&b).and_then(|s| s.values().find_map(|sec| sec.reads.get(&i))).copied();
+                if let Some(shape) = read {
+                    self.close_span();
+                    self.section_read(b, i, shape);
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {

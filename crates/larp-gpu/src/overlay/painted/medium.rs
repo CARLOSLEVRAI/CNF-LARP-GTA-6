@@ -92,14 +92,13 @@ fn grouped(n: u64) -> String {
 /// The box painted for `s`, on a transparent picture the box's size: at the screen's scale, or
 /// smaller where it would not fit the screen's height.
 pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
-    // The size kept from one painting to the next: made smaller when the box would not fit, never
-    // larger again until the menu's options or the screen change (the figures' rows come and go,
-    // and the box must not grow and shrink with them).
-    static KEPT: std::sync::Mutex<(u32, u32, f32)> = std::sync::Mutex::new((u32::MAX, 0, 0.0));
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    let changes = panels::changes();
-    if kept.0 != changes || kept.1 != height {
-        *kept = (changes, height, LARGEST);
+    // The tallest the box has been with every part shown, at the screen's own scale, since the
+    // screen last changed: the figures' rows come and go, and the size must not follow them (nor
+    // the parts that show). It only grows, and the box fits the room down at that height.
+    static TALLEST: std::sync::Mutex<(u32, f32)> = std::sync::Mutex::new((0, 0.0));
+    let mut tallest = TALLEST.lock().unwrap_or_else(|e| e.into_inner());
+    if tallest.0 != height {
+        *tallest = (height, 0.0);
     }
     // The room down: the screen's height, less the margins; where the window is not 16:9 the
     // panel is drawn squeezed down as the picture is (`overlay::squeeze_of`), and that much
@@ -108,18 +107,16 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     let (_, down) = super::super::squeeze_of(s.width, height);
     let most =
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
-    // The largest size that fits with every part shown (hiding parts leaves the rest as large),
-    // kept: smaller when rows come that would not fit, never larger again until the options or
-    // the screen change; 100 % in the menu is that size, less is smaller, more is larger as far as
-    // the room down allows (always for every part, so that the size does not depend on which show).
-    let full = panels::with_all(|| paint_at(s, e, k * kept.2));
-    let room = if (full.h as f32) > most {
-        kept.2 *= most / full.h as f32 * 0.98;
-        1.0
-    } else {
-        (most / full.h.max(1) as f32).max(1.0)
-    };
-    paint_at(s, e, k * kept.2 * panels::scale().min(room))
+    let full = panels::with_all(|| paint_at(s, e, k * LARGEST));
+    tallest.1 = tallest.1.max(full.h as f32);
+    // The most the box can be made larger than the screen's scale and still fit.
+    let fits = most / tallest.1.max(1.0) * 0.99;
+    // 100 % in the menu is the screen's scale (or what fits, if less); less is smaller, more is
+    // larger as far as it fits.
+    let menu = panels::scale();
+    let base = fits.min(1.0);
+    let size = if menu <= 1.0 { menu * base } else { menu.min(fits).max(base) };
+    paint_at(s, e, k * LARGEST * size)
 }
 
 #[allow(clippy::too_many_lines)]

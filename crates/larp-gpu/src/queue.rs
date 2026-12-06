@@ -2,7 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -36,14 +37,15 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence (its address) to reach the value,
+    /// with a satisfaction latch set by `fence::set` on any qualifying value.
+    Wait(usize, u64, std::sync::Arc<AtomicBool>),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -60,6 +62,8 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free length mirror of [`WAITING`], updated under [`WAITING`]'s lock.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -104,18 +108,12 @@ pub(crate) enum Releaser {
 /// [`RELEASING`], by [`Releaser`].
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// [`RELEASING`], taken for `by`, its wait counted only when contended.
+/// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
-    match RELEASING.try_lock() {
-        Ok(one) => one,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waiting = std::time::Instant::now();
-            let one = lock(&RELEASING);
-            RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-            one
-        }
-    }
+    let waiting = std::time::Instant::now();
+    let one = lock(&RELEASING);
+    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    one
 }
 
 /// For the frame-rate line: [`RELEASE_WAITED`] since the last one, and
@@ -158,30 +156,15 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        let check_met = || {
-            WAITING.try_lock().is_ok_and(|waiting| {
-                waiting.iter().any(|&q| {
-                    // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                    let held = unsafe { &(*(q as *const Queue)).held };
-                    held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-                })
+        std::thread::sleep(VALUE_WATCH);
+        // Without a wait for a lock a looker holds: it looks itself.
+        let met = WAITING.try_lock().is_ok_and(|waiting| {
+            waiting.iter().any(|&q| {
+                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+                let held = unsafe { &(*(q as *const Queue)).held };
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
-        };
-        let mut met = false;
-        for shift in 0..6 {
-            for _ in 0..(1 << shift) {
-                std::hint::spin_loop();
-            }
-            if check_met() {
-                met = true;
-                break;
-            }
-        }
-        if !met {
-            std::thread::sleep(VALUE_WATCH);
-            // Without a wait for a lock a looker holds: it looks itself.
-            met = check_met();
-        }
+        });
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -322,6 +305,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -360,8 +344,10 @@ fn drain_held(all: bool) {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value, met))
+                        if !all
+                            && !met.load(Ordering::Acquire)
+                            && crate::fence::value(*fence as This) < *value =>
                     {
                         break;
                     }
@@ -374,9 +360,7 @@ fn drain_held(all: bool) {
                     },
                     Some(_) => None,
                 };
-                let Some(item) = held.pop_front() else {
-                    break;
-                };
+                let Some(item) = held.pop_front() else { break };
                 match item {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
@@ -476,7 +460,9 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                WAITING_LEN.store(waiting.len(), Ordering::Release);
             }
         }
         if !moved {
@@ -493,7 +479,11 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if crate::perf_flags::opt_async_reset() {
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            return;
+        }
+    } else if lock(&WAITING).is_empty() {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -515,7 +505,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         RECHECK.store(false, Ordering::SeqCst);
         drain_held(all);
         drop(guard);
-        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+        if !RECHECK.load(Ordering::SeqCst) {
             break;
         }
         guard = match RELEASING.try_lock() {
@@ -530,7 +520,11 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// under a single `RELEASING` guard so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    if crate::perf_flags::opt_async_reset() {
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            return;
+        }
+    } else if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -541,7 +535,7 @@ fn release_held_at_present(late: bool) {
     }
     drain_held(true);
     drop(guard);
-    if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
+    if RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
 }
@@ -566,8 +560,12 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value, met)) => {
+                format!(
+                    "a wait for the fence {fence:#x} to reach {value} (now {}, met {})",
+                    crate::fence::value(*fence as This),
+                    met.load(Ordering::Acquire),
+                )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
@@ -694,6 +692,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -843,11 +842,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        let latch = if now < value {
+            Some(crate::fence::register_wait(fence, value))
+        } else {
+            None
+        };
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
+            let behind = !held.is_empty()
+                || latch.as_ref().is_some_and(|l| !l.load(Ordering::Acquire));
             if behind {
-                held.push_back(Held::Wait(fence as usize, value));
+                let met = latch.unwrap_or_else(|| crate::fence::register_wait(fence, value));
+                held.push_back(Held::Wait(fence as usize, value, met));
             }
             behind
         };
@@ -867,6 +873,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
+                    WAITING_LEN.store(waiting.len(), Ordering::Release);
                 }
             }
             // The fence may have got there meanwhile.
@@ -1031,6 +1038,12 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
+    {
+        static PREV_DRAWN: AtomicU64 = AtomicU64::new(0);
+        let now_drawn = crate::draw::drawn();
+        let prev = PREV_DRAWN.swap(now_drawn, Ordering::Relaxed);
+        crate::pipeline::note_present(now_drawn.saturating_sub(prev));
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

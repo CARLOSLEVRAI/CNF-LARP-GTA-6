@@ -13897,6 +13897,20 @@ impl Host {
         }
     }
 
+    /// [`Host::uav_buffer`] for a host copy of a buffer object, placed in a
+    /// shared heap with `LARP_COPY_SLAB=1` (`crate::copyslab`).
+    #[track_caller]
+    pub(crate) fn uav_buffer_copy(&self, size: u64) -> Option<ID3D12Resource> {
+        if crate::copyslab::on()
+            && let Some(buffer) = crate::copyslab::buffer(&self.device, size)
+        {
+            crate::made::at("card buffer", size);
+            note_buffer("unordered access, in a shared heap", &buffer, size);
+            return Some(buffer);
+        }
+        self.uav_buffer(Pool::Copies, size)
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).

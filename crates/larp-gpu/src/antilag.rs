@@ -54,12 +54,15 @@
 //!
 //! It is not made (said once in the log, and the title runs as without it)
 //! under Wine, where vkd3d-proton stands in for the driver and there is no
-//! `amdxc64.dll`; while Reflex has the driver's low latency mode on (two
-//! delays of one frame would hold it twice; Streamline's frame generation
-//! keeps Reflex on); and where the driver has no such interface (another
+//! `amdxc64.dll`, and where the driver has no such interface (another
 //! vendor's card, a Radeon older than the RX 5000 series or a driver older
-//! than Adrenalin 24.7.1). Reflex coming on later (from the layer's menu)
-//! has its ticks go without the delay while it is on.
+//! than Adrenalin 24.7.1). While Reflex has the driver's low latency mode on
+//! (two delays of one frame would hold it twice; Streamline's frame
+//! generation keeps Reflex on), ticks go without the delay, and the
+//! interface is not made yet: it is made at the first tick with Reflex off,
+//! so Reflex on at the start and turned off later (from the layer's menu)
+//! still gets Anti-Lag 2. Reflex coming on later has its ticks go without
+//! the delay while it is on.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -264,23 +267,36 @@ fn wanted() -> bool {
     *WANTED.get_or_init(|| asked(std::env::var("LARP_ANTILAG").ok().as_deref()))
 }
 
-/// Why Anti-Lag 2 is not even looked for, before the driver is asked.
-fn refused_before(wine: bool, reflex: bool) -> Option<&'static str> {
+/// Why Anti-Lag 2 is not even looked for, before the driver is asked. For
+/// good: Reflex being on is not a reason here, but only puts the making off
+/// ([`tick_begin`]).
+fn refused_before(wine: bool) -> Option<&'static str> {
     if wine {
         Some("under Wine there is no AMD driver extension (vkd3d-proton stands in for the driver)")
-    } else if reflex {
-        Some("Reflex has the driver's low latency mode on (one delay a frame is enough; set Reflex off to use Anti-Lag 2)")
     } else {
         None
     }
 }
 
+/// What a tick that asks for Anti-Lag 2 does.
+#[derive(Debug, PartialEq, Eq)]
+enum Tick {
+    /// Reflex is on: no delay, and the interface is not made yet.
+    Reflex,
+    /// The interface is made if it is not yet, then the driver's delay.
+    Delay,
+}
+
+fn at_tick(reflex: bool) -> Tick {
+    if reflex { Tick::Reflex } else { Tick::Delay }
+}
+
 /// The driver's interface, switched on; `None` where it is not (said once).
-/// Made at the first tick that asks, on the update thread.
+/// Made at the first tick that asks with Reflex off, on the update thread.
 static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
 
 fn make() -> Option<Driver> {
-    if let Some(why) = refused_before(crate::host::on_wine(), crate::reflex::active()) {
+    if let Some(why) = refused_before(crate::host::on_wine()) {
         tracing::info!("AMD Anti-Lag 2 (LARP_ANTILAG=1): not used: {why}");
         return None;
     }
@@ -341,11 +357,19 @@ pub fn tick_begin() {
     if !wanted() {
         return;
     }
-    let Some(driver) = DRIVER.get_or_init(make).as_ref() else { return };
-    if crate::reflex::active() {
+    if at_tick(crate::reflex::active()) == Tick::Reflex {
+        // Before the interface is made, too: a `None` made now would be
+        // kept for the run, and Reflex may go off later.
         REFLEX_TICKS.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if DRIVER.get().is_none() && !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "AMD Anti-Lag 2 (LARP_ANTILAG=1): waits while Reflex has the driver's low latency mode on (one delay a frame is enough); it starts at the first tick with Reflex off"
+            );
+        }
         return;
     }
+    let Some(driver) = DRIVER.get_or_init(make).as_ref() else { return };
     let _zone = larp_tracy::zone!("Anti-Lag 2: the driver's delay before the game tick");
     let before = Instant::now();
     counted(driver.delay());
@@ -406,11 +430,17 @@ mod tests {
     }
 
     #[test]
-    fn wine_then_reflex_refuse_before_the_driver_is_asked() {
-        assert_eq!(refused_before(false, false), None);
-        assert!(refused_before(true, false).is_some_and(|w| w.contains("Wine")));
-        assert!(refused_before(false, true).is_some_and(|w| w.contains("Reflex")));
-        assert!(refused_before(true, true).is_some_and(|w| w.contains("Wine")));
+    fn only_wine_refuses_for_good() {
+        assert_eq!(refused_before(false), None);
+        assert!(refused_before(true).is_some_and(|w| w.contains("Wine")));
+    }
+
+    #[test]
+    fn reflex_puts_the_making_off_instead_of_refusing() {
+        // A tick with Reflex on neither delays nor makes the interface, so
+        // the first tick with Reflex off still makes it.
+        assert_eq!(at_tick(true), Tick::Reflex);
+        assert_eq!(at_tick(false), Tick::Delay);
     }
 
     #[test]

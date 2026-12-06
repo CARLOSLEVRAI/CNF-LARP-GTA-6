@@ -505,37 +505,62 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-#[allow(dead_code)]
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+/// What [`super::make`]'s listed thread reads at the start: the recipes and
+/// the length of their file up to its last whole record, the stored
+/// containers' bytes, the keys with a quad mask variant, and whether both
+/// catalog files were read whole or are absent. Only a complete read may
+/// seed [`DISK`] ([`seed_disk`]).
+pub(crate) struct StartupCatalog {
+    pub(crate) list: Vec<Listed>,
+    pub(crate) whole: u64,
+    pub(crate) shader_bytes: Vec<u8>,
+    pub(crate) quads: HashSet<String>,
+    pub(crate) complete: bool,
 }
 
-/// Reads `created-pipelines.bin`, `created-shaders.bin`, and `quad-pipelines.txt`
-/// in parallel, returning the parsed pipeline recipes, valid recipe byte prefix,
-/// raw shader container file bytes, and quad-variant keys.
-pub(crate) fn load_startup_catalog_with_whole() -> (Vec<Listed>, u64, Vec<u8>, HashSet<String>) {
-    let Some(dir) = super::blobs::dir() else {
-        return (Vec::new(), 0, Vec::new(), HashSet::new());
+/// Reads `created-pipelines.bin`, `created-shaders.bin` and
+/// `quad-pipelines.txt` of the cache folder in parallel ([`StartupCatalog`]).
+pub(crate) fn load_startup_catalog() -> StartupCatalog {
+    match super::blobs::dir() {
+        Some(dir) => load_startup_catalog_in(dir),
+        None => StartupCatalog {
+            list: Vec::new(),
+            whole: 0,
+            shader_bytes: Vec::new(),
+            quads: HashSet::new(),
+            complete: false,
+        },
+    }
+}
+
+/// [`load_startup_catalog`] in `dir`. An absent file is an empty catalog;
+/// one that cannot be read (a sharing violation, say) is unknown: the
+/// catalog is then not complete, and the first save reads the files again
+/// (`Disk::read`) instead of writing over them from length 0.
+fn load_startup_catalog_in(dir: &Path) -> StartupCatalog {
+    let read = |name: &str| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                file = name,
+                "pipelines: a catalog file could not be read at the start; the earlier runs' pipelines it \
+                 names are not queued, and the first save reads it again"
+            );
+            None
+        }
     };
     std::thread::scope(|scope| {
-        let recipes = scope.spawn(|| {
-            let bytes = std::fs::read(dir.join(FILE)).unwrap_or_default();
-            parse(&bytes)
-        });
-        let shaders = scope.spawn(|| std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        let recipes = scope.spawn(|| read(FILE));
+        let shaders = scope.spawn(|| read(SHADERS_FILE));
         let quads = read_key_file(dir, QUADS_FILE);
-        let (list, whole) = recipes.join().expect("startup catalog recipes thread panicked");
-        let shader_bytes = shaders.join().expect("startup catalog shaders thread panicked");
-        (list, whole, shader_bytes, quads)
+        let recipes = recipes.join().expect("startup catalog recipes thread panicked");
+        let shaders = shaders.join().expect("startup catalog shaders thread panicked");
+        let complete = recipes.is_some() && shaders.is_some();
+        let (list, whole) = parse(&recipes.unwrap_or_default());
+        StartupCatalog { list, whole, shader_bytes: shaders.unwrap_or_default(), quads, complete }
     })
-}
-
-/// Reads `created-pipelines.bin`, `created-shaders.bin`, and `quad-pipelines.txt`
-/// in parallel for startup preloading.
-#[allow(dead_code)]
-pub(crate) fn load_startup_catalog() -> (Vec<Listed>, Vec<u8>, HashSet<String>) {
-    let (list, _, shader_bytes, quads) = load_startup_catalog_with_whole();
-    (list, shader_bytes, quads)
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
@@ -604,13 +629,6 @@ impl<'a> ListedShaders<'a> {
         let (full, bytes, held) = self.0.get_mut(short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
     }
-}
-
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
-#[allow(dead_code)]
-pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
@@ -761,14 +779,6 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-#[allow(dead_code)]
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
-}
-
 #[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;
@@ -832,6 +842,42 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absent catalog is complete and empty; one whose file cannot be
+    /// read is not complete (so it must not seed `DISK`); a readable one is
+    /// complete, with its length up to the last whole record.
+    #[test]
+    fn startup_catalog_is_complete_only_when_both_files_read_or_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-startup-catalog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let absent = load_startup_catalog_in(&dir);
+        assert!(absent.complete);
+        assert!(absent.list.is_empty() && absent.shader_bytes.is_empty());
+        assert_eq!(absent.whole, 0);
+
+        // A directory where a file should be: a read error that is not NotFound.
+        for name in [FILE, SHADERS_FILE] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            assert!(!load_startup_catalog_in(&dir).complete, "{name} unreadable");
+            std::fs::remove_dir_all(dir.join(name)).unwrap();
+        }
+
+        let mut shaders = SHADERS_TAG.to_vec();
+        shaders.extend_from_slice(&4u32.to_le_bytes());
+        shaders.extend_from_slice(b"abcd");
+        std::fs::write(dir.join(SHADERS_FILE), &shaders).unwrap();
+        std::fs::write(dir.join(FILE), TAG).unwrap();
+        let read = load_startup_catalog_in(&dir);
+        assert!(read.complete);
+        assert_eq!(read.shader_bytes, shaders);
+        assert_eq!(read.whole, TAG.len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

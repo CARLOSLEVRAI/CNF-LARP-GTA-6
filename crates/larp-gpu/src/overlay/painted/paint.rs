@@ -10,6 +10,9 @@ pub(super) struct Snapshot {
     pub(super) gpu_ms: f64,
     pub(super) gpu_pct: u32,
     pub(super) submit_ms: f64,
+    /// Of a frame, the ms the title slept for Reflex and the ms of the present.
+    pub(super) sleep_ms: f64,
+    pub(super) present_ms: f64,
     pub(super) low1_fps: f64,
     pub(super) draws: u64,
     /// The mean of the draws over the whole time open (in play only).
@@ -81,6 +84,19 @@ impl Snapshot {
     /// "busy" figure), not the time the submitting thread waited for it.
     pub(super) fn gpu_busy_ms(&self) -> f64 {
         self.frame_ms * f64::from(self.gpu_pct.min(100)) / 100.0
+    }
+
+    /// The milliseconds of a frame the processor side worked: the frame less what it spent asleep
+    /// for Reflex, waiting for the card and in the present (never under the submitting thread's own
+    /// work).
+    pub(super) fn cpu_busy_ms(&self) -> f64 {
+        (self.frame_ms - self.sleep_ms - self.gpu_ms - self.present_ms).max(self.submit_ms)
+    }
+
+    /// The response estimated from the two figures the panel shows: the processor's work and the
+    /// card's, one after the other.
+    pub(super) fn latency_ms(&self) -> f64 {
+        self.cpu_busy_ms() + self.gpu_busy_ms()
     }
 }
 
@@ -758,7 +774,7 @@ pub(super) fn paint_overlay(
                         &e.build,
                     );
                 }
-                let lat = s.submit_ms + s.gpu_busy_ms() + s.frame_ms / 2.0;
+                let lat = s.latency_ms();
                 let items: [(&str, String, [u8; 3]); 8] = [
                     (
                         tr("panel.scene"),
@@ -992,10 +1008,10 @@ pub(super) fn paint_overlay(
                     Align::Left,
                     tr("panel.response"),
                 );
-                let lat = s.submit_ms + s.gpu_busy_ms() + s.frame_ms / 2.0;
+                let lat = s.latency_ms();
                 for (at, label, value) in [
                     (57.0, tr("panel.est_latency"), format!("{lat:.0} ms")),
-                    (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.submit_ms)),
+                    (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.cpu_busy_ms())),
                     (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_busy_ms())),
                 ] {
                     tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);

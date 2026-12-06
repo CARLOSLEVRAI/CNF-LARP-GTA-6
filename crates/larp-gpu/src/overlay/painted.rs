@@ -449,6 +449,8 @@ impl Recorder {
             gpu_ms: f64::from(figure(&GPU_MS)),
             gpu_pct: busy.clamp(0.0, 100.0) as u32,
             submit_ms: f64::from(figure(&CPU_MS)),
+            sleep_ms: f64::from(figure(&SLEEP_MS)),
+            present_ms: f64::from(figure(&PRESENT_MS)),
             low1_fps: if p99 > 0.0 {
                 1000.0 / f64::from(p99)
             } else {

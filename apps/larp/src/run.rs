@@ -679,6 +679,20 @@ mod prompt_style_tests {
     }
 }
 
+/// The title's settings file (`<data>/<title id>/settings.ini`, which the F10 menu writes),
+/// under `Config::load().data_dir`: `LARP_DATA_DIR`, else the default data directory.
+pub fn title_settings_path(exe: &Path) -> Option<std::path::PathBuf> {
+    title_settings_in(&larp_core::Config::load().ok()?, exe)
+}
+
+fn title_settings_in(cfg: &larp_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    Some(storage.with_file_name("settings.ini"))
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -687,12 +701,7 @@ mod prompt_style_tests {
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let Some(settings) = title_settings_path(exe) else { return (stream, card) };
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
         ("controls", "LARP_CONTROLS", |v| match v {
@@ -800,3 +809,37 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }
+
+#[cfg(test)]
+mod title_settings_tests {
+    use super::*;
+
+    /// The title's settings file sits under the config's data directory (not a raw
+    /// `LARP_DATA_DIR` lookup), in the title's own folder, so another title's file is not read.
+    #[test]
+    fn title_settings_follow_the_config_data_dir_and_the_title() {
+        let root = std::env::temp_dir().join(format!("larp-title-settings-{}", std::process::id()));
+        let cfg = larp_core::Config { game_dir: None, cache_dir: root.join("cache"), data_dir: root.join("data") };
+        let exe = root.join("game").join("game.exe");
+        let path = title_settings_in(&cfg, &exe).expect("a settings path");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("settings.ini"));
+        assert_eq!(path.parent().and_then(Path::parent), Some(cfg.data_dir.as_path()));
+
+        // A resolution saved for another title does not count for this one.
+        let other = cfg.data_dir.join("DEADBEEF");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("settings.ini"), "resolution = 1920x1080
+").unwrap();
+        let mine = std::fs::read_to_string(&path).ok();
+        assert!(!crate::advisor::resolution_chosen_in(|_| None, mine.as_deref()));
+
+        // One saved for this title does.
+        std::fs::write(&path, "[picture]
+resolution = 2560x1440
+").unwrap();
+        let mine = std::fs::read_to_string(&path).ok();
+        assert!(crate::advisor::resolution_chosen_in(|_| None, mine.as_deref()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+

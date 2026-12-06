@@ -5,6 +5,7 @@
         "pl-PL"
     ],
     "messages": {
+        "advisor.low_vram_4k": "[advisor] {0} GB pamięci wideo i domyślne wyjście 4K gry: spodziewaj się niskiej liczby klatek. Ustaw resolution = 1920x1080 z upscaler = dlss lub fsr w data/<title>/settings.ini albo wybierz w menu F10 (zob. docs/low-vram-preset.md). LARP_NO_ADVISOR=1 ukrywa ten komunikat.",
         "advisor.nv_heap_fix": "[advisor] Napraw raz w PowerShell administratora: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować błędy 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS jest wyłączone).",

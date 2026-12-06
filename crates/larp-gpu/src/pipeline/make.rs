@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(super) mod prefetch;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -121,6 +123,12 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.make_inner(false);
+    }
+
+    // A lookahead claim is outside the startup queue. It needs the live
+    // graphics object even on a disk hit, and must not cache a failed guess.
+    fn make_inner(&self, speculative: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -151,7 +159,7 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !speculative && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -172,7 +180,15 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        if speculative && made.is_none() {
+            // A concurrent draw observed MAKING and will be waiting on DONE.
+            // Retry its real request before publishing any failure.
+            if prefetch::release_failed(self) {
+                return;
+            }
+            made = host();
+        }
+        let keep = speculative || made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -330,13 +346,14 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first && let Some(base) = &p.base {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
+    let measure = first && prefetch::enabled() && !p.computes();
+    let began = (measure && p.made.get().is_none()).then(Instant::now);
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
@@ -359,7 +376,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let result = p.made.get()?.as_ref();
+    if measure && result.is_some() {
+        prefetch::used(p, began.map_or(Duration::ZERO, |t| t.elapsed()));
+    }
+    result
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

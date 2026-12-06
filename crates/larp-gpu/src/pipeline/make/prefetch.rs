@@ -132,6 +132,12 @@ pub(super) fn release_failed(p: &Pending) -> bool {
     true
 }
 
+// Check the same commit floor as startup retention, outside the queue lock.
+// A resident hit needs neither a Windows memory query nor another creation.
+fn may_prefetch(resident: bool, low_commit: impl FnOnce() -> bool) -> bool {
+    !resident && !low_commit()
+}
+
 fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
     // SAFETY: only the calling thread is affected.
     unsafe {
@@ -153,6 +159,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
     loop {
         let quit = STOP.load(Acquire);
         let replay = !quit
+            && !super::DRAWN_COMMIT_LOW.load(Relaxed)
             && keys.peek().is_some()
             && LISTED_QUEUED.load(Acquire)
             && !HOLD.load(Acquire)
@@ -211,6 +218,10 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
             .and_then(|map| map.get(&key))
             .cloned();
         if let Some(p) = p
+            && may_prefetch(p.made.get().is_some(), || {
+                super::refresh_drawn_commit_guard();
+                super::DRAWN_COMMIT_LOW.load(Relaxed)
+            })
             && super::workers()
             && claim(&p, super::waiting)
         {
@@ -223,6 +234,13 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookahead_respects_drawn_residency_and_commit_floor() {
+        assert!(!may_prefetch(true, || panic!("already resident")));
+        assert!(!may_prefetch(false, || true));
+        assert!(may_prefetch(false, || false));
+    }
 
     #[test]
     fn full_residency_does_not_start_a_redundant_worker() {

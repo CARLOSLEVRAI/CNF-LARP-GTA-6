@@ -1384,8 +1384,13 @@ fn workers() -> bool {
                             // SAFETY: a plain call on our own thread.
                             unsafe {
                                 use windows::Win32::System::Threading::*;
-                                let priority =
-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                                let priority = if raise {
+                                    THREAD_PRIORITY_NORMAL
+                                } else if pipelines_lowest() {
+                                    THREAD_PRIORITY_LOWEST
+                                } else {
+                                    THREAD_PRIORITY_BELOW_NORMAL
+                                };
                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
                             }
                         }
@@ -1427,6 +1432,14 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 }
 
 const RAISE_IN_HOLD_DEFAULT: bool = false;
+
+/// Whether the workers wait below the title's streaming thread, which runs
+/// below normal itself (the module `placement` lowers the title's idle
+/// threads to it). `LARP_PIPELINE_LOWEST=0`: level with it.
+fn pipelines_lowest() -> bool {
+    static LOWEST: OnceLock<bool> = OnceLock::new();
+    *LOWEST.get_or_init(|| std::env::var_os("LARP_PIPELINE_LOWEST").is_none_or(|v| v != "0"))
+}
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {

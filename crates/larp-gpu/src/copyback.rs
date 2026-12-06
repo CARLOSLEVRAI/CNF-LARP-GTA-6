@@ -210,6 +210,51 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Whether any subresource layout already holds `ACCESS_COPY_SOURCE` without a
+/// texture bracket transition (`barriers::holds`) and therefore needs a global
+/// copy sync (`SYNC_ALL -> SYNC_COPY`) before copyback reads it.
+fn needs_global_copy_sync(layouts: &[u32]) -> bool {
+    layouts
+        .iter()
+        .any(|&layout| crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
+}
+
+/// Plans copyback synchronization for one texture's subresource layouts,
+/// returning `(bracketed_subresources, needs_global_copy_sync)`.
+fn plan_copy_sync(layouts: &[u32]) -> (usize, bool) {
+    let bracketed = layouts
+        .iter()
+        .filter(|&&layout| !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
+        .count();
+    (bracketed, needs_global_copy_sync(layouts))
+}
+
+/// Ordered steps of the texture copyback phase inside `behind()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyPhaseOp {
+    TextureTo,
+    GlobalCopySync,
+    Copy,
+    TextureFrom,
+}
+
+/// Emits the texture copyback barriers, optional pre-copy global sync for any
+/// unbracketed subresources (already holding `ACCESS_COPY_SOURCE`, such as
+/// `COMMON`, `GENERIC_READ`, `DIRECT_GENERIC_READ`, or `COPY_SOURCE`), buffer
+/// copies, and restore barriers in exact submission order.
+fn emit_texture_copy_phase(has_brackets: bool, any_unbracketed: bool, mut emit: impl FnMut(CopyPhaseOp)) {
+    if has_brackets {
+        emit(CopyPhaseOp::TextureTo);
+    }
+    if any_unbracketed {
+        emit(CopyPhaseOp::GlobalCopySync);
+    }
+    emit(CopyPhaseOp::Copy);
+    if has_brackets {
+        emit(CopyPhaseOp::TextureFrom);
+    }
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -246,8 +291,13 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut any_unbracketed = false;
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let layouts: Vec<u32> = copy.layouts().into_iter().map(|(_, layout)| layout).collect();
+        let (expected_bracketed, need_sync) = plan_copy_sync(&layouts);
+        debug_assert_eq!(there.len(), expected_bracketed);
+        any_unbracketed |= need_sync;
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
@@ -256,9 +306,12 @@ pub(crate) fn behind(
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
+        emit_texture_copy_phase(!to.is_empty(), any_unbracketed, |op| match op {
+            CopyPhaseOp::TextureTo => crate::barriers::record_textures(list, &to),
+            CopyPhaseOp::GlobalCopySync => crate::barriers::record_copy_sync(list),
+            CopyPhaseOp::Copy => buffers::record(list, &kept),
+            CopyPhaseOp::TextureFrom => crate::barriers::record_textures(list, &from),
+        });
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
@@ -382,4 +435,68 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAYOUT_COMMON: u32 = 0;
+    const LAYOUT_GENERIC_READ: u32 = 1;
+    const LAYOUT_RENDER_TARGET: u32 = 2;
+    const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+    const LAYOUT_COPY_SOURCE: u32 = 7;
+    const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+
+    fn trace_phase(layouts: &[u32]) -> Vec<CopyPhaseOp> {
+        let (bracketed, any_unbracketed) = plan_copy_sync(layouts);
+        let mut ops = Vec::new();
+        emit_texture_copy_phase(bracketed > 0, any_unbracketed, |op| ops.push(op));
+        ops
+    }
+
+    #[test]
+    fn copy_sync_plan_handles_common_read_copy_source_and_mixed_subresources() {
+        for (layout, name) in [
+            (LAYOUT_COMMON, "COMMON"),
+            (LAYOUT_GENERIC_READ, "GENERIC_READ"),
+            (LAYOUT_DIRECT_GENERIC_READ, "DIRECT_GENERIC_READ"),
+            (LAYOUT_COPY_SOURCE, "COPY_SOURCE"),
+        ] {
+            assert_eq!(
+                plan_copy_sync(&[layout]),
+                (0, true),
+                "{name} holds COPY_SOURCE without texture transitions and still needs global sync"
+            );
+            assert_eq!(trace_phase(&[layout]), vec![CopyPhaseOp::GlobalCopySync, CopyPhaseOp::Copy]);
+        }
+
+        for (layout, name) in [
+            (LAYOUT_RENDER_TARGET, "RENDER_TARGET"),
+            (LAYOUT_UNORDERED_ACCESS, "UNORDERED_ACCESS"),
+        ] {
+            assert_eq!(
+                plan_copy_sync(&[layout]),
+                (1, false),
+                "{name} requires a texture transition and no redundant global copy sync"
+            );
+            assert_eq!(
+                trace_phase(&[layout]),
+                vec![CopyPhaseOp::TextureTo, CopyPhaseOp::Copy, CopyPhaseOp::TextureFrom]
+            );
+        }
+
+        // Mixed subresources: one transitions via texture barrier, the other holds COPY_SOURCE
+        // directly, so both the texture bracket and global copy sync must precede copyback.
+        assert_eq!(plan_copy_sync(&[LAYOUT_RENDER_TARGET, LAYOUT_COMMON]), (1, true));
+        assert_eq!(
+            trace_phase(&[LAYOUT_RENDER_TARGET, LAYOUT_COMMON]),
+            vec![
+                CopyPhaseOp::TextureTo,
+                CopyPhaseOp::GlobalCopySync,
+                CopyPhaseOp::Copy,
+                CopyPhaseOp::TextureFrom,
+            ]
+        );
+    }
 }

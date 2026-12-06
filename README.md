@@ -127,6 +127,7 @@ cargo build --release -p larp
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **[DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (`GPL-3.0-or-later`) for the black-texture and culling-chain fixes (`LARP_FILLED_LEVELS`, `LARP_CULL_FIRST`), ported via its larp-dilih branch.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 

@@ -1,4 +1,4 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
+﻿//! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
 //! every one the title creates is queued at once, and the title is kept at
 //! its menu until the queue is empty ([`holding_input`]), with the count
@@ -338,7 +338,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
+        // (`LARP_CULL_FIRST`) The culling chain waits however long, the title's watchdog fed or
+        // not, and is never dropped to the wait budget: draws would read another frame's counts.
+        let cull_first = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        if !cull_first
+            && !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -349,7 +353,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // one-time draw can only be lost once, never forever.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
-        } else if waits_for_all() {
+        } else if waits_for_all() || cull_first {
             wait_for(p, frame);
         } else {
             wait(p, frame);

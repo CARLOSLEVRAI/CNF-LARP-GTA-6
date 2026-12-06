@@ -557,15 +557,20 @@ fn paint_loop(from: Receiver<Ask>) {
         }
         // The processor's and the memory's figures only where a part that shows them does (the
         // medium panel with those parts hidden asks for none); the others keep them.
-        let system = size != Size::Small
-            && (size != Size::Medium
-                || [
-                    super::panels::Part::System,
-                    super::panels::Part::Hardware,
-                    super::panels::Part::MiniGraphs,
-                ]
-                    .into_iter()
-                    .any(super::panels::shows));
+        let system = match size {
+            Size::Small | Size::Off => false,
+            Size::Medium => [
+                super::panels::Part::System,
+                super::panels::Part::Hardware,
+                super::panels::Part::MiniGraphs,
+            ]
+            .into_iter()
+            .any(super::panels::shows),
+            // (The large panel's sensors are those of its card and processor columns.)
+            Size::Large => [super::panels::Part::LargeGpu, super::panels::Part::LargeCpu]
+                .into_iter()
+                .any(super::panels::shows),
+        };
         if system {
             s.hw = sensors.read();
             meter.sample();

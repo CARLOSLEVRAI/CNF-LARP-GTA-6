@@ -1981,10 +1981,24 @@ pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
+    TEST_HOST_FLOAT_BITS.replace(bits)
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
 /// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
 pub fn host_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b111;
+    }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
         std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
@@ -4782,11 +4796,6 @@ impl<'a> Lower<'a> {
         if host_float_bits() & 1 != 0 {
             return r;
         }
-        // Also skip the -0/+0 ordering if either operand is a non-zero constant.
-        let nonzero_k = |x: V| self.s.m.float_k(x).is_some_and(|k| k != 0.0 && !k.is_nan());
-        if nonzero_k(a) || nonzero_k(b) {
-            return r;
-        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4966,7 +4975,7 @@ impl<'a> Lower<'a> {
                 && !x.is_nan()
                 && !y.is_nan()
             {
-                let (lo, hi) = if x <= y { (k1, k2) } else { (k2, k1) };
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
                 return self.binary(36, raised, hi);
             }
@@ -5058,10 +5067,10 @@ impl<'a> Lower<'a> {
         // check only the non-constant factor when one factor is a finite non-zero constant,
         // or check min(|a|, |b|) == 0 with a single compare.
         if host_float_bits() & 2 != 0 {
-            let nonzero_finite = |x: V| self.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            let asked = if nonzero_finite(a) {
+            let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
+            let asked = if nonzero_normal(a) {
                 b
-            } else if nonzero_finite(b) {
+            } else if nonzero_normal(b) {
                 a
             } else {
                 let (aa, ab) = (self.unary(6, a), self.unary(6, b));

@@ -82,7 +82,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -94,7 +94,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
@@ -1907,6 +1907,18 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
+/// Returns `None` for sub-millisecond remainders (< 1 ms) so we never force a
+/// >= 1 ms blocking kernel wait that overshoots the deadline.
+fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
+    let ms = remaining.as_millis();
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(250) as u32)
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -1939,26 +1951,47 @@ fn pacer() {
                     *at += shift;
                 }
             } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
+                let remaining = most - took;
                 let fence = p.fence.clone();
-                let wait_ms = ((most - took).as_millis() as u32).clamp(1, 250);
-                // SAFETY: live fence and event handles; drop lock before blocking.
-                let armed = unsafe { fence.SetEventOnCompletion(value, fe) }.is_ok();
-                if armed {
-                    drop(presenting);
-                    let handles = [fe, we];
-                    // SAFETY: valid event handles with finite wait.
-                    unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
-                    presenting = held(&PRESENTING);
+                if let Some(wait_ms) = pacer_wait_ms(remaining) {
+                    // SAFETY: live fence and event handles; reset any stale signal and drop lock before blocking.
+                    let armed = unsafe {
+                        let _ = ResetEvent(fe);
+                        fence.SetEventOnCompletion(value, fe)
+                    }
+                    .is_ok();
+                    if armed {
+                        drop(presenting);
+                        let handles = [fe, we];
+                        // SAFETY: valid event handles with finite wait.
+                        unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                        presenting = held(&PRESENTING);
+                        continue;
+                    }
+                    presenting = WAITING
+                        .wait_timeout(presenting, remaining.min(Duration::from_micros(500)))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                     continue;
                 }
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                // Sub-millisecond remainder (< 1 ms): avoid forcing a >= 1 ms blocking wait
+                // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
+                let deadline = since + most;
+                drop(presenting);
+                while Instant::now() < deadline {
+                    // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
+                    if unsafe { fence.GetCompletedValue() } >= value
+                        || unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                presenting = held(&PRESENTING);
                 continue;
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .wait_timeout(presenting, (most - took).min(Duration::from_micros(500)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
@@ -2185,7 +2218,7 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, anchor_wait_cap, clamp_step, pacer_wait_ms};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -2221,5 +2254,15 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn sub_ms_remainder_does_not_round_up_to_one_ms() {
+        assert_eq!(pacer_wait_ms(Duration::ZERO), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(1)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(999)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
+        assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
+        assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
     }
 }

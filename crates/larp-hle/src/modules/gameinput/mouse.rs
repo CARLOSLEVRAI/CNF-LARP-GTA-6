@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -135,6 +135,11 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Presentation HWND last seen by capture / Raw Input registration; used to
+/// re-hide the cursor when the map closes via controller with no mouse move (#1407).
+static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
+/// A `WM_APP_MOUSE_RECAPTURE` was posted and not yet handled on the window thread.
+static RECAPTURE_POSTED: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -144,6 +149,39 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+/// Private message: apply map-close re-capture on the HWND thread (`ShowCursor`
+/// is per-thread). Kept clear of gpu's `WM_APP_*` 0x4C..=0x4E range.
+#[cfg(windows)]
+const WM_APP_MOUSE_RECAPTURE: u32 = 0x8000 + 0x4F;
+
+/// Drop pending map-close re-capture (focus loss, M/K disabled, etc.).
+fn clear_map_recapture_pending() {
+    MAP_RELEASED.store(false, Ordering::Relaxed);
+    RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+}
+
+/// Whether the poll thread should ask the window thread to restore capture.
+fn should_request_recapture_after_map(
+    map_open: bool,
+    map_released: bool,
+    settings_open: bool,
+    hwnd_ok: bool,
+    mnk_on: bool,
+) -> bool {
+    mnk_on && !map_open && map_released && !settings_open && hwnd_ok
+}
+
+/// Whether the window thread should honour a posted re-capture.
+/// Focus loss and disabling Mouse & Keyboard between post and dispatch win.
+fn should_apply_posted_recapture(
+    map_open: bool,
+    map_released: bool,
+    settings_open: bool,
+    focused: bool,
+    mnk_on: bool,
+) -> bool {
+    mnk_on && !map_open && map_released && !settings_open && focused
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -1235,12 +1273,18 @@ pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
         return Err("fixed by LARP_CONTROLS=pad".to_owned());
     }
-    mutate_and_save(|s| {
+    let path = mutate_and_save(|s| {
         s.enabled = on;
         let val = if on { "1" } else { "0" };
         s.entries.insert("enabled".to_owned(), val.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
-    })
+    })?;
+    if !on {
+        // A posted map-close recapture must not restore capture after M/K is
+        // turned off from F10 before the HWND message is dispatched (#1407).
+        clear_map_recapture_pending();
+    }
+    Ok(path)
 }
 
 pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
@@ -1855,8 +1899,78 @@ pub fn look_invert_y() -> bool {
 }
 
 #[cfg(windows)]
+fn remember_capture_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if !hwnd.is_null() {
+        CAPTURE_HWND.store(hwnd as usize, Ordering::Relaxed);
+    }
+}
+
+/// Ask the window thread to re-capture after the world map closes with no
+/// mouse move (controller close, mouse still attached — #1407).
+///
+/// Must not call `set_capture` / `ShowCursor` here: the input hub poll runs on
+/// a worker thread and ShowCursor's visibility counter is per-thread.
+pub(super) fn maybe_recapture_after_map() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        if !MAP_RELEASED.load(Ordering::Relaxed) {
+            return;
+        }
+        let map_open = crate::mapmouse::is_map_active();
+        MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+        LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+        let hwnd = CAPTURE_HWND.load(Ordering::Relaxed);
+        if !should_request_recapture_after_map(
+            map_open,
+            true,
+            crate::settings::is_open(),
+            hwnd != 0,
+            mnk_enabled(),
+        ) {
+            return;
+        }
+        if RECAPTURE_POSTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        // SAFETY: hwnd was observed from this process's presentation window.
+        let ok = unsafe { PostMessageW(hwnd, WM_APP_MOUSE_RECAPTURE, 0, 0) };
+        if ok == 0 {
+            RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+            tracing::debug!("mouse: PostMessageW for map-close recapture failed");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_posted_map_recapture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+    remember_capture_hwnd(hwnd);
+    let map_open = crate::mapmouse::is_map_active();
+    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    // SAFETY: plain query; compares against our presentation HWND.
+    let focused = unsafe { GetForegroundWindow() == hwnd };
+    if !should_apply_posted_recapture(
+        map_open,
+        MAP_RELEASED.load(Ordering::Relaxed),
+        crate::settings::is_open(),
+        focused,
+        mnk_enabled(),
+    ) {
+        return;
+    }
+    MAP_RELEASED.store(false, Ordering::Relaxed);
+    set_capture(hwnd, true);
+    tracing::debug!("mouse: re-captured after map close on window thread");
+}
+
+#[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    remember_capture_hwnd(hwnd);
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -1907,6 +2021,7 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
+    remember_capture_hwnd(hwnd);
     let prev = CAPTURED.swap(capture, Ordering::Relaxed);
     if prev == capture {
         return;
@@ -1939,7 +2054,14 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if message == WM_APP_MOUSE_RECAPTURE {
+        // Final gate (incl. mnk_enabled) runs on the HWND thread inside apply.
+        apply_posted_map_recapture(hwnd);
+        return false;
+    }
+
     if !mnk_enabled() {
+        clear_map_recapture_pending();
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
@@ -1985,10 +2107,9 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
-        && !crate::settings::is_open()
-    {
+    } else if MAP_RELEASED.load(Ordering::Relaxed) && !crate::settings::is_open() {
+        // Any HWND-thread message after map close restores capture; controller-only
+        // close posts `WM_APP_MOUSE_RECAPTURE` from the poll worker (#1407).
         MAP_RELEASED.store(false, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
@@ -2001,14 +2122,14 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KILLFOCUS => {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
+            clear_map_recapture_pending();
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
-                MAP_RELEASED.store(false, Ordering::Relaxed);
+                clear_map_recapture_pending();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
@@ -2857,6 +2978,44 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+    }
+
+    #[test]
+    fn map_close_recapture_request_needs_closed_map_prior_release_and_hwnd() {
+        // Poll thread only posts; ShowCursor runs on the HWND thread (#1407).
+        assert!(should_request_recapture_after_map(false, true, false, true, true));
+        assert!(!should_request_recapture_after_map(true, true, false, true, true));
+        assert!(!should_request_recapture_after_map(false, false, false, true, true));
+        assert!(!should_request_recapture_after_map(false, true, true, true, true));
+        assert!(!should_request_recapture_after_map(false, true, false, false, true));
+        assert!(!should_request_recapture_after_map(false, true, false, true, false));
+    }
+
+    #[test]
+    fn posted_map_recapture_requires_focus_so_killfocus_wins_the_race() {
+        assert!(should_apply_posted_recapture(false, true, false, true, true));
+        // Focus loss cleared MAP_RELEASED (or window not focused): do not re-capture.
+        assert!(!should_apply_posted_recapture(false, false, false, true, true));
+        assert!(!should_apply_posted_recapture(false, true, false, false, true));
+        assert!(!should_apply_posted_recapture(true, true, false, true, true));
+        assert!(!should_apply_posted_recapture(false, true, true, true, true));
+    }
+
+    #[test]
+    fn posted_map_recapture_skips_when_mnk_disabled_between_post_and_dispatch() {
+        // Poll posted while M/K on; F10 disables M/K before HWND dispatch (#1407).
+        assert!(!should_apply_posted_recapture(false, true, false, true, false));
+        assert!(should_apply_posted_recapture(false, true, false, true, true));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn map_recapture_message_stays_clear_of_gpu_wm_app_range() {
+        // display_awake / borderless use 0x4C..=0x4E; keep ours distinct.
+        assert_eq!(WM_APP_MOUSE_RECAPTURE, 0x8000 + 0x4F);
+        assert_ne!(WM_APP_MOUSE_RECAPTURE, 0x8000 + 0x4C);
+        assert_ne!(WM_APP_MOUSE_RECAPTURE, 0x8000 + 0x4D);
+        assert_ne!(WM_APP_MOUSE_RECAPTURE, 0x8000 + 0x4E);
     }
 
     #[test]

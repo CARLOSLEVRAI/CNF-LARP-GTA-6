@@ -3947,6 +3947,10 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
+                shader = ?crate::pipeline::compute_shader_hash(self.pipeline as This),
+                frame = crate::frame::current(),
+                dimensions = ?[x, y, z],
+                threads,
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6304,7 +6308,8 @@ impl State {
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-        if self.depth != 0 {
+        // The legacy frontend projection workaround targets the 1440p ultrawide modes.
+        if !matches!((width, height), (3440 | 5120, 1440)) || self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
@@ -6612,7 +6617,7 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        let (bounded, at, split_parts) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -6633,9 +6638,9 @@ impl State {
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((args.buffer.clone(), offset, 0))
             };
-            let Some((bounded, at)) = bounded else {
+            let Some((bounded, at, split_parts)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -6657,7 +6662,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, split_parts)
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -6700,7 +6705,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+                for part in 0..split_parts {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -6792,7 +6797,7 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),

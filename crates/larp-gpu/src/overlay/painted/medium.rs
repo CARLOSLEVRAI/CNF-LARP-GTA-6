@@ -436,7 +436,8 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         // Reflex with the estimated latency (the same estimate as the large panel's).
         let latency = s.latency_ms();
         let reflex = match e.reflex {
-            Some(true) => format!("On \u{00b7} {latency:.1} ms"),
+            Some(true) if s.gpu_known => format!("On \u{00b7} {latency:.1} ms"),
+            Some(true) => "On".to_owned(),
             Some(false) => tr("panel.off").to_owned(),
             None => "--".to_owned(),
         };
@@ -480,13 +481,14 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         }
         y += row;
         if system {
-            left_pair(&mut c, y, tr("panel.usage"), &format!("{}%", s.gpu_pct), "");
+            let usage = if s.gpu_known { format!("{}%", s.gpu_pct) } else { "--".to_owned() };
+            left_pair(&mut c, y, tr("panel.usage"), &usage, "");
             let busy = s.frame_ms as f32 * s.gpu_pct as f32 / 100.0;
             right_pair(
                 &mut c,
                 y,
                 tr("panel.busy"),
-                &format!("{busy:.1}"),
+                &if s.gpu_known { format!("{busy:.1}") } else { "--".to_owned() },
                 "ms",
                 O_WHITE,
             );

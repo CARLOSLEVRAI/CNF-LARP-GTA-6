@@ -183,7 +183,8 @@ pub(crate) fn frame() {
         return;
     }
     let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
-    super::painted::frame(PRESENTS.load(Ordering::Relaxed), if busy.is_finite() { busy } else { 0.0 }, size);
+    // (NaN while the card's busy share is not known: the panels show a dash, not 0 %.)
+    super::painted::frame(PRESENTS.load(Ordering::Relaxed), busy, size);
 }
 
 use crate::hostmem::{Place, Pool};

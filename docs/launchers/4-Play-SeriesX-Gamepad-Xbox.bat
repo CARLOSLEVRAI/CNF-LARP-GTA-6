@@ -12,6 +12,7 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
 )
 
 rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
+set "LARP_OLD_CP="
 for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
 chcp 65001 >nul
 set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"

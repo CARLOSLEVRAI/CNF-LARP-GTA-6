@@ -19,19 +19,24 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 - Windows PowerShell 5.1 (`powershell.exe`, part of Windows). The scripts read the window's pixels with
   `System.Drawing`, which PowerShell 7 does not load by default.
 - [PresentMon](https://github.com/GameTechDev/PresentMon) (`winget install Intel.PresentMon.Console`, or pass
-  `-PresentMon <path>`).
+  `-PresentMon <path>`). PresentMon needs ETW access: run it from an elevated shell or add your user to the
+  **Performance Log Users** group. Without that it fails with "failed to start trace session: access denied".
 - `nvidia-smi` on the path for the whole card's VRAM (installed with the NVIDIA driver). Without it that column
   is empty; the title's own VRAM comes from Windows' `GPU Process Memory` counter on any GPU.
 - A save that loads into the scene you want, in its own `LARP_DATA_DIR` (`<DataDir>\<title id>\saves` and
   `storage`, as in [docs/setup-and-quickstart.md](../../docs/setup-and-quickstart.md)), so the runs do not touch
   your own saves.
 - Don't run the title as administrator. From an elevated shell pass `-Restricted`: larp then runs with the
-  Administrators group deny-only, no privileges and medium integrity, and the run stops if it is not.
+  Administrators group deny-only, no privileges and medium integrity, and the run stops if it is not. The shell
+  may still be elevated for PresentMon; only the title is restricted.
 
 ## One run
 
+Run this from an interactive **Windows PowerShell 5.1** window (not `powershell -File`, which cannot pass the
+`-Env` hashtable):
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\measure\Measure-Scene.ps1 -Tag main-1 `
+& tools\measure\Measure-Scene.ps1 -Tag main-1 `
   -Larp target\release\larp.exe -Game D:\game\<title>.exe `
   -DataDir D:\larp-measure\data -CacheDir D:\larp-measure\cache `
   -Env @{ LARP_SHADER_REPLACE = "$PWD\target\shader-replace"; LARP_UPSCALER = 'dlss'; LARP_DLSS_PATH = 'D:\dlss' } `
@@ -39,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Measure-Scene.ps1 -Tag ma
 ```
 
 1. Starts `larp.exe run "<game>" --execute --console series-s` (`-Console`, `-ExtraArgs`) with `-Env` set.
+   The script defaults to Series S; pass `-Console series-x` for the normal Series X profile.
 2. Once the log says the title takes input, presses `-MenuKey` (Enter) every 5 s until the title draws
    `-SceneDraws` (1000) or more per frame: the world, not a menu.
 3. Runs `-Steps` (`"tap Esc; wait 3; hold W"`: `tap`, `hold`, `release`, `wait`), holds `-HoldKey`, waits
@@ -51,6 +57,10 @@ The summary (`<tag>.summary.json`) has average fps, median / p95 / p99 / longest
 and its busy threads (process CPU time over wall time). A run is `valid` only if most samples show a picture
 (luma standard deviation of the window >= `-MinLumaSd`) while the title draws the world. A black screen, a menu
 or a load does not count: that is the check that catches a run measuring the wrong thing.
+
+The summary also records the resolved `larp` path, the effective `Env`, `measure_sec`, the PresentMon
+version/exit code and the title exit code. Those paths and variables are useful to the analyzer but should not be
+pasted into an issue; use `analyze.py` for the redacted report.
 
 ## Comparing builds or settings
 
@@ -98,7 +108,7 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Invoke-AB.ps1 -Config my-
 
 `analyze.py` (optional, Python 3.10+, standard library only) checks one run's evidence and writes a redacted
 `<tag>.report.json` (schema `larp-measure-report@1`, see `report.schema.json`) plus a short `<tag>.summary.md`
-safe to attach to an issue. It never starts the title; identity hashes come only from paths you pass.
+that is safe to review before attaching. It never starts the title; identity hashes come only from paths you pass.
 
 ```powershell
 python tools\measure\analyze.py --summary measure-out\main-1.summary.json `

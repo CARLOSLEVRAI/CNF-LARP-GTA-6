@@ -135,7 +135,10 @@ $vars = @{}
 if ($DataDir) { $vars.LARP_DATA_DIR = $DataDir }
 if ($CacheDir) { $vars.LARP_CACHE_DIR = $CacheDir }
 foreach ($k in $Env.Keys) { $vars[$k] = [string]$Env[$k] }
+if (-not $vars.ContainsKey('LARP_LOG')) { $vars.LARP_LOG = 'info' }
+$inherited = @(Get-ChildItem Env:LARP_* -ErrorAction SilentlyContinue | Where-Object { -not $vars.ContainsKey($_.Name) })
 $lines = @('@echo off')
+foreach ($entry in $inherited) { $lines += "set `"$($entry.Name)=`"" }
 foreach ($k in $vars.Keys) {
     if ($vars[$k] -eq '') { $lines += "set $k=" } else { $lines += "set `"$k=$($vars[$k])`"" }
 }
@@ -182,7 +185,7 @@ if ($Steps) { Invoke-Steps $Steps }
 if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $false) }
 Start-Sleep $SettleSec
 $pm = Start-Process -FilePath $PresentMon -PassThru -WindowStyle Hidden -ArgumentList @(
-    '--process_id', $script:proc.Id, '--output_file', $csv, '--timed', $MeasureSec, '--terminate_after_timed', '--no_console_stats')
+    '--process_id', "$($script:proc.Id)", '--output_file', "`"$csv`"", '--timed', "$MeasureSec", '--terminate_after_timed', '--no_console_stats')
 $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 $samples = @()
 $cpu0 = $script:proc.TotalProcessorTime.TotalSeconds; $c0 = Get-Date
@@ -207,12 +210,19 @@ while ((Get-Date) -lt $end -and -not $script:proc.HasExited) {
 }
 if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $true) }
 $pm | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+$pmExit = $null
+if ($pm.HasExited) { $pmExit = $pm.ExitCode } else { try { $pm.Kill() } catch { } }
+$titleExit = if ($script:proc.HasExited) { $script:proc.ExitCode } else { $null }
 $exitedEarly = $script:proc.HasExited
 Stop-Larp
 $samples | Export-Csv $samplesFile -NoTypeInformation
+$summary.presentmon_exit = $pmExit
+$summary.title_exit_code = $titleExit
 
 # The summary.
 function Get-Percentile($sorted, $p) { $sorted[[math]::Min($sorted.Count - 1, [int][math]::Round($p / 100 * ($sorted.Count - 1)))] }
+$gaps = @()
+$seconds = 0
 if (Test-Path $csv) {
     $rows = Import-Csv $csv
     $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' -and $_.MsBetweenPresents -ne '' } |
@@ -243,6 +253,7 @@ foreach ($k in 'card_vram_mb', 'process_vram_mb', 'working_set_mb', 'busy_thread
 $summary.reason = ''
 if ($exitedEarly) { $summary.reason = 'larp.exe exited during the measurement' }
 elseif (-not (Test-Path $csv)) { $summary.reason = 'no PresentMon capture' }
+elseif (-not $gaps.Count -or $seconds -le 0) { $summary.reason = 'no usable frames in the PresentMon capture' }
 elseif ($samples.Count -eq 0 -or $withPicture * 2 -le $samples.Count) {
     $summary.reason = "a picture in $withPicture of $($samples.Count) samples (black, flat, menu or loading)"
 }

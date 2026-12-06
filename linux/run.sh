@@ -236,6 +236,14 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    # FSR 4 in place of FSR 3.1, when this Proton can (larp_proton_has_fsr4).
+    if larp_proton_has_fsr4 "$PROTON_DIR"; then
+      export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
+    fi
+    if [[ -z "${LARP_FSR_PATH:-}" && -f "$LARP_LINUX_FSR_DIR/amd_fidelityfx_loader_dx12.dll" ]]; then
+      LARP_FSR_PATH="$(larp_to_wine_path "$LARP_LINUX_FSR_DIR")"
+      export LARP_FSR_PATH
+    fi
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;

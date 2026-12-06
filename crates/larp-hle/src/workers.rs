@@ -32,7 +32,7 @@ const CONTEXT_POOL_LEA: usize = 0x028c_24c3;
 const CONTEXT: u32 = 0x10030;
 const CONTEXTS: u32 = 32;
 
-/// `"8,6"` -> `[12, 6]`; each 1 to [`MAX`].
+/// `"8,6"` -> `[8, 6]`; each 1 to [`MAX`].
 fn parse(v: &str) -> Option<[u32; 2]> {
     let mut it = v.split(',').map(|s| s.trim().parse::<u32>().ok().filter(|n| (1..=MAX).contains(n)));
     let out = [it.next()??, it.next()??];

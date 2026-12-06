@@ -183,7 +183,22 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Loads `.env` from the current directory into the environment. A variable
+/// that is already set keeps its value. Called first in `main`: what follows
+/// reads `LARP_*`, and the environment may change only while there is one
+/// thread.
+fn load_dotenv() {
+    match dotenvy::from_path(".env") {
+        Ok(()) => {}
+        Err(e) if e.not_found() => {}
+        Err(e) => eprintln!(
+            ".env: {e}. Lines after it were not read. A path with backslashes needs single quotes: NAME='D:\\dir'."
+        ),
+    }
+}
+
 fn main() -> Result<()> {
+    load_dotenv();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -339,6 +354,26 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 /// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
 fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    fn value(line: &str) -> Option<String> {
+        let (_, value) = dotenvy::from_read_iter(line.as_bytes()).next()?.ok()?;
+        Some(value)
+    }
+
+    /// The forms `.env.example` and the reference give for a Windows path.
+    #[test]
+    fn windows_paths_need_single_quotes_or_forward_slashes() {
+        let quoted = value(r"LARP_GAME_DIR='D:\new\title'");
+        assert_eq!(quoted.as_deref(), Some(r"D:\new\title"));
+        let slashes = value("LARP_GAME_DIR=D:/new/title");
+        assert_eq!(slashes.as_deref(), Some("D:/new/title"));
+        assert_eq!(value(r"LARP_GAME_DIR=D:\dumps\title"), None);
+        // Unquoted, `\n` is a line break: read, and not what was written.
+        assert_eq!(value(r"LARP_GAME_DIR=D:\new").as_deref(), Some("D:\new"));
+    }
 }
 
 #[cfg(test)]

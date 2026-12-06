@@ -63,8 +63,7 @@ jobs:
               toAdd.push('cache:none');
               toRemove.push('cache:shader-change');
             }
-            if (touchesLinux || pr.base.ref === 'linux-test') toAdd.push('linux-proton');
-            if (pr.base.ref === 'amd-test') toAdd.push('amd');
+            if (touchesLinux) toAdd.push('linux-proton');
             if (totalLines > 800) toAdd.push('size:XL');
 
             for (const lbl of toRemove) {

@@ -1,5 +1,7 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the user owns no add-ons except
+//! those named in `LARP_OWNED`, the durables they bought on their own console
+//! account, whose licences are then valid; what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,18 +143,49 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The store ids of the add-ons the user owns, as `LARP_OWNED` names them:
+/// ids separated by commas, as the store names them (such as
+/// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
+/// Only the ids named here are licensed — nothing is granted by pattern or to
+/// every id asked.
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned_ids(&std::env::var("LARP_OWNED").unwrap_or_default());
+        // Only how many: the ids are the user's own add-ons, and a `play.log` is
+        // routinely attached to public issues.
+        tracing::info!(
+            count = ids.len(),
+            "store: add-ons the user owns (LARP_OWNED)"
+        );
+        ids
+    })
+}
+
+/// [`owned_ids`]'s value as ids: comma-separated, trimmed, upper-cased, blank
+/// entries dropped. Ids are compared without case, as the title asks for them.
+fn parse_owned_ids(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|id| id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// A durable's licence is valid only for an id the user owns ([`owned_ids`]).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owned_ids().iter().any(|own| own.eq_ignore_ascii_case(&id));
+    // `debug`: the id is the user's own add-on identifier, and a `play.log` is
+    // routinely attached to public issues, so what a title asks about is not
+    // named in an ordinary log. A diagnostics build names it, with the answer.
+    tracing::debug!(store_id = %id, owned, "store: durable licence asked");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +443,22 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::parse_owned_ids;
+
+    #[test]
+    fn owned_ids_are_trimmed_upper_cased_and_blank_entries_dropped() {
+        assert_eq!(
+            parse_owned_ids(" 9pn4llbr8rch , 9PLVSSH8849X ,, "),
+            vec!["9PN4LLBR8RCH".to_string(), "9PLVSSH8849X".to_string()]
+        );
+    }
+
+    #[test]
+    fn unset_or_blank_owned_ids_license_nothing() {
+        assert!(parse_owned_ids("").is_empty());
+        assert!(parse_owned_ids("  ,  ").is_empty());
+    }
+}

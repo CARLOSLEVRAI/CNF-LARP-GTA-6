@@ -66,6 +66,8 @@ if (-not $PresentMon) {
     if ($found) { $PresentMon = $found.Source }
 }
 if (-not $PresentMon -or -not (Test-Path $PresentMon)) { throw 'PresentMon not found: pass -PresentMon <path to PresentMon.exe>' }
+$pmVersion = $null
+try { $pmVersion = (Get-Item -LiteralPath $PresentMon).VersionInfo.FileVersion } catch { }
 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -150,7 +152,7 @@ for ($i = 0; $i -lt 60 -and -not $script:proc; $i++) {
     $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$cmdPid AND Name='larp.exe'" | Select-Object -First 1
     if ($child) { $script:proc = Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue }
 }
-$summary = [ordered]@{ tag = $Tag; larp = $Larp; console = $Console; env = $vars; extra_args = $ExtraArgs; valid = $false; reason = '' }
+$summary = [ordered]@{ tag = $Tag; larp = $Larp; console = $Console; env = $vars; extra_args = $ExtraArgs; measure_sec = $MeasureSec; presentmon_version = $pmVersion; valid = $false; reason = '' }
 function Save-Summary { $summary | ConvertTo-Json -Depth 4 | Set-Content $summaryFile -Encoding utf8 }
 if (-not $script:proc) { $summary.reason = 'larp.exe did not start'; Save-Summary; throw $summary.reason }
 if ($Restricted) {
@@ -213,19 +215,23 @@ $samples | Export-Csv $samplesFile -NoTypeInformation
 function Get-Percentile($sorted, $p) { $sorted[[math]::Min($sorted.Count - 1, [int][math]::Round($p / 100 * ($sorted.Count - 1)))] }
 if (Test-Path $csv) {
     $rows = Import-Csv $csv
-    $times = $rows | ForEach-Object { [double]$_.TimeInMs }
-    $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' } | ForEach-Object { [double]$_.MsBetweenPresents } | Sort-Object)
-    $seconds = ($times[-1] - $times[0]) / 1000
+    $gaps = @($rows | Where-Object { $_.MsBetweenPresents -ne 'NA' -and $_.MsBetweenPresents -ne '' } |
+        ForEach-Object { [double]$_.MsBetweenPresents } | Sort-Object)
+    # PresentMon 1.x writes TimeInSeconds and 2.x writes CPUStartTime in ms;
+    # the frame gaps exist in both, and their sum is the measured duration.
+    $seconds = if ($gaps.Count) { ($gaps | Measure-Object -Sum).Sum / 1000 } else { 0 }
     $summary.presents = $rows.Count
     $summary.seconds = [math]::Round($seconds, 1)
-    $summary.fps = [math]::Round(($rows.Count - 1) / $seconds, 2)
-    $summary.median_ms = [math]::Round((Get-Percentile $gaps 50), 1)
-    $summary.p95_ms = [math]::Round((Get-Percentile $gaps 95), 1)
-    $summary.p99_ms = [math]::Round((Get-Percentile $gaps 99), 1)
-    $summary.max_ms = [math]::Round($gaps[-1], 1)
-    $summary.frames_over_250ms = @($gaps | Where-Object { $_ -gt 250 }).Count
-    $summary.frames_over_500ms = @($gaps | Where-Object { $_ -gt 500 }).Count
-    $summary.frames_over_1000ms = @($gaps | Where-Object { $_ -gt 1000 }).Count
+    $summary.fps = if ($seconds -gt 0) { [math]::Round($gaps.Count / $seconds, 2) } else { $null }
+    if ($gaps.Count) {
+        $summary.median_ms = [math]::Round((Get-Percentile $gaps 50), 1)
+        $summary.p95_ms = [math]::Round((Get-Percentile $gaps 95), 1)
+        $summary.p99_ms = [math]::Round((Get-Percentile $gaps 99), 1)
+        $summary.max_ms = [math]::Round($gaps[-1], 1)
+        $summary.frames_over_250ms = @($gaps | Where-Object { $_ -gt 250 }).Count
+        $summary.frames_over_500ms = @($gaps | Where-Object { $_ -gt 500 }).Count
+        $summary.frames_over_1000ms = @($gaps | Where-Object { $_ -gt 1000 }).Count
+    }
 }
 $withPicture = @($samples | Where-Object { $_.luma_sd -ge $MinLumaSd -and $_.draws -ge $SceneDraws }).Count
 $summary.samples = $samples.Count

@@ -564,20 +564,20 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 };
                 let sw = text(&mut c, x1, y, 15.0, 600, O_WHITE, Align::Right, &size);
                 let room = (x1 - sw - 6.0 - (x0 + 12.0)) * k;
-                let mut label = name.clone();
-                while label.chars().count() > 3 && c.measure(15.0 * k, 400, &label) > room {
-                    label.pop();
+                // The name as large as fits (down to 11 px); what still does not fit is cut
+                // short with an ellipsis.
+                let mut px = 15.0;
+                while px > 11.0 && c.measure(px * k, 400, name) > room {
+                    px -= 0.5;
                 }
-                text(
-                    &mut c,
-                    x0 + 12.0,
-                    y,
-                    15.0,
-                    400,
-                    O_LABEL,
-                    Align::Left,
-                    &label,
-                );
+                let mut label = name.clone();
+                if c.measure(px * k, 400, &label) > room {
+                    while label.chars().count() > 3 && c.measure(px * k, 400, &format!("{label}…")) > room {
+                        label.pop();
+                    }
+                    label.push('…');
+                }
+                text(&mut c, x0 + 12.0, y, px, 400, O_LABEL, Align::Left, &label);
                 if i % 2 == 1 || i + 1 == e.pools.len() {
                     y += 19.0;
                 }

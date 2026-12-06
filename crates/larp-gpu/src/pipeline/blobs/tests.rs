@@ -313,3 +313,55 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn disk_index_handles_concurrent_readers_writers_and_scan() {
+    let scratch = Scratch::new();
+    let entries_dir = scratch.0.join("blobs-conc");
+    for i in 0u8..16 {
+        let mut key = [0u8; 16];
+        key[0] = i;
+        key[15] = i ^ 0x5A;
+        let mut hex = [0u8; 32];
+        format_key_hex(&key, &mut hex);
+        let name = std::str::from_utf8(&hex).unwrap();
+        write(&entries_dir, name, BLOB_A, false);
+    }
+
+    let index = DiskIndex::scan(&entries_dir);
+    for i in 0u8..16 {
+        let mut key = [0u8; 16];
+        key[0] = i;
+        key[15] = i ^ 0x5A;
+        assert!(index.contains(&key));
+    }
+
+    std::thread::scope(|scope| {
+        for t in 0u8..4 {
+            let idx_ref = &index;
+            scope.spawn(move || {
+                for j in 0u8..64 {
+                    let mut key = [0u8; 16];
+                    key[0] = 32 + t;
+                    key[1] = j;
+                    idx_ref.insert(key);
+                    assert!(idx_ref.contains(&key));
+                }
+            });
+        }
+        for _ in 0..4 {
+            let idx_ref = &index;
+            let dir_ref = &entries_dir;
+            scope.spawn(move || {
+                let rescanned = DiskIndex::scan(dir_ref);
+                for i in 0u8..16 {
+                    let mut key = [0u8; 16];
+                    key[0] = i;
+                    key[15] = i ^ 0x5A;
+                    assert!(rescanned.contains(&key));
+                    assert!(idx_ref.contains(&key));
+                }
+            });
+        }
+    });
+}

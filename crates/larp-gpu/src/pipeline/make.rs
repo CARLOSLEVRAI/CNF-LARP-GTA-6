@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -128,9 +128,7 @@ impl Pending {
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         }
         let host = || match &self.base {
@@ -163,12 +161,25 @@ impl Pending {
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             if self.release_if_unasked(keep_resident) {
+                if let Some(key) = super::blobs::parse_hex_key(&self.key)
+                    && let Some(blob_key) = super::blobs::take_last_blob_key()
+                {
+                    record_warm_pair(key, blob_key);
+                }
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
                 return;
             }
+            super::blobs::clear_last_blob();
             made = host();
+        }
+        if !compute
+            && made.is_some()
+            && let Some(key) = super::blobs::parse_hex_key(&self.key)
+            && let Some(blob_key) = super::blobs::take_last_blob_key()
+        {
+            record_warm_pair(key, blob_key);
         }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
@@ -181,11 +192,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -253,7 +260,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(graphics.map(|g| g.describe_cached()).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -458,6 +465,34 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Number of title threads currently blocked waiting on `DONE`.
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// Signalled whenever `WAITING` drops to zero.
+static DRAINED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+struct DoneWaiter;
+
+impl DoneWaiter {
+    fn enter() -> Self {
+        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DoneWaiter {
+    fn drop(&mut self) {
+        DONE_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn notify_done() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if DONE_WAITERS.load(Ordering::Acquire) > 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -657,6 +692,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -849,10 +885,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -990,7 +1023,11 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
     let started = Instant::now();
+    let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1035,10 +1072,274 @@ fn queue(p: &Arc<Pending>) {
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
+    LAST_CREATED_MS.store(crate::host::now_ms(), Ordering::Relaxed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
     p
+}
+
+const WARM_INDEX_MAGIC: &[u8; 8] = b"VICBIDX1";
+const WARM_INDEX_FILE: &str = "blobs-index.bin";
+
+static WARM_PAIRS: Mutex<Option<HashMap<[u8; 16], [u8; 16]>>> = Mutex::new(None);
+static WARM_DIRTY: AtomicBool = AtomicBool::new(false);
+static WARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_CREATED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn record_warm_pair(pending_key: [u8; 16], blob_key: [u8; 16]) {
+    let mut guard = WARM_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.insert(pending_key, blob_key) != Some(blob_key) {
+        WARM_DIRTY.store(true, Ordering::Release);
+    }
+}
+
+fn warm_fingerprint() -> [u8; 32] {
+    let replace_fp = {
+        let mut rh = blake3::Hasher::new();
+        crate::shader_replace::fingerprint(&mut rh);
+        *rh.finalize().as_bytes()
+    };
+    let env_vals = [
+        "LARP_WAVE32",
+        "LARP_D3D12_DEBUG",
+        "LARP_D3D12_GBV",
+        "LARP_LEAVE_OUT",
+        "LARP_AMD_GLASS_PREPASS",
+        "LARP_HOST_MAX_WAVE",
+        "LARP_SHADERS_ONLY",
+        "LARP_SKIP_NVIDIA_616_SHADOW",
+    ]
+    .map(|var| (var, std::env::var_os(var).map(|v| v.to_string_lossy().into_owned())));
+    let host_caps = crate::host::host().map(|h| (h.mesh_shaders(), h.depth_bounds(), h.is_amd()));
+    warm_fingerprint_for(&replace_fp, &env_vals, host_caps)
+}
+
+fn warm_fingerprint_for(
+    replace_fp: &[u8; 32],
+    env_vals: &[(&str, Option<String>)],
+    host_caps: Option<(bool, bool, bool)>,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(WARM_INDEX_MAGIC);
+    h.update(b"v2");
+    h.update(replace_fp);
+    for (var, val) in env_vals {
+        h.update(var.as_bytes());
+        h.update(&[0]);
+        if let Some(val) = val {
+            h.update(&[1]);
+            h.update(val.as_bytes());
+        } else {
+            h.update(&[0]);
+        }
+    }
+    if let Some((mesh_shaders, depth_bounds, is_amd)) = host_caps {
+        h.update(&[
+            1,
+            u8::from(mesh_shaders),
+            u8::from(depth_bounds),
+            u8::from(is_amd),
+        ]);
+    } else {
+        h.update(&[0]);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn encode_warm_index(fingerprint: &[u8; 32], pairs: &HashMap<[u8; 16], [u8; 16]>) -> Vec<u8> {
+    let mut entries: Vec<([u8; 16], [u8; 16])> = pairs.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(8 + 32 + 8 + entries.len() * 32 + 32);
+    out.extend_from_slice(WARM_INDEX_MAGIC);
+    out.extend_from_slice(fingerprint);
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (pk, bk) in entries {
+        out.extend_from_slice(&pk);
+        out.extend_from_slice(&bk);
+    }
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(digest.as_bytes());
+    out
+}
+
+fn decode_warm_index(bytes: &[u8], expected_fp: &[u8; 32]) -> Option<HashMap<[u8; 16], [u8; 16]>> {
+    const MIN_LEN: usize = 8 + 32 + 8 + 32;
+    if bytes.len() < MIN_LEN || &bytes[..8] != WARM_INDEX_MAGIC || &bytes[8..40] != expected_fp {
+        return None;
+    }
+    let payload_len = bytes.len() - 32;
+    if &bytes[payload_len..] != blake3::hash(&bytes[..payload_len]).as_bytes() {
+        return None;
+    }
+    let count = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().ok()?)).ok()?;
+    let expected_payload = 48usize.checked_add(count.checked_mul(32)?)?;
+    if expected_payload != payload_len {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(count);
+    for chunk in bytes[48..payload_len].chunks_exact(32) {
+        let mut pk = [0u8; 16];
+        let mut bk = [0u8; 16];
+        pk.copy_from_slice(&chunk[..16]);
+        bk.copy_from_slice(&chunk[16..]);
+        map.insert(pk, bk);
+    }
+    Some(map)
+}
+
+fn load_warm_index(dir: &std::path::Path, fp: &[u8; 32]) -> HashMap<[u8; 16], [u8; 16]> {
+    let Ok(bytes) = std::fs::read(dir.join(WARM_INDEX_FILE)) else {
+        return HashMap::new();
+    };
+    decode_warm_index(&bytes, fp).unwrap_or_default()
+}
+
+fn write_warm_encoded(dir: &std::path::Path, encoded: &[u8]) -> std::io::Result<()> {
+    let path = dir.join(WARM_INDEX_FILE);
+    let tmp = dir.join(format!("{WARM_INDEX_FILE}.{}.tmp", std::process::id()));
+    let write_res = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, encoded))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+#[cfg(test)]
+fn write_warm_index(
+    dir: &std::path::Path,
+    fp: &[u8; 32],
+    pairs: &HashMap<[u8; 16], [u8; 16]>,
+) -> std::io::Result<()> {
+    let encoded = encode_warm_index(fp, pairs);
+    write_warm_encoded(dir, &encoded)
+}
+
+pub(crate) fn save_warm_index() {
+    if !WARM_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(dir) = super::blobs::entries_dir() else {
+        return;
+    };
+    let encoded = {
+        let guard = WARM_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pairs) = guard.as_ref() else {
+            return;
+        };
+        if pairs.is_empty() {
+            return;
+        }
+        encode_warm_index(&warm_fingerprint(), pairs)
+    };
+    if let Err(e) = write_warm_encoded(dir, &encoded) {
+        let path = dir.join(WARM_INDEX_FILE);
+        WARM_DIRTY.store(true, Ordering::Release);
+        tracing::warn!(error = %e, path = %path.display(), "pipeline blobs index: not saved");
+    }
+}
+
+fn try_warm_skip(
+    pending: &Pending,
+    warm_map: &HashMap<[u8; 16], [u8; 16]>,
+    on_disk: impl Fn(&[u8; 16]) -> bool,
+    wants_resident: impl Fn(&str) -> bool,
+) -> bool {
+    if pending.computes() || wants_resident(pending.key()) {
+        return false;
+    }
+    let skip = super::blobs::parse_hex_key(pending.key())
+        .and_then(|pk| warm_map.get(&pk))
+        .is_some_and(on_disk);
+    if skip {
+        pending.warmed.store(true, Ordering::Relaxed);
+    }
+    skip
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_listed_entry<F: Fn(&[u8; 16]) -> bool, W: Fn(&str) -> bool>(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+    quads: &HashSet<String>,
+    warm_map: &HashMap<[u8; 16], [u8; 16]>,
+    on_disk: &F,
+    wants_resident: &W,
+    base_items: &mut Vec<(String, Arc<Pending>, bool, bool)>,
+    variant_items: &mut Vec<(String, Arc<Pending>, bool)>,
+    warm_skipped: &mut u64,
+) {
+    let pending = Pending::new(shaders, graphics);
+    let key = pending.key().to_owned();
+    let computes = pending.computes();
+    let skip_base = try_warm_skip(&pending, warm_map, on_disk, wants_resident);
+    if skip_base {
+        *warm_skipped += 1;
+    }
+    let p = Arc::new(pending);
+    if p.graphics.is_some() && quads.contains(&key) {
+        let qp = Pending::quad_of(&p);
+        let qkey = qp.key().to_owned();
+        let skip_quad = try_warm_skip(&qp, warm_map, on_disk, wants_resident);
+        if skip_quad {
+            *warm_skipped += 1;
+        }
+        variant_items.push((qkey, Arc::new(qp), !skip_quad));
+    }
+    base_items.push((key, p, computes, !skip_base));
+}
+
+type ListedBatch = (
+    Vec<(String, Arc<Pending>, bool, bool)>,
+    Vec<(String, Arc<Pending>, bool)>,
+    u64,
+);
+
+fn plan_listed_queues(
+    batches: Vec<ListedBatch>,
+    shared_map: &mut HashMap<String, Arc<Pending>>,
+) -> (Vec<Arc<Pending>>, Vec<Arc<Pending>>, HashSet<String>, u64, u64, u64) {
+    let mut compute_queue = Vec::new();
+    let mut graphics_queue = Vec::new();
+    let mut keys = HashSet::with_capacity(batches.iter().map(|b| b.0.len()).sum());
+    let mut warm_skipped = 0u64;
+    let mut variants = 0u64;
+    let mut queued_total = 0u64;
+    for (base_items, variant_items, skipped) in batches {
+        warm_skipped += skipped;
+        for (key, candidate, computes, should_queue) in base_items {
+            keys.insert(key.clone());
+            let p = shared_map.entry(key).or_insert_with(|| candidate).clone();
+            queued_total += 1;
+            if should_queue
+                && !p.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&p.shaders).is_none()
+                && !p.shaders.is_empty()
+            {
+                if computes {
+                    compute_queue.push(p);
+                } else {
+                    graphics_queue.push(p);
+                }
+            }
+        }
+        for (qkey, candidate, should_queue) in variant_items {
+            let qp = shared_map.entry(qkey).or_insert_with(|| candidate).clone();
+            variants += 1;
+            if should_queue
+                && !qp.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&qp.shaders).is_none()
+                && !qp.shaders.is_empty()
+            {
+                graphics_queue.push(qp);
+            }
+        }
+    }
+    (compute_queue, graphics_queue, keys, warm_skipped, variants, queued_total)
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1056,37 +1357,131 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_list(|listed| {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                return;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
+        let fp = warm_fingerprint();
+        let (shader_bytes, pipe_bytes, quads, warm_map) = std::thread::scope(|scope| {
+            let h_blobs = scope.spawn(|| {
+                super::blobs::warm_index();
+                super::blobs::entries_dir()
+                    .map(|dir| load_warm_index(dir, &fp))
+                    .unwrap_or_default()
+            });
+            let h_shaders = scope.spawn(super::created::container_bytes);
+            let pipe_bytes = super::created::pipeline_bytes();
+            let quads = super::created::quads();
+            (
+                h_shaders.join().unwrap_or_default(),
+                pipe_bytes,
+                quads,
+                h_blobs.join().unwrap_or_default(),
+            )
         });
+        if !warm_map.is_empty() {
+            let mut guard = WARM_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(|| HashMap::with_capacity(warm_map.len()));
+            for (&k, &v) in &warm_map {
+                map.entry(k).or_insert(v);
+            }
+        }
+        let (mut stored, whole_shaders) = super::created::ListedShaders::new_with_whole(&shader_bytes);
+        let shader_hashes = stored.shader_hashes();
+        let (recipes, whole_pipelines) = super::created::parse_borrowed(&pipe_bytes);
+        LISTED_COUNT.store(recipes.len() as u64, Ordering::Relaxed);
+        let mut resolved_recipes = Vec::with_capacity(recipes.len());
+        let mut without_shader = 0u64;
+        for recipe in &recipes {
+            let shaders: Option<Vec<Arc<Shader>>> = recipe
+                .shaders()
+                .iter()
+                .map(|(stage, hex)| {
+                    let short = std::str::from_utf8(hex).ok()?;
+                    stored.resolve(stage, short)
+                })
+                .collect();
+            match shaders {
+                Some(shaders) => resolved_recipes.push((recipe, shaders)),
+                None => without_shader += 1,
+            }
+        }
+        drop(stored);
+        drop(shader_bytes);
+
+        let wants_resident = |key: &str| keep_graphics_pipelines() || keep_drawn_pipeline(key);
+        let build_chunk = |chunk: &[(&super::created::ListedRef<'_>, Vec<Arc<Shader>>)]| {
+            let mut base_items = Vec::with_capacity(chunk.len());
+            let mut variant_items = Vec::new();
+            let mut warm_skipped = 0u64;
+            for (recipe, shaders) in chunk {
+                build_listed_entry(
+                    shaders.clone(),
+                    recipe.graphics(),
+                    &quads,
+                    &warm_map,
+                    &super::blobs::is_on_disk_key,
+                    &wants_resident,
+                    &mut base_items,
+                    &mut variant_items,
+                    &mut warm_skipped,
+                );
+            }
+            (base_items, variant_items, warm_skipped)
+        };
+
+        let batches = if resolved_recipes.len() >= 256 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 8)
+                .min(resolved_recipes.len());
+            let chunk_size = resolved_recipes.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = resolved_recipes
+                    .chunks(chunk_size)
+                    .map(|chunk| scope.spawn(|| build_chunk(chunk)))
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+            })
+        } else {
+            vec![build_chunk(&resolved_recipes)]
+        };
+
+        let (compute_queue, graphics_queue, keys, warm_skipped, variants, queued_total) = {
+            let mut shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let shared_map = shared_guard.get_or_insert_with(|| HashMap::with_capacity(resolved_recipes.len()));
+            plan_listed_queues(batches, shared_map)
+        };
+        WARM_SKIPPED.fetch_add(warm_skipped, Ordering::Relaxed);
+        if !compute_queue.is_empty() || !graphics_queue.is_empty() {
+            if workers() {
+                let mut added = 0u64;
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                for p in compute_queue.into_iter().chain(graphics_queue) {
+                    if queue.push(&p, QUEUED) == Some(true) {
+                        added += 1;
+                    }
+                }
+                drop(queue);
+                if added > 0 {
+                    PEAK.fetch_max(WAITING.fetch_add(added, Ordering::Relaxed) + added, Ordering::Relaxed);
+                    AVAILABLE.notify_all();
+                }
+            } else {
+                for p in compute_queue.into_iter().chain(graphics_queue) {
+                    if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+                        p.make();
+                    }
+                }
+            }
+        }
         tracing::info!(
-            listed = queued + without_shader,
-            queued,
+            listed = recipes.len(),
+            queued = queued_total,
+            warm_skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
+        super::created::seed_disk_and_noted(keys, whole_pipelines, shader_hashes, whole_shaders, quads);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -1137,8 +1532,15 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+    {
+        let (lock, drained) = &DRAINED;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while WAITING.load(Ordering::Acquire) > 0 {
+            held = drained
+                .wait_timeout(held, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
@@ -1154,7 +1556,12 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    if WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
+        {
+            let (lock, drained) = &DRAINED;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            drained.notify_all();
+        }
         say_drained();
     }
 }
@@ -1167,6 +1574,7 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    const HOLD_EMPTY_WARM: Duration = Duration::from_millis(400);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1177,7 +1585,16 @@ fn progress() {
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let tick = if HOLD.load(Ordering::Relaxed) && WAITING.load(Ordering::Relaxed) == 0 {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            {
+                let (lock, drained) = &DRAINED;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = drained.wait_timeout(held, tick);
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1204,13 +1621,26 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                let listed_total = LISTED_COUNT.load(Ordering::Relaxed);
+                let warm_run = listed_total > 0
+                    && WARM_SKIPPED.load(Ordering::Relaxed)
+                        + super::blobs::PASSED_OVER.load(Ordering::Relaxed)
+                        + super::blobs::LOADED.load(Ordering::Relaxed)
+                        >= listed_total / 2;
+                let empty_target = if warm_run { HOLD_EMPTY_WARM } else { HOLD_EMPTY };
+                let quiet_created = if warm_run {
+                    crate::host::now_ms().saturating_sub(LAST_CREATED_MS.load(Ordering::Relaxed)) >= 400
+                } else {
+                    true
+                };
+                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= empty_target && quiet_created {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        skipped_via_index = WARM_SKIPPED.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
@@ -1291,34 +1721,31 @@ fn run_with_frame_budget(
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        budget.saturating_sub(spent.1)
     };
     if left.is_zero() {
         return;
     }
     let started = Instant::now();
     f(left);
-    let waited = started.elapsed().min(left);
+    let waited = started.elapsed();
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
+            spent.1 = spent.1.saturating_add(waited);
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        waited.as_micros() as u64,
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
+    // The frame the budget belongs to, and what was waited of it so far.
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
@@ -1326,6 +1753,7 @@ fn wait(p: &Pending, frame: u64) {
         if !p.computes() && claim(p) {
             make_here(p);
         } else {
+            bump(p);
             until_made(p, left);
         }
     });
@@ -1333,10 +1761,11 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        bump(p);
         until_made(p, left);
     });
 }
@@ -1384,6 +1813,25 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Moves `p` to the front of the requested queue if it is still waiting
+    /// there, without pushing duplicate entries.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if self.requested.front().is_some_and(|front| Arc::ptr_eq(front, p)) {
+            return;
+        }
+        let entry = if self.requested.back().is_some_and(|back| Arc::ptr_eq(back, p)) {
+            self.requested.pop_back()
+        } else if let Some(pos) = self.requested.iter().position(|q| Arc::ptr_eq(q, p)) {
+            self.requested.remove(pos)
+        } else {
+            None
+        };
+        self.requested.push_front(entry.unwrap_or_else(|| p.clone()));
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
@@ -1559,9 +2007,10 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let stack = worker_stack();
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
-            if let Some(stack) = worker_stack() {
+            if let Some(stack) = stack {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
@@ -1716,7 +2165,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
     super::blobs::save_created();
-    // The blobs are written by their own thread: until it has none left.
+    save_warm_index();
     let limit = Duration::from_secs(
         std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(PRELOAD_FLUSH_S),
     );
@@ -1784,6 +2233,286 @@ mod tests {
     }
 
     #[test]
+    fn queue_bump_deduplicates_and_moves_to_front() {
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let c = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(queue.push(&b, REQUESTED), Some(true));
+        assert_eq!(queue.push(&c, REQUESTED), Some(true));
+        queue.bump(&b);
+        queue.bump(&b);
+        assert_eq!(queue.requested.len(), 3);
+        queue.bump(&c);
+        queue.bump(&c);
+        assert_eq!(queue.requested.len(), 3);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &c));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &b));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &a));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn run_with_frame_budget_does_not_starve_concurrent_waiters() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_millis(50);
+        let gate = (Mutex::new(0usize), Condvar::new());
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    run_with_frame_budget(&spent, budget, 1, |left| {
+                        assert_eq!(left, budget);
+                        let (lock, cv) = &gate;
+                        let mut entered = lock.lock().unwrap();
+                        *entered += 1;
+                        cv.notify_all();
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while *entered < 2 {
+                            let rest = deadline.saturating_duration_since(Instant::now());
+                            if rest.is_zero() {
+                                break;
+                            }
+                            entered = cv.wait_timeout(entered, rest).unwrap().0;
+                        }
+                    });
+                });
+            }
+        });
+        assert_eq!(*gate.0.lock().unwrap(), 2);
+
+        let exhausted_spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let short_budget = Duration::from_millis(5);
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            std::thread::sleep(Duration::from_millis(25));
+        });
+        let mut ran_same_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 1, |_| {
+            ran_same_frame = true;
+        });
+        assert!(!ran_same_frame);
+
+        let mut ran_next_frame = false;
+        run_with_frame_budget(&exhausted_spent, short_budget, 2, |left| {
+            assert_eq!(left, short_budget);
+            ran_next_frame = true;
+        });
+        assert!(ran_next_frame);
+    }
+
+    #[test]
+    fn warm_index_round_trip_and_fingerprint_mismatch() {
+        let fp = [0x42u8; 32];
+        let other_fp = [0x99u8; 32];
+        let mut map = HashMap::new();
+        map.insert([0x11u8; 16], [0xAAu8; 16]);
+        map.insert([0x22u8; 16], [0xBBu8; 16]);
+        let encoded = encode_warm_index(&fp, &map);
+        let decoded = decode_warm_index(&encoded, &fp).expect("matching fingerprint decodes");
+        assert_eq!(decoded, map);
+        assert!(decode_warm_index(&encoded, &other_fp).is_none());
+
+        let mut corrupt = encoded.clone();
+        corrupt[50] ^= 0xFF;
+        assert!(decode_warm_index(&corrupt, &fp).is_none());
+    }
+
+    #[test]
+    fn warm_index_load_and_flush_fail_open_to_full_queue() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir_guard = TempDir(std::env::temp_dir().join(format!(
+            "larp-warm-index-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir_guard.0).unwrap();
+        let dir = &dir_guard.0;
+
+        let vs = super::super::shader("vertex", b"warm-test-vs");
+        let ps = super::super::shader("pixel", b"warm-test-ps");
+        let ms = super::super::shader("mesh", b"warm-test-ms");
+        let cs = super::super::shader("compute", b"warm-test-cs");
+
+        let mk_gfx = || {
+            (
+                vec![vs.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            )
+        };
+        let mk_mesh = || {
+            (
+                vec![ms.clone(), ps.clone()],
+                Some(Box::new(GraphicsState::default())),
+            )
+        };
+        let mk_cs = || (vec![cs.clone()], None);
+
+        let sample_gfx = Pending::new(mk_gfx().0, mk_gfx().1);
+        let sample_gfx_arc = Arc::new(sample_gfx);
+        let gfx_key = sample_gfx_arc.key().to_owned();
+        let gfx_quad_key = Pending::quad_of(&sample_gfx_arc).key().to_owned();
+        let mesh_key = Pending::new(mk_mesh().0, mk_mesh().1).key().to_owned();
+        let cs_key = Pending::new(mk_cs().0, mk_cs().1).key().to_owned();
+
+        let mut quads = HashSet::new();
+        quads.insert(gfx_key.clone());
+
+        let gfx_pk = super::super::blobs::parse_hex_key(&gfx_key).unwrap();
+        let quad_pk = super::super::blobs::parse_hex_key(&gfx_quad_key).unwrap();
+        let mesh_pk = super::super::blobs::parse_hex_key(&mesh_key).unwrap();
+        let cs_pk = super::super::blobs::parse_hex_key(&cs_key).unwrap();
+
+        let gfx_bk = [0xA1u8; 16];
+        let quad_bk = [0xB2u8; 16];
+        let mesh_bk = [0xC3u8; 16];
+        let cs_bk = [0xD4u8; 16];
+
+        let mut pairs = HashMap::new();
+        pairs.insert(gfx_pk, gfx_bk);
+        pairs.insert(quad_pk, quad_bk);
+        pairs.insert(mesh_pk, mesh_bk);
+        // Include compute in the map as well to verify compute pipelines are never warm-skipped.
+        pairs.insert(cs_pk, cs_bk);
+
+        let run_listed = |warm_map: &HashMap<[u8; 16], [u8; 16]>,
+                          on_disk: &dyn Fn(&[u8; 16]) -> bool,
+                          wants_resident: &dyn Fn(&str) -> bool| {
+            let mut base_items = Vec::new();
+            let mut variant_items = Vec::new();
+            let mut warm_skipped = 0u64;
+            for (shaders, graphics) in [mk_gfx(), mk_mesh(), mk_cs()] {
+                build_listed_entry(
+                    shaders,
+                    graphics,
+                    &quads,
+                    warm_map,
+                    &on_disk,
+                    &wants_resident,
+                    &mut base_items,
+                    &mut variant_items,
+                    &mut warm_skipped,
+                );
+            }
+            let mut shared_map = HashMap::new();
+            let (compute_queue, graphics_queue, _keys, planned_skipped, variants, queued_total) =
+                plan_listed_queues(vec![(base_items, variant_items, warm_skipped)], &mut shared_map);
+            assert_eq!(queued_total, 3);
+            assert_eq!(variants, 1);
+            (compute_queue, graphics_queue, planned_skipped, shared_map)
+        };
+
+        let fp = [0x42u8; 32];
+        let other_fp = [0x99u8; 32];
+        let index_path = dir.join(WARM_INDEX_FILE);
+        let no_resident = |_: &str| false;
+
+        // Case A: valid flush + load skips gfx/gfx_quad/mesh (never compute), and partial disk falls back only for missing blob.
+        write_warm_index(dir, &fp, &pairs).unwrap();
+        let warm_map = load_warm_index(dir, &fp);
+        let (cq, gq, skipped, shared) = run_listed(&warm_map, &|_| true, &no_resident);
+        assert_eq!(skipped, 3);
+        assert!(gq.is_empty());
+        assert_eq!(cq.len(), 1);
+        assert_eq!(cq[0].key(), cs_key);
+        assert!(shared[&gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+        assert!(shared[&mesh_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared[&cs_key].warmed.load(Ordering::Relaxed));
+
+        // Residency exemption (@ambrosia-works / @christopear): both base and quad hit on disk,
+        // marking only one wanted queues that one for live materialization while skipping the other;
+        // swapping which is wanted swaps which is queued; keep_graphics_pipelines queues all.
+        let (cq_b, gq_b, skipped_b, shared_b) = run_listed(&warm_map, &|_| true, &|k| k == gfx_key);
+        assert_eq!(skipped_b, 2);
+        assert_eq!(cq_b.len(), 1);
+        assert_eq!(gq_b.len(), 1);
+        assert_eq!(gq_b[0].key(), gfx_key);
+        assert!(!shared_b[&gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(shared_b[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+
+        let (cq_q, gq_q, skipped_q, shared_q) = run_listed(&warm_map, &|_| true, &|k| k == gfx_quad_key);
+        assert_eq!(skipped_q, 2);
+        assert_eq!(cq_q.len(), 1);
+        assert_eq!(gq_q.len(), 1);
+        assert_eq!(gq_q[0].key(), gfx_quad_key);
+        assert!(shared_q[&gfx_key].warmed.load(Ordering::Relaxed));
+        assert!(!shared_q[&gfx_quad_key].warmed.load(Ordering::Relaxed));
+
+        let (_cq_all, gq_all, skipped_all, _shared_all) = run_listed(&warm_map, &|_| true, &|_| true);
+        assert_eq!(skipped_all, 0);
+        assert_eq!(gq_all.len(), 3);
+
+        let (cq_partial, gq_partial, skipped_partial, shared_partial) =
+            run_listed(&warm_map, &|bk| *bk != mesh_bk, &no_resident);
+        assert_eq!(skipped_partial, 2);
+        assert_eq!(cq_partial.len(), 1);
+        assert_eq!(gq_partial.len(), 1);
+        assert_eq!(gq_partial[0].key(), mesh_key);
+        assert!(!shared_partial[&mesh_key].warmed.load(Ordering::Relaxed));
+
+        let assert_full_fallback = |warm_map: &HashMap<[u8; 16], [u8; 16]>| {
+            assert!(warm_map.is_empty());
+            let (cq, gq, skipped, shared) = run_listed(warm_map, &|_| true, &no_resident);
+            assert_eq!(skipped, 0);
+            assert_eq!(gq.len(), 3);
+            assert_eq!(cq.len(), 1);
+            for k in [&gfx_key, &gfx_quad_key, &mesh_key, &cs_key] {
+                assert!(!shared[k].warmed.load(Ordering::Relaxed));
+            }
+        };
+
+        // Case B: absent blobs-index.bin fails open to the full legacy queue.
+        std::fs::remove_file(&index_path).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case C: truncated blobs-index.bin fails open to the full legacy queue.
+        let valid_bytes = encode_warm_index(&fp, &pairs);
+        std::fs::write(&index_path, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case D: bad footer (corrupted trailing BLAKE3 digest) fails open to the full legacy queue.
+        let mut bad_footer = valid_bytes.clone();
+        *bad_footer.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&index_path, &bad_footer).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &fp));
+
+        // Case E: stale fingerprint fails open to the full legacy queue.
+        std::fs::write(&index_path, &valid_bytes).unwrap();
+        assert_full_fallback(&load_warm_index(dir, &other_fp));
+
+        // Case F: flushing overwrites corrupt blobs-index.bin cleanly and leaves no .tmp behind.
+        std::fs::write(&index_path, b"corrupt-blobs-index").unwrap();
+        write_warm_index(dir, &fp, &pairs).unwrap();
+        assert_eq!(load_warm_index(dir, &fp), pairs);
+        let leftover_tmp = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
+    }
+
+    #[test]
+    fn warm_fingerprint_depends_on_pipeline_inputs_not_exe_mtime() {
+        let base_env = [("LARP_WAVE32", None), ("LARP_LEAVE_OUT", None)];
+        let changed_env = [("LARP_WAVE32", Some("1".to_owned())), ("LARP_LEAVE_OUT", None)];
+        let fp_a = warm_fingerprint_for(&[0x11; 32], &base_env, Some((true, true, false)));
+        let fp_same = warm_fingerprint_for(&[0x11; 32], &base_env, Some((true, true, false)));
+        let fp_env = warm_fingerprint_for(&[0x11; 32], &changed_env, Some((true, true, false)));
+        let fp_shader = warm_fingerprint_for(&[0x22; 32], &base_env, Some((true, true, false)));
+        let fp_host = warm_fingerprint_for(&[0x11; 32], &base_env, Some((false, true, true)));
+        assert_eq!(fp_a, fp_same);
+        assert_ne!(fp_a, fp_env);
+        assert_ne!(fp_a, fp_shader);
+        assert_ne!(fp_a, fp_host);
+    }
+
+    #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
         // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
         assert_eq!(default_workers_for(12, Some(31)), 9);
@@ -1809,6 +2538,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            spilled: OnceLock::new(),
+            quad_mask: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

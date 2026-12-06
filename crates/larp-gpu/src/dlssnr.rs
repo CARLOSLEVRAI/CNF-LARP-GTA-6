@@ -51,9 +51,9 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Called once at startup after `crate::dlss::prepare()`. Does not allocate
-/// GPU resources or load `nvngx_dlssnr.dll` until DLSS 5 is actually enabled,
-/// keeping `dlss_nr = off` zero-cost.
+/// Called once at startup after `crate::dlss::prepare()`. Never downloads any
+/// binary, never calls `LoadLibraryExW`, and allocates no GPU resources until
+/// the user explicitly enables DLSS 5, keeping `dlss_nr = off` zero-cost.
 pub fn prepare(data_dir: Option<&Path>) -> String {
     let cfg = config::store().snapshot();
     let official_available = runtime::probe_official_ngx().unwrap_or(false);
@@ -72,6 +72,13 @@ pub fn prepare(data_dir: Option<&Path>) -> String {
 
     let summary = match (official_available, &dll) {
         (true, _) => "ready (official driver NGX Feature 18)".to_owned(),
+        (false, Some(info)) if info.build == runtime::KnownBuild::Unknown && !cfg.allow_unverified => {
+            format!(
+                "refused by default (unverified SHA-256 {}… at {}; set LARP_DLSS_NR_ALLOW_UNVERIFIED=1 or allow_unverified=on in dlss5.ini to allow)",
+                &info.sha256[..12],
+                info.path.display()
+            )
+        }
         (false, Some(info)) => format!(
             "ready (direct compat: {}, SHA-256 {}…, {})",
             info.build.label(),

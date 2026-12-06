@@ -115,6 +115,19 @@ pub(crate) fn inspect_dll(path: &Path) -> Result<DiscoveredDll, String> {
     })
 }
 
+/// Enforces the project-pinned SHA-256 allowlist before any `LoadLibraryExW`
+/// call. Unknown/custom builds are refused unless the user explicitly opts in
+/// via `LARP_DLSS_NR_ALLOW_UNVERIFIED=1` or `allow_unverified = on`.
+pub(crate) fn verify_dll_trust(info: &DiscoveredDll, allow_unverified: bool) -> Result<(), String> {
+    if info.build == KnownBuild::Unknown && !allow_unverified {
+        return Err(format!(
+            "refusing unverified nvngx_dlssnr.dll (SHA-256 {} not in project-pinned allowlist; set LARP_DLSS_NR_ALLOW_UNVERIFIED=1 or allow_unverified=on in dlss5.ini to override)",
+            info.sha256
+        ));
+    }
+    Ok(())
+}
+
 /// Checks whether the driver's `_nvngx.dll` already reports `DLSSNR.Available == 1`.
 pub(crate) fn probe_official_ngx() -> Result<bool, String> {
     let Some(ngx) = crate::dlss::ngx() else {
@@ -432,16 +445,14 @@ impl Runtime {
         let Some(host) = crate::host::host() else {
             return Err("no host D3D12 device".to_owned());
         };
-        let info = discovered.ok_or_else(|| {
+        let discovered = discovered.ok_or_else(|| {
             "nvngx_dlssnr.dll not found (place verified openNR 310.9.16 DLL in LarpData\\runtime\\nvngx_dlssnr.dll or set LARP_DLSS_NR_PATH)"
                 .to_owned()
         })?;
-        if info.build == KnownBuild::Unknown && !config.allow_unverified {
-            return Err(format!(
-                "refusing unverified nvngx_dlssnr.dll (SHA-256 {}; set LARP_DLSS_NR_ALLOW_UNVERIFIED=1 or allow_unverified=on in dlss5.ini to override)",
-                info.sha256
-            ));
-        }
+        // Re-hash the file right before loading so the project-pinned SHA-256
+        // check matches the bytes passed to `LoadLibraryExW`.
+        let info = inspect_dll(&discovered.path)?;
+        verify_dll_trust(&info, config.allow_unverified)?;
         if info.build == KnownBuild::Official310_9_16 {
             tracing::warn!(
                 path = %info.path.display(),
@@ -836,6 +847,24 @@ mod tests {
         assert_eq!(KnownBuild::classify(SHA256_OFFICIAL_310_9_16), KnownBuild::Official310_9_16);
         assert_eq!(KnownBuild::classify(SHA256_OPENNR_310_8), KnownBuild::OpenNr310_8);
         assert_eq!(KnownBuild::classify("0000"), KnownBuild::Unknown);
+    }
+
+    #[test]
+    fn verify_dll_trust_rejects_unpinned_digests_unless_explicitly_allowed() {
+        let pinned = DiscoveredDll {
+            path: PathBuf::from("nvngx_dlssnr.dll"),
+            sha256: SHA256_OPENNR_310_9_16.to_owned(),
+            build: KnownBuild::OpenNr310_9_16,
+        };
+        assert!(verify_dll_trust(&pinned, false).is_ok());
+
+        let unknown = DiscoveredDll {
+            path: PathBuf::from("nvngx_dlssnr.dll"),
+            sha256: "0".repeat(64),
+            build: KnownBuild::Unknown,
+        };
+        assert!(verify_dll_trust(&unknown, false).is_err());
+        assert!(verify_dll_trust(&unknown, true).is_ok());
     }
 
     #[test]

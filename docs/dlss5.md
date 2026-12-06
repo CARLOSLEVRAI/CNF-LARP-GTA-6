@@ -10,15 +10,19 @@ Native, opt-in **DLSS 5 Neural Rendering** (NGX Feature `18`) in `larp`, disable
   - **RTX 40 / 30 / 20 (`openNR`):** Loads a user-supplied `nvngx_dlssnr.dll` (built locally from NVIDIA's RTX Remix 1.6.1 `310.9.16.0` DLL via [`clshortfuse/openNR`](https://github.com/clshortfuse/openNR)), verifies its SHA-256 against known golden digests, and patches only that loaded DLL's own `GetModuleFileNameW`/`A` IAT slots with a thread-scoped caller alias during NR calls (no extra forwarder DLL, no process-wide hook).
 - **Safety:** 250 ms rebuild debounce for `310.9.16` create-time parameters, GPU-fence-safe retirement of all textures and NGX handles, and a 3-failure circuit breaker that cleanly disables NR without crashing the title.
 
-## Setup (User-Supplied `nvngx_dlssnr.dll`)
+## Setup & Trust Boundary (User-Supplied `nvngx_dlssnr.dll`)
 
-`larp` does not ship NVIDIA binaries. Place `nvngx_dlssnr.dll` in any of these locations (searched in order):
+- **No bundling, no download, no automatic execution:** `larp` never ships or downloads NVIDIA or `openNR` binaries, and **never calls `LoadLibraryExW` or executes any code in `nvngx_dlssnr.dll` while `dlss_nr = off`** (the default). Startup discovery only checks local file presence and computes SHA-256 over the raw file bytes; the DLL is loaded only after the user explicitly enables DLSS 5 (`dlss_nr = on`, `LARP_DLSS_NR=1`, or `F11`).
+- **Project-pinned SHA-256 allowlist:** The three recognized SHA-256 digests below are **pinned in source by the project** (`crates/larp-gpu/src/dlssnr/runtime.rs`), not supplied externally, and are re-verified over the full file bytes immediately before `LoadLibraryExW`. Any local DLL whose digest is not in the project-pinned allowlist is refused by default unless the user explicitly opts in via `LARP_DLSS_NR_ALLOW_UNVERIFIED=1` or `allow_unverified = on` in `dlss5.ini`.
+- **Scoped IAT adapter:** When a direct compatibility DLL is loaded, `larp` patches only that DLL's own `GetModuleFileNameW`/`A` IAT slots with a thread-scoped caller alias during NR calls (no process-wide hook).
+
+Place a locally supplied `nvngx_dlssnr.dll` in any of these locations (searched in order):
 1. Explicit `LARP_DLSS_NR_PATH` (file or directory) or `dll_path` in `dlss5.ini`
 2. `<LARP_DLSS_PATH>\nvngx_dlssnr.dll`
 3. `<LARP_DATA_DIR>\..\runtime\nvngx_dlssnr.dll` (e.g. `Larp\runtime\nvngx_dlssnr.dll`)
 4. `<larp.exe dir>\nvngx_dlssnr.dll` or `<larp.exe dir>\runtime\nvidia-nr\nvngx_dlssnr.dll`
 
-### Recognized SHA-256 Digests
+### Project-Pinned SHA-256 Digests
 - `2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F` — NVIDIA official `310.9.16.0` (RTX 50 / Blackwell)
 - `CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED` — `openNR` `compat-fp16-310.9.16` (RTX 40 / 30 / 20)
 - `E67DEE209320CDAFE0E93E45675D7AA34323A53ACC57A72B2E40A181581C989A` — `openNR` `compat-fp16-310.8` (legacy)

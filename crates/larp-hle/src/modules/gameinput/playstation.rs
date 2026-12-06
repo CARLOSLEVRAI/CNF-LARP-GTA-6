@@ -1489,6 +1489,31 @@ mod host {
         }
         paths
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Pad, lock, rumble, stop_rumble};
+
+        /// Stopping for exit zeroes every open pad's motors and says there
+        /// were pads to tell (their triggers are released too, rumbling or
+        /// not); with no pad open there is nothing to wait for.
+        #[test]
+        fn stopping_rumble_zeroes_every_open_pad() {
+            let ids = [u64::MAX - 1, u64::MAX];
+            lock().extend(ids.map(|id| Pad {
+                id,
+                path: Vec::new(),
+                mac: None,
+                state: None,
+                rumble: (0, 0),
+            }));
+            rumble(ids[1], 0x4000, 0xffff);
+            assert!(stop_rumble());
+            assert!(lock().iter().all(|pad| pad.rumble == (0, 0)));
+            lock().retain(|pad| !ids.contains(&pad.id));
+            assert!(!stop_rumble(), "no pad open");
+        }
+    }
 }
 
 #[cfg(test)]

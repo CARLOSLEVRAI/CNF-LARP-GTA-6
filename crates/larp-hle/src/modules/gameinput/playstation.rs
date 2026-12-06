@@ -294,6 +294,27 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     }
 }
 
+/// After an unconfirmed write either the previous or the attempted effect
+/// might be on the pad. Retain any possibly active effect so a subsequent
+/// release request still sends the explicit hardware release.
+#[cfg(any(windows, test))]
+fn possible_triggers(previous: Triggers, attempted: Triggers) -> Triggers {
+    let active = |effect: Trigger| effect[0] != 0 && effect[0] != 0x05;
+    let pick = |old: Trigger, new: Trigger| {
+        if active(old) {
+            old
+        } else if active(new) {
+            new
+        } else {
+            [0; 11]
+        }
+    };
+    Triggers {
+        left: pick(previous.left, attempted.left),
+        right: pick(previous.right, attempted.right),
+    }
+}
+
 /// The title's trigger levels from `SetRumble` (`params[2]`, `params[3]`).
 pub(super) fn set_levels(left: f32, right: f32) {
     let mut levels = LEVELS
@@ -350,6 +371,21 @@ pub(super) fn lightbar() -> Option<[u8; 3]> {
 /// The colour the PS5 build puts back with a type 2 effect on the light bar.
 const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 
+#[cfg(windows)]
+unsafe fn check_apply_slot(base: usize, size: usize) -> Option<(*mut usize, usize)> {
+    if APPLY_SLOT_RVA + std::mem::size_of::<usize>() > size {
+        return None;
+    }
+    let slot = (base + APPLY_SLOT_RVA) as *mut usize;
+    let original = base + APPLY_RVA;
+    // SAFETY: the slot is in the mapped image's read-only data (bounds checked above).
+    if unsafe { std::ptr::read_volatile(slot) } != original {
+        tracing::debug!("adaptive triggers: the pad apply slot is not this build's");
+        return None;
+    }
+    Some((slot, original))
+}
+
 /// Points the title's pad apply at [`apply_hook`], which forwards the native
 /// PS5 effects it builds, and installs the PS5 R2 vehicle notch and rumble curve.
 #[cfg(windows)]
@@ -367,16 +403,10 @@ pub(super) fn install_hook(size: usize) {
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
-    if APPLY_SLOT_RVA + std::mem::size_of::<usize>() > size {
+    // SAFETY: `size` bytes at `base` stay mapped per caller contract.
+    let Some((slot, original)) = (unsafe { check_apply_slot(base, size) }) else {
         return;
-    }
-    let slot = (base + APPLY_SLOT_RVA) as *mut usize;
-    let original = base + APPLY_RVA;
-    // SAFETY: the slot is in the mapped image's read-only data.
-    if unsafe { std::ptr::read_volatile(slot) } != original {
-        tracing::debug!("adaptive triggers: the pad apply slot is not this build's");
-        return;
-    }
+    };
     let mut old = 0;
     // SAFETY: the slot is inside the mapped image.
     if unsafe {
@@ -679,6 +709,7 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+#[cfg(test)]
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -688,7 +719,25 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
-    let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
+    rumble_report_for_mode(pad, bluetooth, length, low, high, triggers, lightbar, false)
+}
+
+pub(super) fn rumble_report_for_mode(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    audio_haptics: bool,
+) -> Vec<u8> {
+    let audio_haptics = audio_haptics && pad == Sony::DualSense && !bluetooth;
+    let (low, high) = if audio_haptics {
+        (0, 0)
+    } else {
+        ((low >> 8) as u8, (high >> 8) as u8)
+    };
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
         48
     } else {
@@ -718,8 +767,10 @@ pub(super) fn rumble_report_with_lightbar(
         }
     };
     // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: the motors only (not the light bar).
+    // that carry an effect. Clear legacy vibration flags while wired USB
+    // WASAPI audio haptics drive the actuators directly.
     r[common] = match pad {
+        Sony::DualSense if audio_haptics => 0x00,
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
     };
@@ -845,7 +896,7 @@ pub(super) fn slots(
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -872,7 +923,8 @@ mod host {
 
     use super::{
         DONGLE, PadState, SONY, Sony, Triggers, dongle_empty, lightbar, mac, parse,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
+        possible_triggers, resolve_trigger_transition, rumble_report_for_mode, serial_mac,
+        triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1218,7 +1270,8 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
-        let mut write_failed = false;
+        let mut sent_haptics = false;
+        let mut retry_after: Option<Instant> = None;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
@@ -1226,15 +1279,19 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let audio_haptics =
+                super::super::haptics::active() && kind == Sony::DualSense && !bluetooth;
+            if (wanted != sent
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || audio_haptics != sent_haptics
+                || retry_after.is_some())
+                && retry_after.is_none_or(|at| Instant::now() >= at)
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let report = rumble_report_for_mode(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1242,14 +1299,26 @@ mod host {
                     wanted.1,
                     outgoing_triggers,
                     lightbar,
+                    audio_haptics,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = lightbar;
+                    sent_haptics = audio_haptics;
+                    retry_after = None;
+                } else {
+                    if retry_after.is_none() {
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out; will retry"
+                        );
+                    }
+                    // The write may have reached the device before timing out; keep
+                    // either trigger marked active so explicit release is never skipped.
+                    sent_triggers = possible_triggers(sent_triggers, wanted_triggers);
+                    retry_after = Some(Instant::now() + Duration::from_millis(u64::from(WRITE_MS)));
                 }
             }
             // SAFETY: plain data; only the event is set.
@@ -1767,6 +1836,77 @@ mod tests {
         let released = resolve_trigger_transition(active, Triggers::default());
         assert_eq!(released.left, effect_off());
         assert_eq!(released.right, [0u8; 11]);
+    }
+
+    #[test]
+    fn usb_audio_haptics_preserve_triggers_and_disable_only_legacy_rumble() {
+        let triggers = Triggers {
+            left: zone_effect(0x21, 3, 0),
+            right: effect_off(),
+        };
+        let usb = rumble_report_for_mode(
+            Sony::DualSense,
+            false,
+            48,
+            0xffff,
+            0xffff,
+            triggers,
+            None,
+            true,
+        );
+        assert_eq!(usb[1], 0x04 | 0x08);
+        assert_eq!(&usb[3..5], &[0, 0]);
+        assert_eq!(&usb[11..22], &triggers.right);
+        assert_eq!(&usb[22..33], &triggers.left);
+
+        let bt = rumble_report_for_mode(
+            Sony::DualSense,
+            true,
+            78,
+            0xffff,
+            0xffff,
+            triggers,
+            None,
+            true,
+        );
+        assert_eq!(bt[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(&bt[5..7], &[255, 255]);
+
+        let ds4 = rumble_report_for_mode(
+            Sony::DualShock4,
+            false,
+            32,
+            0xffff,
+            0xffff,
+            triggers,
+            None,
+            true,
+        );
+        assert_eq!(ds4[1], 0x01);
+        assert_eq!(&ds4[4..6], &[255, 255]);
+    }
+
+    #[test]
+    fn failed_writes_preserve_explicit_release_on_both_triggers() {
+        let effect = zone_effect(0x21, 3, 0);
+        let left = Triggers { left: effect, right: [0; 11] };
+        let right = Triggers { left: [0; 11], right: effect };
+        let uncertain = possible_triggers(Triggers::default(), left);
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, [0; 11]);
+        let uncertain = possible_triggers(uncertain, right);
+        let uncertain = possible_triggers(uncertain, Triggers::default());
+        let released = resolve_trigger_transition(uncertain, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, effect_off());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undersized_or_mismatched_image_refuses_trigger_hook() {
+        let dummy = [0u8; 32];
+        assert!(unsafe { check_apply_slot(dummy.as_ptr() as usize, dummy.len()) }.is_none());
     }
 
     #[test]

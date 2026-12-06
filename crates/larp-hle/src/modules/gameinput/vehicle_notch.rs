@@ -196,6 +196,11 @@ unsafe fn notch(owner: usize, player: usize) {
     }
 }
 
+fn call_matches(site: usize, old: [u8; 5], target: usize) -> bool {
+    let rel = i32::from_le_bytes([old[1], old[2], old[3], old[4]]);
+    old[0] == 0xe8 && (site + 5).wrapping_add(rel as isize as usize) == target
+}
+
 /// Wraps the vehicle producer's call so the PS5 notch block runs after it.
 ///
 /// # Safety
@@ -208,8 +213,7 @@ pub(super) unsafe fn install(base: usize, size: usize, log: bool) {
     let site = base + CALL_SITE;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     let old: [u8; 5] = unsafe { std::ptr::read_unaligned(site as *const [u8; 5]) };
-    let rel = i32::from_le_bytes([old[1], old[2], old[3], old[4]]);
-    if old[0] != 0xe8 || (site + 5).wrapping_add(rel as isize as usize) != base + PRODUCER {
+    if !call_matches(site, old, base + PRODUCER) {
         tracing::warn!(
             "R2 notch: not installed, the call is not the expected one (another build?)"
         );
@@ -251,5 +255,16 @@ mod tests {
         assert_eq!(r, -1.0);
         assert!(!decide(0, true, false, 0.0, &mut r));
         assert!(decide(0, true, false, -1.0, &mut r));
+    }
+
+    #[test]
+    fn mismatched_or_undersized_image_refuses_notch_hook() {
+        let dummy = [0u8; 32];
+        unsafe { install(dummy.as_ptr() as usize, dummy.len(), false) };
+        assert_eq!(BASE.load(Ordering::Relaxed), 0);
+        // Valid 0xe8 call to a different target or non-call instruction is rejected.
+        assert!(!call_matches(0x1000, [0x90, 0, 0, 0, 0], 0x2000));
+        assert!(!call_matches(0x1000, [0xe8, 0, 0, 0, 0], 0x2000));
+        assert!(call_matches(0x1000, [0xe8, 0xfb, 0x0f, 0, 0], 0x2000));
     }
 }

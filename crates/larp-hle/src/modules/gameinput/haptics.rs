@@ -29,8 +29,8 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -69,8 +69,15 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DROPPED_CONTENDED: AtomicU64 = AtomicU64::new(0);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+pub(super) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 /// Stereo frames from the mixer to the player.
 struct Ring {
@@ -143,6 +150,25 @@ static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pushes one mixer block without blocking the real-time audio mixer thread.
+fn push_nonblocking(left: &[f32], right: &[f32]) {
+    match RING_STATE.try_lock() {
+        Ok(mut guard) => {
+            if let Some(ring) = guard.as_mut() {
+                ring.push(left, right);
+            }
+        }
+        Err(TryLockError::Poisoned(e)) => {
+            if let Some(ring) = e.into_inner().as_mut() {
+                ring.push(left, right);
+            }
+        }
+        Err(TryLockError::WouldBlock) => {
+            DROPPED_CONTENDED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
@@ -232,10 +258,29 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
-            ring.push(left, right);
-        }
+        push_nonblocking(left, right);
     }
+}
+
+/// Validates that `base + OUTPUT_STEP` lies inside `size` and still starts with `OUTPUT_PROLOGUE`.
+///
+/// # Safety
+/// `size` bytes at `base` must be readable.
+#[cfg(windows)]
+unsafe fn hook_target(base: usize, size: usize) -> Option<usize> {
+    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
+        return None;
+    }
+    let at = base + OUTPUT_STEP;
+    // SAFETY: inside the mapped image (checked above); nothing runs yet.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, OUTPUT_PROLOGUE.len()) };
+    if found != OUTPUT_PROLOGUE {
+        tracing::warn!(
+            "haptics: not hooked, the mixer's output step is not the expected code (another build?)"
+        );
+        return None;
+    }
+    Some(at)
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player,
@@ -264,18 +309,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             .is_some_and(|v| v == "1")
     };
     LOG.store(on("LARP_HAPTICS_LOG", "DARNER_HAPTICS_LOG"), Ordering::Relaxed);
-    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
+    // SAFETY: `size` bytes at `base` are mapped per caller contract.
+    let Some(at) = (unsafe { hook_target(base, size) }) else {
         return;
-    }
-    let at = base + OUTPUT_STEP;
-    // SAFETY: inside the mapped image (checked above); nothing runs yet.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, OUTPUT_PROLOGUE.len()) };
-    if found != OUTPUT_PROLOGUE {
-        tracing::warn!(
-            "haptics: not hooked, the mixer's output step is not the expected code (another build?)"
-        );
-        return;
-    }
+    };
     let jump = |to: usize| -> [u8; 14] {
         let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         j[6..].copy_from_slice(&(to as u64).to_le_bytes());
@@ -348,7 +385,14 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, interleave, lock};
+    use super::{ACTIVE, BACKLOG, DROPPED_CONTENDED, GAIN, LOG, RATE, interleave, lock};
+
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -495,6 +539,8 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            ACTIVE.store(true, Ordering::Relaxed);
+            let _active = ActiveGuard;
             tracing::info!(
                 name,
                 channels,
@@ -555,6 +601,7 @@ mod player {
                     tracing::info!(
                         mixer_frames_per_s = stats.0 as f32 / secs,
                         dropped = stats.1,
+                        contended = DROPPED_CONTENDED.swap(0, Ordering::Relaxed),
                         peak_db = 20.0 * stats.2.max(1e-9).log10(),
                         played_per_s = played as f32 / secs,
                         starved,
@@ -628,5 +675,22 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn nonblocking_push_drops_on_contention() {
+        let before = DROPPED_CONTENDED.load(Ordering::Relaxed);
+        let held = lock();
+        push_nonblocking(&[0.25; 4], &[-0.25; 4]);
+        drop(held);
+        assert_eq!(DROPPED_CONTENDED.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mismatched_or_undersized_image_refuses_haptics_hook() {
+        let dummy = [0u8; 32];
+        // Undersized image refuses cleanly before reading OUTPUT_STEP.
+        assert!(unsafe { hook_target(dummy.as_ptr() as usize, dummy.len()) }.is_none());
     }
 }

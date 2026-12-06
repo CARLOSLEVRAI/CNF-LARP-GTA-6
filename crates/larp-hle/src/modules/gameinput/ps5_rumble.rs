@@ -89,7 +89,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::split;
+    use super::*;
 
     #[test]
     fn ps5_split() {
@@ -103,5 +103,13 @@ mod tests {
         assert_eq!(s, 0.0);
         let (l, s) = split(2.0);
         assert_eq!((l, s), (1.0, 1.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undersized_image_refuses_ps5_rumble_hook() {
+        let dummy = [0u8; 32];
+        unsafe { install(dummy.as_ptr() as usize, dummy.len()) };
+        assert_eq!(BASE.load(Ordering::Relaxed), 0);
     }
 }
